@@ -3,9 +3,10 @@ import os
 import sys
 from pathlib import Path
 
-from .config import EXTRACTION_BUFFER_PATH, PUBLISH_TARGET, logger
-from .github_client import github_client, verify_github_session
-from .pipeline import extract_and_push, upstream_collections_are_cached
+github_client = None
+verify_github_session = None
+extract_and_push = None
+upstream_collections_are_cached = None
 
 
 def main() -> None:
@@ -60,7 +61,6 @@ def main() -> None:
     parser.add_argument(
         "root_path",
         nargs="?",
-        default=os.getenv("ROOT_PATH"),
         help="Cartella di lavoro temporanea. Se omessa usa ROOT_PATH o chiede in console.",
     )
     args = parser.parse_args()
@@ -76,14 +76,19 @@ def main() -> None:
                 "--once e --loop non si combinano con --dry-run, --smoke-test, "
                 "--baseline o --check-upstream"
             )
-    root_path = (args.root_path or "").strip()
+    from .config import EXTRACTION_BUFFER_PATH, PUBLISH_TARGET, logger
+
+    root_path = args.root_path if args.root_path is not None else os.getenv("ROOT_PATH", "")
+    root_path = root_path.strip()
     if not root_path:
         root_path = (EXTRACTION_BUFFER_PATH or "").strip()
     if not root_path:
         parser.error("Specifica root_path o imposta ROOT_PATH / EXTRACTION_BUFFER_PATH.")
     if args.check_upstream:
+        from .pipeline import upstream_collections_are_cached as check_cache
+
         cache_root = args.download_cache or Path(root_path) / "download-cache"
-        raise SystemExit(0 if upstream_collections_are_cached(cache_root) else 1)
+        raise SystemExit(0 if (upstream_collections_are_cached or check_cache)(cache_root) else 1)
     if args.once or args.loop:
         from .runner import run_loop, run_once
 
@@ -99,9 +104,13 @@ def main() -> None:
     logger.info("Root path: %s", root_path)
     gh = None
     if not args.dry_run and PUBLISH_TARGET == "github":
-        gh = github_client()
-        verify_github_session(gh)
-    output = extract_and_push(
+        from .github_client import github_client as connect, verify_github_session as verify_session
+
+        gh = (github_client or connect)()
+        (verify_github_session or verify_session)(gh)
+    from .pipeline import extract_and_push as publish_snapshot
+
+    output = (extract_and_push or publish_snapshot)(
         root_path,
         gh,
         dry_run=args.dry_run,

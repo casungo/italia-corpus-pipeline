@@ -4,21 +4,32 @@ from __future__ import annotations
 
 import math
 import os
+import re
+import shutil
 import signal
 import subprocess
 import sys
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
 from functools import partial
+from importlib import import_module
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from .alerts import send_alert
-from .config import GIT_TARGET_TOKEN, PUBLISH_TARGET, logger
+from .config import (
+    GIT_TARGET_TOKEN, GIT_TARGET_USERNAME, PUBLISH_TARGET, logger, target_repo_full_name,
+)
+from .dataset import load_json
+from .git_ops import git
 from .github_client import github_client, primary_token, verify_github_session
-from .healthcheck import heartbeat_path, read_failures, state_path, write_failures
-from .hf_publish import hf_token
+from .healthcheck import (
+    heartbeat_path, read_failures, state_path, write_failures, write_runner_state,
+)
+from .hf_publish import INVALID_STAGE_EXIT_CODE, hf_token
 from .pipeline import extract_and_push, upstream_collections_are_cached
 from .snapshot import QualityGateError
 
@@ -26,6 +37,17 @@ DEFAULT_CHECK_INTERVAL_SECONDS = 86400
 DEFAULT_FULL_RUN_INTERVAL_SECONDS = 2592000
 DEFAULT_RETRY_DELAY_SECONDS = 3600
 DEFAULT_LAST_FULL_RUN_FILE = "/data/last-full-run"
+GIT_COMMIT = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+
+
+@dataclass
+class HfPublication:
+    repo_id: str
+    pending_commit: str | None = None
+    published_commit: str | None = None
+    staging_dir: str | None = None
+    last_error: str | None = None
+    alerted_commit: str | None = None
 
 
 def _run_days(raw: str) -> set[int]:
@@ -114,6 +136,25 @@ def validate_publish_environment() -> None:
             logger.warning("GIT_TARGET_TOKEN is empty; only ssh:// remotes will authenticate")
     else:
         raise SystemExit("PUBLISH_TARGET must be github or git")
+    if os.getenv("HF_DATASET_REPO", "").strip():
+        try:
+            _hf_publish_token()
+            import_module("huggingface_hub")
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from None
+        except ImportError:
+            raise SystemExit(
+                "Install the Hugging Face extra: pip install 'italia-corpus[hf]'"
+            ) from None
+        if _seconds("HF_UPLOAD_TIMEOUT_SECONDS", "3600") < 1:
+            raise SystemExit("HF_UPLOAD_TIMEOUT_SECONDS must be positive")
+
+
+def _hf_publish_token() -> str:
+    token = hf_token()
+    if not token:
+        raise ValueError("HF_DATASET_REPO is set without a token in HF_TOKEN or HF_TOKEN_FILE")
+    return token
 
 
 def run_full_snapshot(root_path: str, download_cache: Path) -> None:
@@ -131,27 +172,156 @@ def run_full_snapshot(root_path: str, download_cache: Path) -> None:
         extract_and_push(root_path, gh, download_cache=download_cache)
 
 
+def _read_hf_publication(path: Path, repo_id: str) -> HfPublication:
+    try:
+        data = load_json(path)
+        if data is not None:
+            publication = HfPublication(**data)
+            for commit in (publication.pending_commit, publication.published_commit):
+                if commit is not None and not GIT_COMMIT.fullmatch(commit):
+                    raise ValueError("Invalid Git commit")
+            return publication
+    except (OSError, TypeError, ValueError) as exc:
+        logger.warning("Cannot read Hugging Face publication state (%s)", type(exc).__name__)
+    return HfPublication(repo_id)
+
+
+def _hf_stage(path: Path, commit: str) -> Path:
+    return path.parent / "hf-pending" / commit / "stage"
+
+
+def _remove_hf_stage(stage: Path) -> None:
+    try:
+        shutil.rmtree(stage.parent)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        logger.warning("Cannot remove Hugging Face staging files (%s)", type(exc).__name__)
+
+
+def _run_hf_publish(stage: Path, repo_id: str, snapshot: Path | None = None) -> None:
+    source = ["--reuse-stage"] if snapshot is None else ["--snapshot", str(snapshot)]
+    # Keep Arrow and Hub upload threads out of the process that forks snapshot workers.
+    subprocess.run(
+        [sys.executable, "-m", "italia_corpus", "publish-hf",
+         str(stage), *source, f"--repo-id={repo_id}"],
+        env=os.environ | {"HF_TOKEN": _hf_publish_token()},
+        check=True,
+        timeout=_seconds("HF_UPLOAD_TIMEOUT_SECONDS", "3600"),
+    )
+
+
+def _fetch_hf_snapshot(destination: Path, commit: str) -> None:
+    github = PUBLISH_TARGET == "github"
+    if github:
+        repo = target_repo_full_name(
+            os.environ["GITHUB_TARGET_REPO"], os.environ["GITHUB_USERNAME"]
+        )
+        url = f"https://github.com/{repo}.git"
+    else:
+        url = os.environ["GIT_TARGET_URL"].strip()
+    object_format = "sha256" if len(commit) == 64 else "sha1"
+    git(["init", "--quiet", f"--object-format={object_format}"], str(destination))
+    git(
+        ["fetch", "--depth=1", "--no-tags", "--", url, commit], str(destination),
+        github_auth=github, auth_token=GIT_TARGET_TOKEN, auth_username=GIT_TARGET_USERNAME,
+    )
+    git(["checkout", "--detach", commit], str(destination))
+
+
+def _attempt_hf_publication(
+    path: Path, publication: HfPublication, work_root: Path, snapshot: Path | None = None,
+) -> None:
+    commit = publication.pending_commit
+    assert commit is not None
+    stage = _hf_stage(path, commit)
+    try:
+        reuse_stage = stage.exists()
+        if reuse_stage:
+            try:
+                _run_hf_publish(stage, publication.repo_id)
+            except subprocess.CalledProcessError as exc:
+                if exc.returncode != INVALID_STAGE_EXIT_CODE:
+                    raise
+                reuse_stage = False
+        if not reuse_stage:
+            _remove_hf_stage(stage)
+            if snapshot is not None:
+                _run_hf_publish(stage, publication.repo_id, snapshot)
+            else:
+                with TemporaryDirectory(prefix="hf-snapshot-", dir=work_root) as temporary:
+                    source = Path(temporary)
+                    _fetch_hf_snapshot(source, commit)
+                    _run_hf_publish(stage, publication.repo_id, source)
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+        if not stage.exists():
+            _remove_hf_stage(stage)
+        publication.last_error = type(exc).__name__
+        alert = publication.alerted_commit != commit
+        if alert:
+            publication.alerted_commit = commit
+        write_runner_state(path, asdict(publication))
+        logger.warning("Hugging Face publication failed (%s)", type(exc).__name__)
+        if alert:
+            send_alert(
+                "hf_publish_failed", "warning", "Italia Corpus Hugging Face publication failed",
+                f"Upload of Git commit {commit} to {publication.repo_id} will be retried.",
+                details={"commit": commit, "repo_id": publication.repo_id,
+                         "exception": publication.last_error},
+            )
+    else:
+        publication.published_commit = commit
+        publication.pending_commit = publication.staging_dir = publication.last_error = None
+        write_runner_state(path, asdict(publication))
+        _remove_hf_stage(stage)
+
+
 def _publish_snapshot_to_hf(snapshot: Path, *, repo_id: str) -> None:
     try:
-        token = hf_token()
-    except ValueError as exc:
-        logger.warning("Hugging Face publication failed: %s", exc)
-        return
-    if not token:
-        logger.warning("HF_DATASET_REPO is set without HF_TOKEN or HF_TOKEN_FILE")
-        return
-    try:
-        # Arrow and Hub clients can start native threads. Keep them out of the
-        # runner, which still needs to fork workers on the next snapshot.
-        subprocess.run(
-            [sys.executable, "-m", "italia_corpus", "publish-hf",
-             str(snapshot.parent / "hugging-face"), "--snapshot", str(snapshot),
-             f"--repo-id={repo_id}"],
-            env=os.environ | {"HF_TOKEN": token},
-            check=True,
-        )
-    except (OSError, subprocess.CalledProcessError) as exc:
+        checkout = snapshot.parent / "repo"
+        if not (checkout / ".git").exists():
+            # Callers without a Git checkout have no revision to recover on restart.
+            with TemporaryDirectory(prefix="hf-snapshot-", dir=snapshot.parent) as temporary:
+                _run_hf_publish(Path(temporary) / "stage", repo_id, snapshot)
+            return
+        commit = git(["rev-parse", "HEAD"], str(checkout)).stdout.strip()
+        if not GIT_COMMIT.fullmatch(commit):
+            raise ValueError("Invalid Git commit")
+        path = heartbeat_path().with_name(".hf-state.json")
+        publication = _read_hf_publication(path, repo_id)
+        previous_pending = publication.pending_commit
+        if publication.repo_id != repo_id:
+            publication = HfPublication(repo_id)
+        if publication.published_commit == commit:
+            return
+        publication.pending_commit = commit
+        publication.staging_dir = str(_hf_stage(path, commit))
+        if previous_pending != commit:
+            publication.last_error = None
+        write_runner_state(path, asdict(publication))
+        if previous_pending is not None and previous_pending != commit:
+            _remove_hf_stage(_hf_stage(path, previous_pending))
+        _attempt_hf_publication(path, publication, snapshot.parent, snapshot)
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
         logger.warning("Hugging Face publication failed (%s)", type(exc).__name__)
+
+
+def _retry_hf_publication(work_root: Path, heartbeat: Path) -> None:
+    if repo_id := os.getenv("HF_DATASET_REPO", "").strip():
+        path = heartbeat.with_name(".hf-state.json")
+        publication = _read_hf_publication(path, repo_id)
+        if publication.repo_id != repo_id:
+            return
+        try:
+            if publication.published_commit is not None:
+                _remove_hf_stage(_hf_stage(path, publication.published_commit))
+            if (
+                publication.pending_commit
+                and publication.pending_commit != publication.published_commit
+            ):
+                _attempt_hf_publication(path, publication, work_root)
+        except (OSError, ValueError) as exc:
+            logger.warning("Cannot update Hugging Face publication state (%s)", type(exc).__name__)
 
 
 def _snapshot_attempt(root_path: str, download_cache: Path, heartbeat: Path) -> None:
@@ -227,10 +397,6 @@ def run_loop(root_path: str, download_cache: Path) -> None:
     download_cache.mkdir(parents=True, exist_ok=True)
 
     def wait(seconds: int) -> None:
-        if not run_at:
-            _touch_heartbeat(heartbeat)
-            time.sleep(seconds)
-            return
         deadline = time.monotonic() + seconds
         while True:
             _touch_heartbeat(heartbeat)
@@ -250,6 +416,8 @@ def run_loop(root_path: str, download_cache: Path) -> None:
     if run_at:
         wait_for_next_check()
     while True:
+        _touch_heartbeat(heartbeat)
+        _retry_hf_publication(Path(root_path), heartbeat)
         _touch_heartbeat(heartbeat)
         last = _read_last_full_run(last_full_run)
         fresh_window = last > 0 and int(time.time()) - last < full_run_interval

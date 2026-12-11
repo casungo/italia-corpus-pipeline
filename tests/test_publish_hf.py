@@ -4,6 +4,7 @@ import sqlite3
 import sys
 import xml.etree.ElementTree as ET
 from importlib.resources import files
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
 
@@ -136,6 +137,36 @@ def test_corrupt_archive_never_yields_a_partial_stage(snapshot, archive, tmp_pat
     assert not list(tmp_path.glob(".hf-stage-*"))
 
 
+@pytest.mark.parametrize("schema", ["legacy", "indexed", "partially_backfilled"])
+def test_gazzetta_export_accepts_legacy_and_indexed_act_tables(archive, monkeypatch, schema):
+    connect = sqlite3.connect
+    with connect(archive / "archive.sqlite") as db:
+        if schema != "legacy":
+            db.executescript("""
+                ALTER TABLE acts ADD COLUMN series TEXT;
+                ALTER TABLE acts ADD COLUMN urn TEXT;
+                ALTER TABLE acts ADD COLUMN articles INTEGER;
+                ALTER TABLE acts ADD COLUMN source_id TEXT;
+                CREATE INDEX acts_series ON acts(status, series, urn);
+                UPDATE acts SET series=json_extract(record, '$.series'),
+                    urn=json_extract(record, '$.urn'), articles=json_extract(record, '$.articles');
+            """)
+        if schema == "partially_backfilled":
+            db.execute("UPDATE acts SET series=NULL WHERE series='s3'")
+    queries = []
+
+    def trace(*args, **kwargs):
+        connection = connect(*args, **kwargs)
+        connection.set_trace_callback(queries.append)
+        return connection
+
+    monkeypatch.setattr(sqlite3, "connect", trace)
+    records = list(hf_publish.gazzetta_records(archive))
+    assert [row["collections"] for row in records] == [["s1"], ["s2"], ["s3"], ["sg"]]
+    query = next(sql for sql in queries if "SELECT record" in sql)
+    assert ("json_extract" not in query) is (schema == "indexed")
+
+
 def test_existing_stage_is_preserved_and_empty_export_is_rejected(tmp_path):
     snapshot = tmp_path / "source"
     (snapshot / "atti").mkdir(parents=True)
@@ -200,6 +231,7 @@ def test_upload_creates_missing_dataset_and_reports_http_failure(archive, tmp_pa
     api = api_factory.return_value
     api.dataset_info.side_effect = [
         errors.RepositoryNotFoundError(), SimpleNamespace(sha="b" * 40, siblings=[]),
+        SimpleNamespace(sha="c" * 40, siblings=[]),
     ]
     failure = errors.HfHubHTTPError("sensitive content")
     failure.response = SimpleNamespace(status_code=409)
@@ -208,7 +240,103 @@ def test_upload_creates_missing_dataset_and_reports_http_failure(archive, tmp_pa
         hf_publish.publish_hf(tmp_path / "stage", gazzetta_archive=archive,
                               repo_id="owner/dataset", token="test-token")
     api.create_repo.assert_called_once_with("owner/dataset", repo_type="dataset", exist_ok=True)
+    assert api.create_commit.call_count == 2
     assert (tmp_path / "stage/gazzetta/documents.parquet").is_file()
+
+
+@pytest.mark.parametrize("status", [409, 412])
+def test_upload_conflict_refreshes_revision_and_restores_gazzetta_on_card(
+    snapshot, tmp_path, hub, status,
+):
+    api_factory, errors = hub
+    api = api_factory.return_value
+    api.dataset_info.side_effect = [
+        SimpleNamespace(sha="a" * 40, siblings=[]),
+        SimpleNamespace(sha="b" * 40, siblings=[
+            SimpleNamespace(rfilename=f"gazzetta/{name}")
+            for name in ("documents.parquet", "chunks.parquet", "dataset.json")
+        ]),
+    ]
+    conflict = errors.HfHubHTTPError("another upload won")
+    conflict.response = SimpleNamespace(status_code=status)
+    api.create_commit.side_effect = [
+        conflict, SimpleNamespace(commit_url="https://huggingface.co/commit")
+    ]
+    assert hf_publish.publish_hf(
+        tmp_path / "stage", snapshot=snapshot, repo_id="owner/dataset", token="test-token",
+    )["commit_url"] == "https://huggingface.co/commit"
+    first, second = [call.kwargs for call in api.create_commit.call_args_list]
+    assert (first["parent_commit"], second["parent_commit"]) == ("a" * 40, "b" * 40)
+    first_card, second_card = [
+        next(op.path_or_fileobj for op in call["operations"] if op.path_in_repo == "README.md")
+        for call in (first, second)
+    ]
+    assert b"config_name: gazzetta" not in first_card
+    assert b"config_name: gazzetta" in second_card
+    assert b"config_name: normattiva" in second_card
+
+
+def test_upload_http_error_without_response_keeps_stage_for_retry(snapshot, tmp_path, hub):
+    api_factory, errors = hub
+    api = api_factory.return_value
+    api.dataset_info.return_value = SimpleNamespace(sha="a" * 40, siblings=[])
+    error = errors.HfHubHTTPError("private response details")
+    error.response = None
+    api.create_commit.side_effect = error
+    stage = tmp_path / "stage"
+    with pytest.raises(ValueError, match=r"^Hugging Face upload failed$"):
+        hf_publish.publish_hf(stage, snapshot=snapshot, repo_id="owner/dataset", token="test-token")
+    assert (stage / "normattiva" / "chunks.parquet").is_file()
+    assert api.create_commit.call_count == 1
+
+
+def test_reuse_stage_checks_parquet_and_skips_export(snapshot, tmp_path, monkeypatch, hub):
+    api_factory, _ = hub
+    api = api_factory.return_value
+    api.dataset_info.return_value = SimpleNamespace(sha="a" * 40, siblings=[])
+    api.create_commit.return_value = SimpleNamespace(commit_url="https://huggingface.co/commit")
+    stage = tmp_path / "stage"
+    staged = hf_publish.stage_hf(stage, snapshot=snapshot)
+    monkeypatch.setattr(hf_publish, "stage_hf", lambda *_a, **_kw: pytest.fail("Rebuilt stage"))
+    result = hf_publish.publish_hf(stage, reuse_stage=True, repo_id="owner/dataset", token="token")
+    assert result["configs"] == staged
+    assert result["commit_url"] == "https://huggingface.co/commit"
+    (stage / "normattiva" / "chunks.parquet").write_bytes(b"corrupt")
+    assert cli.main(["publish-hf", str(stage), "--reuse-stage", "--dry-run"]) == 3
+    assert api.create_commit.call_count == 1
+
+
+def test_verify_streams_release_checksums_and_accepts_default_download(tmp_path, monkeypatch):
+    from italia_corpus import snapshot
+
+    (tmp_path / "manifest.json").write_text(json.dumps({
+        "schema_version": snapshot.SCHEMA_VERSION, "counts": {"acts": 0, "articles": 0},
+    }))
+    (tmp_path / "urn-index.json").write_text(json.dumps({
+        "schema_version": snapshot.SCHEMA_VERSION, "documents": {}, "by_codice_redazionale": {},
+    }))
+    with sqlite3.connect(tmp_path / "corpus.sqlite") as db:
+        db.executescript("CREATE TABLE documents (urn TEXT); CREATE TABLE articles (id TEXT);")
+    download = cli.build_parser().parse_args(["download"])
+    assert download.repo == "casungo/italia-corpus"
+    assert download.assets == ["corpus.sqlite", "manifest.json", "urn-index.json", "SHA256SUMS"]
+    files = download.assets[:-1]
+    digest = snapshot.sha256_file
+    checksums = [f"{digest(tmp_path / name)}  {name}\n" for name in files]
+    sums = tmp_path / "SHA256SUMS"
+    sums.write_text("".join(checksums) + f"{'0' * 64}  corpus.parquet\n")
+    hashed = []
+
+    def stream_hash(path):
+        hashed.append(path.name)
+        return digest(path)
+
+    monkeypatch.setattr(snapshot, "sha256_file", stream_hash)
+    monkeypatch.setattr(Path, "read_bytes", lambda self: pytest.fail(f"Read {self} into memory"))
+    assert cli.main(["verify", str(tmp_path)]) == 0
+    assert hashed == files
+    sums.write_text("".join(checksums[1:]))
+    assert cli.main(["verify", str(tmp_path)]) == 1
 
 
 def test_missing_hub_dependency_has_install_message(snapshot, tmp_path, monkeypatch):

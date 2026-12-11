@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import json
 import os
 import signal
 import subprocess
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -32,6 +34,8 @@ def _configure_git_target(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> No
     monkeypatch.delenv("HF_DATASET_REPO", raising=False)
     monkeypatch.delenv("RUN_INTERVAL_SECONDS", raising=False)
     monkeypatch.delenv("FULL_RUN_INTERVAL_SECONDS", raising=False)
+    monkeypatch.delenv("CHECK_INTERVAL_SECONDS", raising=False)
+    monkeypatch.delenv("HF_UPLOAD_TIMEOUT_SECONDS", raising=False)
     monkeypatch.setenv("RUN_AT", "")
     monkeypatch.setenv("RUN_DAYS", "")
 
@@ -124,7 +128,7 @@ def test_run_loop_records_state_and_sleeps_after_snapshot(
     with pytest.raises(KeyboardInterrupt):
         runner.run_loop(str(root), tmp_path / "cache")
     assert calls == [str(root)]
-    assert sleeps == [86400]
+    assert sleeps == [3600]
     state = tmp_path / "state" / "last-full-run"
     assert int(state.read_text(encoding="ascii")) >= int(time.time()) - 5
     assert (tmp_path / "state" / "heartbeat").is_file()
@@ -144,7 +148,31 @@ def test_run_loop_skips_snapshot_when_upstream_is_cached(
     with pytest.raises(KeyboardInterrupt):
         runner.run_loop(str(tmp_path / "work"), tmp_path / "cache")
     assert calls == []
-    assert sleeps == [86400]
+    assert sleeps == [3600]
+
+
+def test_interval_wait_refreshes_heartbeat_hourly(monkeypatch, tmp_path):
+    _configure_git_target(monkeypatch, tmp_path)
+    monkeypatch.setenv("CHECK_INTERVAL_SECONDS", "8100")
+    clock = [0]
+    touches = []
+    sleeps = []
+    monkeypatch.setattr(runner.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(runner, "_touch_heartbeat", lambda path: touches.append(clock[0]))
+    monkeypatch.setattr(runner, "run_full_snapshot", lambda root, cache: None)
+
+    def sleep(seconds):
+        sleeps.append(seconds)
+        if len(sleeps) == 4:
+            raise KeyboardInterrupt
+        clock[0] += seconds
+
+    monkeypatch.setattr(runner.time, "sleep", sleep)
+    monkeypatch.setattr(runner, "_upstream_fresh", lambda cache: True)
+    with pytest.raises(KeyboardInterrupt):
+        runner.run_loop(str(tmp_path / "work"), tmp_path / "cache")
+    assert sleeps[:3] == [3600, 3600, 900]
+    assert sorted(set(touches)) == [0, 3600, 7200, 8100]
 
 
 def test_run_loop_runs_snapshot_when_upstream_check_fails(
@@ -188,6 +216,7 @@ def test_run_loop_retries_after_failure(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     _configure_git_target(monkeypatch, tmp_path)
+    monkeypatch.setattr(runner.time, "monotonic", lambda: 0.0)
     sleeps = _interrupt_on_sleep(monkeypatch)
 
     def failing_snapshot(root: str, cache: Path) -> None:
@@ -404,7 +433,7 @@ def test_weekdays_require_a_time(monkeypatch: pytest.MonkeyPatch, tmp_path: Path
         runner.run_loop(str(tmp_path / "work"), tmp_path / "cache")
 @pytest.mark.parametrize("configured", [False, True])
 @pytest.mark.parametrize("token", ["", "test-token"])
-def test_automatic_hf_publish_is_opt_in(monkeypatch, tmp_path, configured, token, caplog):
+def test_automatic_hf_publish_is_opt_in(monkeypatch, tmp_path, configured, token):
     _configure_git_target(monkeypatch, tmp_path)
     if configured:
         monkeypatch.setenv("HF_DATASET_REPO", "owner/dataset")
@@ -416,8 +445,8 @@ def test_automatic_hf_publish_is_opt_in(monkeypatch, tmp_path, configured, token
         if on_success:
             on_success(snapshot)
 
-    def publish(command, *, env, check):
-        events.append((command, env["HF_TOKEN"], check))
+    def publish(command, *, env, check, timeout):
+        events.append((command, env["HF_TOKEN"], check, timeout))
 
     def read_token():
         assert configured
@@ -426,16 +455,33 @@ def test_automatic_hf_publish_is_opt_in(monkeypatch, tmp_path, configured, token
     monkeypatch.setattr(runner, "extract_and_push", extract)
     monkeypatch.setattr(runner, "hf_token", read_token)
     monkeypatch.setattr(runner.subprocess, "run", publish)
+    if configured and not token:
+        with pytest.raises(SystemExit, match="HF_DATASET_REPO is set without a token"):
+            runner.run_once(str(tmp_path / "work"), tmp_path / "cache")
+        assert events == []
+        return
     runner.run_once(str(tmp_path / "work"), tmp_path / "cache")
-    expected = ["validated Git snapshot"]
-    if configured and token:
-        expected.append((
-            [sys.executable, "-m", "italia_corpus", "publish-hf", str(tmp_path / "hugging-face"),
-             "--snapshot", str(snapshot), "--repo-id=owner/dataset"],
-            token, True,
-        ))
-    assert events == expected
-    assert ("HF_DATASET_REPO is set without" in caplog.text) is (configured and not token)
+    assert events[0] == "validated Git snapshot"
+    if configured:
+        command, actual_token, check, timeout = events[1]
+        assert command[:4] == [sys.executable, "-m", "italia_corpus", "publish-hf"]
+        assert command[5:] == ["--snapshot", str(snapshot), "--repo-id=owner/dataset"]
+        assert (actual_token, check, timeout) == (token, True, 3600)
+    else:
+        assert len(events) == 1
+
+
+def test_hf_startup_rejects_an_unreadable_token_file_or_missing_hub(monkeypatch, tmp_path):
+    _configure_git_target(monkeypatch, tmp_path)
+    monkeypatch.setenv("HF_DATASET_REPO", "owner/dataset")
+    monkeypatch.delenv("HF_TOKEN", raising=False)
+    monkeypatch.setenv("HF_TOKEN_FILE", str(tmp_path / "missing-token"))
+    with pytest.raises(SystemExit, match="Cannot read HF_TOKEN_FILE"):
+        runner.validate_publish_environment()
+    monkeypatch.setenv("HF_TOKEN", "test-token")
+    monkeypatch.setitem(sys.modules, "huggingface_hub", None)
+    with pytest.raises(SystemExit, match=r"italia-corpus\[hf\]"):
+        runner.validate_publish_environment()
 
 
 def test_failed_hf_upload_does_not_count_as_snapshot_failure(monkeypatch, tmp_path, caplog):
@@ -457,3 +503,96 @@ def test_failed_hf_upload_does_not_count_as_snapshot_failure(monkeypatch, tmp_pa
     assert healthcheck.read_failures(state) == 0
     assert "Hugging Face publication failed (CalledProcessError)" in caplog.text
     assert "sensitive upload details" not in caplog.text
+
+
+@pytest.mark.parametrize("stage_status", ["verified", "absent", "invalid"])
+def test_pending_hf_retries_on_unchanged_upstream(monkeypatch, tmp_path, stage_status):
+    _configure_git_target(monkeypatch, tmp_path)
+    monkeypatch.setenv("HF_DATASET_REPO", "owner/dataset")
+    monkeypatch.setenv("CHECK_INTERVAL_SECONDS", "1")
+    monkeypatch.setattr(runner, "hf_token", lambda: "test-token")
+    commit = "a" * 40
+    snapshot = tmp_path / "snapshot"
+    (tmp_path / "repo" / ".git").mkdir(parents=True)
+    heartbeat = healthcheck.heartbeat_path()
+    hf_state = heartbeat.with_name(".hf-state.json")
+    stage = heartbeat.parent / "hf-pending" / commit / "stage"
+    git_calls = []
+    uploads = []
+    alerts = []
+    snapshots = []
+
+    def git(args, cwd, **kwargs):
+        git_calls.append((args, cwd))
+        return SimpleNamespace(stdout=f"{commit}\n")
+
+    def extract(root, github, *, download_cache, on_success):
+        snapshots.append(root)
+        on_success(snapshot)
+
+    def upload(command, **kwargs):
+        uploads.append(command)
+        assert Path(command[4]) == stage
+        if len(uploads) == 1:
+            if stage_status == "absent":
+                (stage.parent / ".hf-stage-interrupted").mkdir(parents=True)
+            else:
+                stage.mkdir(parents=True)
+            raise subprocess.CalledProcessError(2, command)
+        if stage_status == "invalid" and len(uploads) == 2:
+            assert "--reuse-stage" in command
+            raise subprocess.CalledProcessError(runner.INVALID_STAGE_EXIT_CODE, command)
+        if stage_status == "verified" and len(uploads) == 2:
+            assert "--reuse-stage" in command
+            raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+        if stage_status != "verified":
+            assert "--snapshot" in command
+            assert command[6] == git_calls[-1][1]
+            stage.mkdir(parents=True)
+        else:
+            assert "--reuse-stage" in command
+
+    monkeypatch.setattr(runner, "git", git)
+    monkeypatch.setattr(runner, "extract_and_push", extract)
+    monkeypatch.setattr(runner.subprocess, "run", upload)
+    monkeypatch.setattr(runner, "send_alert", lambda *args, **kwargs: alerts.append(args))
+    runner.run_once(str(tmp_path / "work"), tmp_path / "cache")
+    pending = json.loads(hf_state.read_text())
+    assert pending == {
+        "repo_id": "owner/dataset", "pending_commit": commit, "published_commit": None,
+        "staging_dir": str(stage), "last_error": "CalledProcessError", "alerted_commit": commit,
+    }
+    assert stage.exists() is (stage_status != "absent")
+    assert not (stage.parent / ".hf-stage-interrupted").exists()
+    assert healthcheck.read_failures(healthcheck.state_path(heartbeat)) == 0
+
+    clock = [0.0]
+    monkeypatch.setattr(runner.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(runner, "_upstream_fresh", lambda cache: True)
+
+    def sleep(delay):
+        if len(uploads) > (2 if stage_status == "verified" else 1):
+            raise KeyboardInterrupt
+        clock[0] += delay
+
+    monkeypatch.setattr(runner.time, "sleep", sleep)
+    heartbeat.with_name("last-full-run").write_text(str(int(time.time())), encoding="ascii")
+    with pytest.raises(KeyboardInterrupt):
+        runner.run_loop(str(tmp_path / "work"), tmp_path / "cache")
+    assert len(snapshots) == 1
+    assert [alert[:2] for alert in alerts] == [("hf_publish_failed", "warning")]
+    assert healthcheck.read_failures(healthcheck.state_path(heartbeat)) == 0
+    assert healthcheck.is_healthy()
+    assert not stage.parent.exists()
+    published = json.loads(hf_state.read_text())
+    assert published["published_commit"] == commit
+    assert published["pending_commit"] is published["staging_dir"] is published["last_error"] is None
+    assert git_calls[0][0] == ["rev-parse", "HEAD"]
+    if stage_status == "verified":
+        assert len(git_calls) == 1
+    else:
+        assert [args for args, _ in git_calls[1:]] == [
+            ["init", "--quiet", "--object-format=sha1"],
+            ["fetch", "--depth=1", "--no-tags", "--", os.environ["GIT_TARGET_URL"], commit],
+            ["checkout", "--detach", commit],
+        ]

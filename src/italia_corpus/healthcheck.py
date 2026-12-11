@@ -31,11 +31,15 @@ def read_failures(path: Path) -> int:
 
 
 def write_failures(path: Path, count: int) -> None:
+    write_runner_state(path, {"consecutive_failures": count})
+
+
+def write_runner_state(path: Path, state: dict[str, object]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8", delete=False) as stream:
         temporary = Path(stream.name)
         try:
-            json.dump({"consecutive_failures": count}, stream)
+            json.dump(state, stream)
             stream.close()
             temporary.replace(path)
         finally:

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 import shutil
@@ -12,9 +11,8 @@ import sys
 import urllib.request
 from pathlib import Path
 
-from .snapshot import SCHEMA_VERSION
-
-DEFAULT_REPO = "ahmeabd/italia-corpus"
+DEFAULT_REPO = "casungo/italia-corpus"
+REQUIRED_ASSETS = ("corpus.sqlite", "manifest.json", "urn-index.json")
 
 
 def _print(value, as_json: bool) -> None:
@@ -82,22 +80,31 @@ def _search(args: argparse.Namespace) -> int:
 
 
 def _verify(args: argparse.Namespace) -> int:
+    from .snapshot import SCHEMA_VERSION, sha256_file
+
     root = args.directory
     sums = root / "SHA256SUMS"
     failures = []
     if not sums.is_file():
         failures.append("SHA256SUMS missing")
     else:
+        checksums = set()
         for line in sums.read_text(encoding="ascii").splitlines():
             try:
                 digest, name = line.split("  ", 1)
                 path = root / name
                 if Path(name).name != name or len(digest) != 64:
                     raise ValueError
-                if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+                checksums.add(name)
+                if (name in REQUIRED_ASSETS or path.exists()) and (
+                    not path.is_file() or sha256_file(path) != digest
+                ):
                     failures.append(f"checksum: {name}")
             except ValueError:
                 failures.append(f"malformed checksum line: {line}")
+        for name in REQUIRED_ASSETS:
+            if name not in checksums:
+                failures.append(f"checksum missing: {name}")
     manifest = root / "manifest.json"
     index_path = root / "urn-index.json"
     database = root / "corpus.sqlite"
@@ -191,21 +198,25 @@ def build_parser() -> argparse.ArgumentParser:
     download.add_argument("--version", default="latest")
     download.add_argument("--repo", default=DEFAULT_REPO)
     download.add_argument("--directory", type=Path, default=Path("."))
-    download.add_argument("--assets", nargs="+", default=["corpus.sqlite", "manifest.json", "SHA256SUMS"])
+    download.add_argument("--assets", nargs="+", default=[*REQUIRED_ASSETS, "SHA256SUMS"])
     download.set_defaults(handler=_download)
     prepare = sub.add_parser("prepare", help="export typed datasets and an incremental passage index")
     prepare.add_argument("snapshot", type=Path)
     prepare.add_argument("destination", type=Path)
     prepare.add_argument("--max-chars", type=int, default=1200)
+    prepare.add_argument("--index-only", action="store_true", help="build only the passage index")
     prepare.set_defaults(handler=_prepare)
 
     publish = sub.add_parser("publish-hf", help="stage or publish Parquet datasets on Hugging Face")
-    publish.add_argument("destination", type=Path, help="empty or new staging directory")
+    publish.add_argument("destination", type=Path, help="staging directory (empty for a new export)")
     publish.add_argument("--snapshot", type=Path, help="validated Italia Corpus Git snapshot")
     publish.add_argument("--gazzetta-archive", type=Path, help="Gazzetta text archive directory")
     publish.add_argument("--max-chars", type=int, default=1200)
     publish.add_argument("--repo-id", help="Hugging Face dataset owner/name (or HF_DATASET_REPO)")
     publish.add_argument("--dry-run", action="store_true", help="build and verify files locally")
+    publish.add_argument(
+        "--reuse-stage", action="store_true", help="verify and reuse an existing Parquet export"
+    )
     publish.set_defaults(handler=_publish_hf)
     sample = sub.add_parser("benchmark-sample", help="create the reproducible bounded evaluation snapshot")
     sample.add_argument("snapshot", type=Path)
@@ -222,7 +233,7 @@ def build_parser() -> argparse.ArgumentParser:
     archive.add_argument("destination", type=Path)
     archive.add_argument("--since-year", type=int, default=1861)
     archive.add_argument("--until-year", type=int)
-    archive.add_argument("--kinds", nargs="+", choices=["pdf", "text"], default=["pdf", "text"])
+    archive.add_argument("--kinds", nargs="+", choices=["pdf", "text"], default=["text"])
     archive.add_argument("--sources", nargs="+", default=[])
     archive.add_argument("--max-downloads", type=int)
     archive.add_argument("--pdf-workers", type=int, choices=[1, 2, 4], default=2)
@@ -239,6 +250,10 @@ def build_parser() -> argparse.ArgumentParser:
     embed.add_argument("--revision")
     embed.add_argument("--dimensions", type=int)
     embed.add_argument("--batch-size", type=int, default=32)
+    embed.add_argument("--inference-batch-size", type=int)
+    embed.add_argument(
+        "--precision", choices=["float32", "float16", "bfloat16"], default="float32"
+    )
     embed.set_defaults(handler=_embed)
     retrieve = sub.add_parser("retrieve", help="search passages with lexical, semantic or hybrid ranking")
     retrieve.add_argument("query")
@@ -269,18 +284,25 @@ def build_parser() -> argparse.ArgumentParser:
 
 def _prepare(args):
     from .dataset import prepare_dataset
-    _print(prepare_dataset(args.snapshot, args.destination, args.max_chars), True)
+    _print(prepare_dataset(
+        args.snapshot, args.destination, args.max_chars, index_only=args.index_only
+    ), True)
     return 0
 
 
 def _publish_hf(args: argparse.Namespace) -> int:
-    from .hf_publish import publish_hf
+    from .hf_publish import INVALID_STAGE_EXIT_CODE, InvalidHfStage, publish_hf
 
-    _print(publish_hf(
-        args.destination, snapshot=args.snapshot, gazzetta_archive=args.gazzetta_archive,
-        max_chars=args.max_chars, dry_run=args.dry_run,
-        repo_id=args.repo_id or os.getenv("HF_DATASET_REPO", "").strip(),
-    ), True)
+    try:
+        result = publish_hf(
+            args.destination, snapshot=args.snapshot, gazzetta_archive=args.gazzetta_archive,
+            max_chars=args.max_chars, dry_run=args.dry_run, reuse_stage=args.reuse_stage,
+            repo_id=args.repo_id or os.getenv("HF_DATASET_REPO", "").strip(),
+        )
+    except InvalidHfStage as exc:
+        print(exc, file=sys.stderr)
+        return INVALID_STAGE_EXIT_CODE
+    _print(result, True)
     return 0
 
 
@@ -321,8 +343,11 @@ def _gazzetta_act(args):
 
 def _embed(args):
     from .retrieval import Encoder, build_embeddings
-    _print(build_embeddings(args.database, Encoder(args.model, args.revision, args.dimensions),
-                            args.batch_size), True)
+    encoder = Encoder(
+        args.model, args.revision, args.dimensions,
+        inference_batch_size=args.inference_batch_size, precision=args.precision,
+    )
+    _print(build_embeddings(args.database, encoder, args.batch_size), True)
     return 0
 
 
