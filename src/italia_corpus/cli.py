@@ -29,12 +29,18 @@ def _connect(path: Path) -> sqlite3.Connection:
 
 
 def _get(args: argparse.Namespace) -> int:
+    if args.vigente_al:
+        if not args.article:
+            raise ValueError("--vigente-al richiede --article: il testo completo può contenere versioni diverse")
+        from .akn import _iso_date
+        if _iso_date(args.vigente_al) != args.vigente_al:
+            raise ValueError("vigente-al must be YYYY-MM-DD")
     with _connect(args.database) as db:
         if args.article:
             sql = "SELECT * FROM articles WHERE document_urn = ? AND anchor = ?"
             values: list[str] = [args.urn, args.article]
             if args.vigente_al:
-                sql += " AND (valid_from IS NULL OR valid_from <= ?) AND (valid_to IS NULL OR valid_to > ?)"
+                sql += " AND valid_from <= ? AND (valid_to IS NULL OR valid_to > ?)"
                 values.extend([args.vigente_al, args.vigente_al])
             sql += " ORDER BY COALESCE(valid_from, '') DESC, version DESC LIMIT 1"
             row = db.execute(sql, values).fetchone()
@@ -54,9 +60,17 @@ def _search(args: argparse.Namespace) -> int:
     """
     values: list[str] = [args.query]
     if args.vigente_al:
-        sql += " AND (d.valid_from IS NULL OR d.valid_from <= ?) AND (d.valid_to IS NULL OR d.valid_to > ?)"
+        from .akn import _iso_date
+        if _iso_date(args.vigente_al) != args.vigente_al:
+            raise ValueError("vigente-al must be YYYY-MM-DD")
+        sql = """
+            SELECT DISTINCT d.* FROM articles_fts f
+            JOIN articles a ON a.document_urn=f.document_urn AND a.anchor=f.anchor AND a.version=f.version
+            JOIN documents d ON d.urn=a.document_urn WHERE articles_fts MATCH ?
+            AND a.valid_from<=? AND (a.valid_to IS NULL OR a.valid_to>?)
+        """
         values.extend([args.vigente_al, args.vigente_al])
-    sql += " ORDER BY rank LIMIT ?"
+    sql += " ORDER BY d.urn LIMIT ?" if args.vigente_al else " ORDER BY rank LIMIT ?"
     values.append(str(args.limit))
     with _connect(args.database) as db:
         rows = [dict(row) for row in db.execute(sql, values)]
@@ -178,13 +192,103 @@ def build_parser() -> argparse.ArgumentParser:
     download.add_argument("--directory", type=Path, default=Path("."))
     download.add_argument("--assets", nargs="+", default=["corpus.sqlite", "manifest.json", "SHA256SUMS"])
     download.set_defaults(handler=_download)
+    prepare = sub.add_parser("prepare", help="export typed datasets and an incremental passage index")
+    prepare.add_argument("snapshot", type=Path)
+    prepare.add_argument("destination", type=Path)
+    prepare.add_argument("--max-chars", type=int, default=1200)
+    prepare.set_defaults(handler=_prepare)
+    sample = sub.add_parser("benchmark-sample", help="create the reproducible bounded evaluation snapshot")
+    sample.add_argument("snapshot", type=Path)
+    sample.add_argument("questions", type=Path)
+    sample.add_argument("destination", type=Path)
+    sample.set_defaults(handler=_sample)
+    embed = sub.add_parser("embed", help="generate or resume revision-pinned embeddings")
+    embed.add_argument("--database", type=Path, required=True)
+    embed.add_argument("--model", default="google/embeddinggemma-2")
+    embed.add_argument("--revision")
+    embed.add_argument("--dimensions", type=int)
+    embed.add_argument("--batch-size", type=int, default=32)
+    embed.set_defaults(handler=_embed)
+    retrieve = sub.add_parser("retrieve", help="search passages with lexical, semantic or hybrid ranking")
+    retrieve.add_argument("query")
+    retrieve.add_argument("--database", type=Path, required=True)
+    retrieve.add_argument("--mode", choices=["lexical", "semantic", "hybrid"],
+                          help="default: benchmark selection, otherwise hybrid")
+    retrieve.add_argument("--limit", type=int, default=10)
+    retrieve.add_argument("--vigente-al")
+    retrieve.add_argument("--include-unknown-dates", action="store_true")
+    retrieve.add_argument("--source")
+    retrieve.add_argument("--source-format", choices=["originale", "vigente", "multivigente"])
+    retrieve.add_argument("--tipo")
+    retrieve.set_defaults(handler=_retrieve)
+    benchmark = sub.add_parser("benchmark", help="evaluate retrieval against checked article references")
+    benchmark.add_argument("questions", type=Path)
+    benchmark.add_argument("--database", type=Path, required=True)
+    benchmark.add_argument("--mode", choices=["lexical", "semantic", "hybrid"], default="hybrid")
+    benchmark.add_argument("--limit", type=int, default=10)
+    benchmark.add_argument("--output", type=Path, required=True)
+    benchmark.set_defaults(handler=_benchmark)
+    compare = sub.add_parser("compare", help="compare lexical, Gemma and E5 retrieval on one fixed corpus")
+    compare.add_argument("questions", type=Path)
+    compare.add_argument("--database", type=Path, required=True)
+    compare.add_argument("--output", type=Path, required=True)
+    compare.set_defaults(handler=_compare)
     return parser
+
+
+def _prepare(args):
+    from .dataset import prepare_dataset
+    _print(prepare_dataset(args.snapshot, args.destination, args.max_chars), True)
+    return 0
+
+
+def _sample(args):
+    from .dataset import prepare_benchmark_sample
+    _print(prepare_benchmark_sample(args.snapshot, args.questions, args.destination), True)
+    return 0
+
+
+def _embed(args):
+    from .retrieval import Encoder, build_embeddings
+    _print(build_embeddings(args.database, Encoder(args.model, args.revision, args.dimensions),
+                            args.batch_size), True)
+    return 0
+
+
+def _retrieve(args):
+    from .retrieval import search
+    mode = args.mode
+    if mode is None:
+        with _connect(args.database) as db:
+            selected = db.execute("SELECT value FROM index_meta WHERE key='preferred_mode'").fetchone()
+        mode = selected[0] if selected else "hybrid"
+    rows = search(args.database, args.query, mode=mode, limit=args.limit,
+                  vigente_al=args.vigente_al, source=args.source, tipo=args.tipo,
+                  include_unknown=args.include_unknown_dates, source_format=args.source_format)
+    _print(rows, True)
+    return 0 if rows else 1
+
+
+def _benchmark(args):
+    from .dataset import write_json
+    from .retrieval import evaluate
+    result = evaluate(args.database, args.questions, mode=args.mode, limit=args.limit)
+    write_json(args.output, result)
+    _print({key: value for key, value in result.items() if key != "details"}, True)
+    return 0
+
+
+def _compare(args):
+    from .retrieval import compare_models
+    selection = compare_models(args.database, args.questions, args.output)
+    _print(selection["winner"], True)
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
     try:
         args = build_parser().parse_args(argv)
         return args.handler(args)
-    except (OSError, sqlite3.Error, json.JSONDecodeError, ValueError) as exc:
+    except (OSError, sqlite3.Error, json.JSONDecodeError, ValueError, ImportError) as exc:
         print(exc, file=sys.stderr)
         return 2

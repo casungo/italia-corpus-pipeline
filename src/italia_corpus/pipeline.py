@@ -1135,6 +1135,8 @@ def extract_and_push(
             memberships,
             fallbacks,
             {urn: {"path": path} for urn, path in carried_index.items()},
+            previous=previous,
+            source_editions={c["nomeCollezione"]: str(c.get("dataCreazione") or "") for c in collections},
         )
         write_delta(previous, manifest, snapshot)
         artifacts = build_artifacts(snapshot, root / "artifacts")

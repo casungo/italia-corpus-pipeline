@@ -211,8 +211,16 @@ def write_indexes(output: Path, candidates: list[Candidate], report: ConversionR
                   known_gaps: list[str] | None = None,
                   memberships: dict[str, set[str]] | None = None,
                   fallbacks: list[dict] | None = None,
-                  carried_index: dict[str, dict[str, str]] | None = None) -> dict:
+                  carried_index: dict[str, dict[str, str]] | None = None,
+                  previous: dict | None = None,
+                  source_editions: dict[str, str] | None = None) -> dict:
     memberships = memberships or {}
+    from importlib.resources import files
+
+    (output / "SOURCE_CONDITIONS.md").write_text(
+        files("italia_corpus").joinpath("SOURCE_CONDITIONS.md").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
     carried_index = carried_index or {}
     type_counts: Counter[str] = Counter()
     year_counts: Counter[str] = Counter()
@@ -262,6 +270,8 @@ def write_indexes(output: Path, candidates: list[Candidate], report: ConversionR
         "generated_at": datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
         "coverage_date": date.today().isoformat(),
         "source_format": "AKN",
+        "data_schema_version": 5,
+        "source_conditions": "SOURCE_CONDITIONS.md",
         "collections": {"requested": collections_requested, "downloaded": collections_downloaded},
         "fallbacks": fallbacks or [],
         "counts": {
@@ -280,6 +290,24 @@ def write_indexes(output: Path, candidates: list[Candidate], report: ConversionR
         "files": dict(sorted(report.hashes.items())),
         "document_articles": dict(sorted(report.document_articles.items())),
     }
+    now = manifest["generated_at"]
+    frozen = {row["collection"] for row in fallbacks or [] if not row.get("urn")}
+    previous_status = (previous or {}).get("collection_status", {})
+    manifest["collection_status"] = {
+        name: {
+            "checked_at": now,
+            "last_successful_refresh": previous_status.get(name, {}).get("last_successful_refresh")
+            if name in frozen else now,
+            "edition_label": (source_editions or {}).get(name),
+            "status": "preserved" if name in frozen else "refreshed",
+            "preserved_documents": sum(row.get("collection") == name and bool(row.get("urn"))
+                                       for row in fallbacks or []),
+        } for name in sorted(report.collections)
+    }
+    manifest["freshness_note"] = (
+        "coverage_date identifies the snapshot, not the validity or freshness of every act. "
+        "An upstream edition label is not a content fingerprint. Unknown previous refreshes are null."
+    )
     (output / "manifest.json").write_text(
         json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
         encoding="utf-8",
@@ -323,16 +351,23 @@ def build_sqlite(snapshot: Path, destination: Path) -> None:
               PRIMARY KEY (document_urn, anchor, version)
             );
             CREATE INDEX articles_validity ON articles(document_urn, valid_from, valid_to);
+            CREATE VIRTUAL TABLE articles_fts USING fts5(
+                document_urn UNINDEXED, anchor UNINDEXED, version UNINDEXED, text
+            );
         """)
         from .frontmatter import read_frontmatter
         for path in sorted((snapshot / "atti").glob("*.md")):
             metadata = read_frontmatter(path)
             raw = path.read_text(encoding="utf-8")
             body = raw.split("\n---\n", 1)[-1].strip()
+            def nullable(key: str):
+                value = metadata.get(key)
+                return None if value in {None, "null"} else value
+
             row = (
                 metadata.get("urn"), metadata.get("codice_redazionale"), metadata.get("tipo"),
                 metadata.get("data"), metadata.get("titolo"), metadata.get("stato_atto"),
-                metadata.get("entrata_in_vigore"), metadata.get("abrogazione_data"),
+                nullable("entrata_in_vigore"), nullable("abrogazione_data"),
                 path.relative_to(snapshot).as_posix(), body,
             )
             connection.execute("INSERT INTO documents VALUES (?,?,?,?,?,?,?,?,?,?)", row)
@@ -350,20 +385,20 @@ def build_sqlite(snapshot: Path, destination: Path) -> None:
                     "INSERT INTO articles VALUES (?,?,?,?,?,?)",
                     (row[0], match[1], versions[match[1]], match[2], match[3], article_text),
                 )
+                connection.execute("INSERT INTO articles_fts VALUES (?,?,?,?)",
+                                   (row[0], match[1], versions[match[1]], article_text))
         connection.commit()
     finally:
         connection.close()
 
 
 def _write_jsonl(snapshot: Path, destination: Path) -> None:
-    from .frontmatter import read_frontmatter
+    from .dataset import document_records
+
     with destination.open("w", encoding="utf-8", newline="\n") as stream:
-        for path in sorted((snapshot / "atti").glob("*.md")):
-            raw = path.read_text(encoding="utf-8")
-            record = read_frontmatter(path) | {
-                "path": path.relative_to(snapshot).as_posix(),
-                "text": raw.split("\n---\n", 1)[-1].strip(),
-            }
+        for record in document_records(snapshot):
+            if not record["path"].startswith("atti/"):
+                continue
             stream.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
 
 
@@ -410,10 +445,25 @@ def build_artifacts(snapshot: Path, artifacts: Path) -> list[Path]:
     parquet.write_table(table, parquet_path, compression="zstd")
     outputs.append(parquet_path)
     jsonl.unlink()
+    from .dataset import _parquet, chunk_records, document_records
+
+    chunks = artifacts / "chunks.jsonl"
+    with chunks.open("w", encoding="utf-8") as stream:
+        for document in document_records(snapshot):
+            for chunk in chunk_records(document, 1000):
+                stream.write(json.dumps(chunk, ensure_ascii=False) + "\n")
+    chunks_parquet = artifacts / "chunks.parquet"
+    _parquet(chunks, chunks_parquet)
+    outputs.append(chunks_parquet)
+    chunks_compressed = artifacts / "chunks.jsonl.zst"
+    with chunks.open("rb") as source, chunks_compressed.open("wb") as destination:
+        compressor.copy_stream(source, destination)
+    chunks.unlink()
+    outputs.append(chunks_compressed)
     sqlite_path = artifacts / "corpus.sqlite"
     build_sqlite(snapshot, sqlite_path)
     outputs.append(sqlite_path)
-    for name in ("manifest.json", "urn-index.json", "delta.json"):
+    for name in ("manifest.json", "urn-index.json", "delta.json", "SOURCE_CONDITIONS.md"):
         target = artifacts / name
         shutil.copy2(snapshot / name, target)
         outputs.append(target)

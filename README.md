@@ -215,3 +215,9 @@ python -m mypy
 ```
 
 La CI esegue parser, golden multi-collezione, sicurezza ZIP, riproducibilità, manifest, SQLite e controlli statici su Linux e Windows, oltre ad audit delle dipendenze e secret scanning. Le pubblicazioni complete sono affidate al container persistente; il rollout v4 e la transizione dal layout legacy sono descritti in `docs/rollout.md`.
+
+## Dataset e ricerca semantica
+
+I metadati di freschezza e i comandi locali `prepare`, `embed`, `retrieve` e `benchmark`
+sono descritti in [docs/data-and-retrieval.md](docs/data-and-retrieval.md). Le release
+includono anche `chunks.jsonl.zst` e `chunks.parquet`.

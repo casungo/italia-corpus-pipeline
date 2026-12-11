@@ -1527,7 +1527,8 @@ def test_hashing_and_artifacts_never_read_entire_files(tmp_path: Path, monkeypat
     assert {r["urn"] for r in records} == {
         read_frontmatter(snapshot / c.repo_path)["urn"] for c in chosen
     }
-    assert len(artifacts) == 8
+    assert len(artifacts) == 11
+    assert {"chunks.jsonl.zst", "chunks.parquet"} <= {p.name for p in artifacts}
 
 
 def test_upstream_check_ignores_date_changes_and_missing_local_cache(tmp_path: Path, monkeypatch) -> None:
