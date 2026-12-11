@@ -15,6 +15,7 @@ import xml.etree.ElementTree as ET
 from datetime import date, datetime, timedelta, timezone
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from html.parser import HTMLParser
+from itertools import groupby
 from pathlib import Path
 from urllib.parse import parse_qs, urljoin, urlparse, urlunparse
 
@@ -28,9 +29,21 @@ from .gazzetta import BASE, SERIES, Collector, Page, official_url, reject_error_
 
 logger = logging.getLogger(__name__)
 
+NORMATIVE_TEXT_SOURCES = (
+    "atto-serie_generale-originario",
+    "testuale-serie_generale",
+    "testuale-corte_costituzionale",
+    "testuale-unione_europea",
+    "testuale-regioni",
+)
+
 
 class MissingPublication(ValueError):
     """The official site reports that an individual publication or act is unavailable."""
+
+
+class NonTextualPublication(ValueError):
+    """The official fascicle is available in graphical form only."""
 
 
 class SearchForm(HTMLParser):
@@ -67,7 +80,8 @@ def canonical_url(url: str) -> str:
     return urlunparse(parts._replace(query="&".join(sorted(parts.query.split("&")))))
 
 
-def discover_sources(collector: Collector) -> list[dict]:
+def discover_sources(collector: Collector, *, kinds: tuple[str, ...] = ("pdf", "text"),
+                     source_filter: tuple[str, ...] = ()) -> list[dict]:
     def daily_page(url: str) -> bytes:
         path = collector.cache / hashlib.sha256(official_url(url).encode()).hexdigest()
         refresh = not path.is_file() or time.time() - path.stat().st_mtime > 86400
@@ -84,36 +98,39 @@ def discover_sources(collector: Collector) -> list[dict]:
         raise ValueError("archive landing pages contain no recognizable search links")
     sources = []
     for seed in sorted(seeds):
+        path = urlparse(seed).path
+        source_id = path.removeprefix("/ricerca/").replace("/", "-")
+        kind = "pdf" if path.startswith("/ricerca/pdf/") else "text"
+        if kind not in kinds or (source_filter and source_id not in source_filter):
+            continue
         form = SearchForm(daily_page(seed).decode("utf-8"))
         normative = parse_qs(urlparse(seed).query).get("normativi") == ["true"]
         if normative and form.action:
             form.years = list(range(1861, datetime.now(timezone.utc).year + 1))
         if not form.action or not form.years:
             raise ValueError(f"unrecognized archive search form: {seed}")
-        path = urlparse(seed).path
         series = next((key for key, name in SERIES.items() if name in path.split("/")), None)
-        sources.append({"id": path.removeprefix("/ricerca/").replace("/", "-"),
-                        "url": seed, "action": form.action, "years": sorted(set(form.years)),
-                        "kind": "pdf" if path.startswith("/ricerca/pdf/") else "text",
+        sources.append({"id": source_id, "url": seed, "action": form.action,
+                        "years": sorted(set(form.years)), "kind": kind,
                         "series": series, "mode": "acts" if normative else "issues"})
     return sources
 
 
-def rss_updates(collector: Collector) -> dict:
+def rss_updates(collector: Collector, *, series: tuple[str, ...] = tuple(SERIES)) -> dict:
     feeds = {}
-    for series in SERIES:
-        url = f"{BASE}/rss/{series.upper()}"
+    for code in series:
+        url = f"{BASE}/rss/{code.upper()}"
         try:
             root = ET.fromstring(collector.get(url, refresh=True))
             channel = root.find("channel")
             if root.tag != "rss" or channel is None or not channel.findtext("link"):
                 raise ValueError("unrecognized RSS feed")
-            feeds[series] = {"url": url, "issue": canonical_url(channel.findtext("link", "")),
+            feeds[code] = {"url": url, "issue": canonical_url(channel.findtext("link", "")),
                              "acts": [canonical_url(item.findtext("link", ""))
                                       for item in channel.findall("item") if item.findtext("link")],
                              "checked_at": datetime.now(timezone.utc).isoformat()}
         except (ValueError, ET.ParseError, OSError) as exc:
-            feeds[series] = {"url": url, "error": str(exc)}
+            feeds[code] = {"url": url, "error": str(exc)}
     write_json(collector.destination / "rss.json", feeds)
     return feeds
 
@@ -164,8 +181,58 @@ def _database(destination: Path) -> sqlite3.Connection:
         CREATE TABLE IF NOT EXISTS acts (
             url TEXT PRIMARY KEY, status TEXT NOT NULL, record TEXT, error TEXT
         );
+        CREATE TABLE IF NOT EXISTS issue_acts (
+            issue_url TEXT NOT NULL, act_url TEXT NOT NULL, PRIMARY KEY(act_url, issue_url)
+        );
     """)
+    columns = {row["name"] for row in db.execute("PRAGMA table_info(acts)")}
+    indexed = {"series": "TEXT", "urn": "TEXT", "articles": "INTEGER", "source_id": "TEXT"}
+    if indexed.keys() - columns or not db.execute("PRAGMA user_version").fetchone()[0]:
+        with db:
+            db.execute("BEGIN")
+            for name, kind in indexed.items():
+                if name not in columns:
+                    db.execute(f"ALTER TABLE acts ADD COLUMN {name} {kind}")
+            db.execute("""
+                WITH act_sources AS MATERIALIZED (
+                    SELECT w.url, min(w.source) AS source
+                    FROM window_items w JOIN publications p ON p.url=w.url
+                    WHERE p.kind='act' GROUP BY w.url
+                )
+                UPDATE acts SET
+                    series=coalesce(series, json_extract(record, '$.series')),
+                    urn=coalesce(urn, json_extract(record, '$.urn')),
+                    articles=coalesce(articles, json_extract(record, '$.articles')),
+                    source_id=coalesce(source_id, json_extract(record, '$.source_id'),
+                        (SELECT source FROM act_sources WHERE act_sources.url=acts.url))
+                WHERE status='complete' AND json_valid(record)
+                    AND (series IS NULL OR urn IS NULL OR articles IS NULL OR source_id IS NULL)
+            """)
+            db.execute("""
+                UPDATE publications SET metadata=json_object(
+                    'urn', json_extract(metadata, '$.act.urn'),
+                    'series', json_extract(metadata, '$.act.series'),
+                    'articles', json_extract(metadata, '$.act.articles'))
+                WHERE kind='act' AND metadata IS NOT NULL AND json_type(metadata, '$.act')='object'
+            """)
+            db.execute("PRAGMA user_version=1")
+    db.execute("CREATE INDEX IF NOT EXISTS acts_export ON acts(status, series, articles, urn, url)")
     return db
+
+
+class ArchiveCheckpoint:
+    def __init__(self, db: sqlite3.Connection):
+        self.db = db
+        self.items = 0
+        self.last_commit = time.monotonic()
+
+    def save(self, *, force: bool = False) -> None:
+        self.items += 1
+        now = time.monotonic()
+        if force or self.items >= 50 or now - self.last_commit >= 2:
+            self.db.commit()
+            self.last_commit = now
+            self.items = 0
 
 
 def normative_links(collector: Collector, source: dict, year: int) -> dict[str, str]:
@@ -217,22 +284,59 @@ def normative_links(collector: Collector, source: dict, year: int) -> dict[str, 
     return found
 
 
+def _file_checksum(destination: Path, relative: str | None) -> str | None:
+    if not relative or not (path := destination / relative).is_file():
+        return None
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
 def verify_archive(db: sqlite3.Connection, destination: Path) -> int:
-    """Explicit disk audit; daily updates do not reread every archived PDF."""
+    """Audit the archived PDF and XML files and reopen windows that need repair."""
     damaged = 0
-    for row in db.execute("SELECT url,path,sha256 FROM publications WHERE status='complete' AND kind IN ('pdf','act')").fetchall():
-        path = destination / row["path"]
-        digest = hashlib.sha256()
-        if path.is_file():
-            with path.open("rb") as stream:
-                for block in iter(lambda: stream.read(1024 * 1024), b""):
-                    digest.update(block)
-        if not path.is_file() or digest.hexdigest() != row["sha256"]:
+    error = "disk verification failed"
+    for row in db.execute("""
+        SELECT url,path,sha256 FROM publications p WHERE status='complete' AND
+            (kind='pdf' OR (kind='act' AND NOT EXISTS (SELECT 1 FROM acts a WHERE a.url=p.url)))
+    """).fetchall():
+        digest = _file_checksum(destination, row["path"])
+        if digest is None or digest != row["sha256"]:
             damaged += 1
-            db.execute("UPDATE publications SET status='pending',error='disk verification failed' WHERE url=?", (row["url"],))
+            db.execute("UPDATE publications SET status='pending',error=? WHERE url=?", (error, row["url"]))
+    rows = db.execute("""
+        SELECT url,series,json_extract(record,'$.path') AS path,
+            json_extract(record,'$.xml_sha256') AS sha256,
+            json_extract(record,'$.publication_date') AS published
+        FROM acts WHERE status='complete' ORDER BY path
+    """).fetchall()
+    for path, group in groupby(rows, key=lambda row: row["path"]):
+        records = list(group)
+        digest = _file_checksum(destination, path)
+        # Alternate official URLs can share the same XML destination.
+        if digest is not None and any(digest == row["sha256"] for row in records):
+            continue
+        damaged += 1
+        for row in records:
+            db.execute("UPDATE acts SET status='pending',error=? WHERE url=?", (error, row["url"]))
+            db.execute("""
+                UPDATE publications SET status='pending',error=?
+                WHERE url=? OR url IN (SELECT issue_url FROM issue_acts WHERE act_url=?)
+            """, (error, row["url"], row["url"]))
+            # Legacy issue checkpoints did not store their act URLs. Reopen
+            # fascicles with the act's verified series and publication date.
+            if SERIES.get(row["series"]) and row["published"]:
+                db.execute("""
+                    UPDATE publications SET status='pending',error=?
+                    WHERE kind='issue' AND status='complete' AND url GLOB ?
+                        AND instr(url || '&', ?) > 0
+                        AND NOT EXISTS (SELECT 1 FROM issue_acts WHERE act_url=?)
+                """, (error, f"{BASE}/gazzetta/{SERIES[row['series']]}/caricaDettaglio?*",
+                      f"dataPubblicazioneGazzetta={row['published']}&", row["url"]))
+    # Keep the invalidations and their windows in the same transaction.
     db.execute("""UPDATE windows SET status='pending' WHERE EXISTS (
         SELECT 1 FROM window_items w JOIN publications p ON p.url=w.url
-        WHERE w.source=windows.source AND w.year=windows.year AND p.kind<>'p7m' AND p.status<>'complete')""")
+        WHERE w.source=windows.source AND w.year=windows.year AND p.kind<>'p7m'
+            AND p.status NOT IN ('complete','non_textual'))""")
     db.commit()
     return damaged
 
@@ -385,12 +489,16 @@ def pdf_download_results(destination: Path, rows: list, workers: int,
                 yield row, info, error, drained
 
 
-def _acquire_archived_act(collector: Collector, db: sqlite3.Connection, url: str, series: str) -> dict:
-    previous = db.execute("SELECT record FROM acts WHERE url=? AND status='complete'", (url,)).fetchone()
+def _acquire_archived_act(collector: Collector, db: sqlite3.Connection, url: str, series: str,
+                          source_id: str | None = None) -> dict:
+    previous = db.execute("SELECT record,source_id FROM acts WHERE url=? AND status='complete'", (url,)).fetchone()
     if previous:
         record: dict = json.loads(previous[0])
         path = collector.destination / record["path"]
-        if path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest() == record["xml_sha256"]:
+        size = record.get("xml_bytes")
+        if path.is_file() and (size is None or path.stat().st_size == size):
+            if source_id is not None and previous["source_id"] is None:
+                db.execute("UPDATE acts SET source_id=? WHERE url=?", (source_id, url))
             return record
     try:
         try:
@@ -403,15 +511,40 @@ def _acquire_archived_act(collector: Collector, db: sqlite3.Connection, url: str
             raise MissingPublication(f"HTTP 400 acquiring act {url}: {exc}") from exc
     except Exception as exc:
         status = "missing" if isinstance(exc, MissingPublication) else "failed"
-        db.execute("INSERT OR REPLACE INTO acts VALUES (?,?,NULL,?)", (url, status, str(exc)))
-        db.commit()
+        db.execute("INSERT OR REPLACE INTO acts(url,status,error,series,source_id) VALUES (?,?,?,?,?)",
+                   (url, status, str(exc), series, source_id))
         raise
-    db.execute("INSERT OR REPLACE INTO acts VALUES (?,'complete',?,NULL)", (url, json.dumps(record)))
-    db.commit()
+    db.execute("""
+        INSERT OR REPLACE INTO acts(url,status,record,series,urn,articles,source_id)
+        VALUES (?,'complete',?,?,?,?,?)
+    """, (url, json.dumps(record), series, record.get("urn"), record.get("articles"), source_id))
     return record
 
 
-def acquire_issue(collector: Collector, db: sqlite3.Connection, url: str, series: str) -> dict:
+def _graphical_issue_link(link: str, label: str, identity: dict[str, list[str]], series: str) -> bool:
+    parsed = urlparse(link)
+    if parsed.path == "/gu/vediPermalink":
+        query = parse_qs(parsed.query)
+        matches_issue = (all(identity.get(key) and query.get(key) == identity[key]
+                             for key in ("dataPubblicazioneGazzetta", "numeroGazzetta"))
+                         and query.get("tipoSerie") == [SERIES[series]])
+        if matches_issue:
+            canonical_url(link)
+        return matches_issue
+    direct_pdf = (parsed.path == "/do/gazzetta/downloadPdf"
+                  or parsed.path.endswith("/caricaPdf")
+                  or (parsed.path.startswith("/do/gazzetta/") and parsed.path.endswith("/pdfPaginato")))
+    # The generic "Formato Grafico PDF" navigation link appears on unrelated pages too.
+    linked_pdf = (parsed.path not in {"", "/", "/caricaHtml"}
+                  and any(text in label.casefold() for text in ("visualizza pdf", "formato grafico")))
+    if direct_pdf or linked_pdf:
+        canonical_url(link)
+        return True
+    return False
+
+
+def acquire_issue(collector: Collector, db: sqlite3.Connection, url: str, series: str,
+                  *, source_id: str | None = None) -> dict:
     pending = [url]
     visited: set[str] = set()
     acts: set[str] = set()
@@ -421,33 +554,53 @@ def acquire_issue(collector: Collector, db: sqlite3.Connection, url: str, series
         if current in visited:
             continue
         visited.add(current)
-        page = Page(collector.get(current).decode("utf-8"))
-        acts.update(canonical_url(u) for u, _ in page.links if "caricaDettaglioAtto/" in u)
+        raw = collector.get(current)
+        reject_error_page(raw, current)
+        html = raw.decode("utf-8")
+        if re.search(r"<(?:title|h1)\b[^>]*>[^<]*\b(?:manutenzione|maintenance|service unavailable"
+                     r"|access denied|request rejected|errore)\b", html, flags=re.IGNORECASE):
+            raise ValueError(f"Gazzetta issue error page: {current}")
+        page = Page(html)
+        page_acts = {canonical_url(u) for u, _ in page.links if "caricaDettaglioAtto/" in u}
+        supplements = []
         for link, _ in page.links:
             query = parse_qs(urlparse(link).query)
             if (urlparse(link).path.startswith("/gazzetta/") and "caricaDettaglio" in link
-                    and all(query.get(k) == identity.get(k) for k in (
+                    and all(identity.get(k) and query.get(k) == identity[k] for k in (
                         "dataPubblicazioneGazzetta", "numeroGazzetta"))):
                 linked = canonical_url(link)
                 if linked not in visited:
-                    pending.append(linked)
+                    supplements.append(linked)
+        if not page_acts and not supplements and not any(
+                _graphical_issue_link(link, label, identity, series) for link, label in page.links):
+            raise ValueError(f"issue has no recognizable acts: {current}")
+        acts.update(page_acts)
+        pending.extend(supplements)
     if not acts:
-        raise ValueError(f"issue has no recognizable acts: {url}")
+        raise NonTextualPublication(f"official issue has no article text links: {url}")
+    ordered_acts = sorted(acts)
+    db.executemany("INSERT OR IGNORE INTO issue_acts(issue_url,act_url) VALUES (?,?)",
+                   ((url, act) for act in ordered_acts))
+    checkpoint = ArchiveCheckpoint(db)
     missing = []
-    for act in sorted(acts):
-        try:
-            _acquire_archived_act(collector, db, act, series)
-        except MissingPublication as exc:
-            missing.append(str(exc))
-        except Exception as exc:
-            raise ValueError(f"Act failed in {url}: {exc}") from exc
+    try:
+        for act in ordered_acts:
+            try:
+                _acquire_archived_act(collector, db, act, series, source_id)
+            except MissingPublication as exc:
+                missing.append(str(exc))
+            except Exception as exc:
+                raise ValueError(f"Act failed in {url}: {exc}") from exc
+            checkpoint.save()
+    finally:
+        checkpoint.save(force=True)
     if missing:
         raise MissingPublication(f"{len(missing)} acts missing in {url}: {missing[0]}")
     return {"acts": len(acts), "issue_pages": sorted(visited)}
 
 
 def archive(destination: Path, *, since_year: int = 1861, until_year: int | None = None,
-            kinds: tuple[str, ...] = ("pdf", "text"), source_filter: tuple[str, ...] = (),
+            kinds: tuple[str, ...] = ("text",), source_filter: tuple[str, ...] = (),
             max_downloads: int | None = None, verify: bool = False, pdf_workers: int = 2) -> dict:
     """A one-shot run; complete historical years stay cached, current years are rediscovered."""
     import fcntl
@@ -460,29 +613,45 @@ def archive(destination: Path, *, since_year: int = 1861, until_year: int | None
         raise ValueError("max_downloads must be positive")
     if pdf_workers not in {1, 2, 4}:
         raise ValueError("pdf_workers must be 1, 2 or 4")
+    if kinds == ("text",) and not source_filter:
+        source_filter = NORMATIVE_TEXT_SOURCES
     destination.mkdir(parents=True, exist_ok=True)
     with (destination / ".archive.lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         from importlib.resources import files
         (destination / "SOURCE_CONDITIONS.md").write_text(
             files("italia_corpus").joinpath("SOURCE_CONDITIONS.md").read_text(encoding="utf-8"), encoding="utf-8")
-        write_json(destination / "archive-progress.json", {
-            "pid": os.getpid(), "phase": "initializing", "updated_at": datetime.now(timezone.utc).isoformat()})
+        downloaded = 0
+
+        def progress(phase: str, **window: str | int) -> float:
+            write_json(destination / "archive-progress.json", {
+                "pid": os.getpid(), "phase": phase, **window, "downloaded_this_run": downloaded,
+                "updated_at": datetime.now(timezone.utc).isoformat()})
+            return time.monotonic()
+
+        progress("initializing")
         collector = Collector(destination)
-        sources = discover_sources(collector)
+        sources = discover_sources(collector, kinds=kinds, source_filter=source_filter)
         write_json(destination / "sources.json", sources)
         if set(source_filter) - {s["id"] for s in sources}:
             raise ValueError("unknown archive source; see sources.json")
-        rss_updates(collector)
+        if end >= current_year:
+            series = tuple(code for code in SERIES if any(s["series"] == code for s in sources))
+            if source_filter or kinds == ("text",):
+                rss_updates(collector, series=series)
+            else:
+                rss_updates(collector)
         db = _database(destination)
-        db.execute("UPDATE publications SET status='excluded',error='signed copies excluded by user' WHERE kind='p7m' AND status<>'complete'")
-        db.commit()
-        if verify:
-            verify_archive(db, destination)
-        downloaded = 0
+        checkpoint = ArchiveCheckpoint(db)
         pacer = PDFRequestPacer()
         stopped = False
+        final_phase = "interrupted"
+        window: dict[str, str | int] = {}
         try:
+            db.execute("UPDATE publications SET status='excluded',error='signed copies excluded by user' WHERE kind='p7m' AND status<>'complete'")
+            db.commit()
+            if verify:
+                verify_archive(db, destination)
             tasks = [(source, year) for source in sources for year in source["years"]
                      if source["kind"] in kinds and since_year <= year <= end
                      and (not source_filter or source["id"] in source_filter)]
@@ -495,12 +664,11 @@ def archive(destination: Path, *, since_year: int = 1861, until_year: int | None
             for source, year in tasks:
                 prior = db.execute("SELECT status FROM windows WHERE source=? AND year=?",
                                    (source["id"], year)).fetchone()
-                if year < current_year and prior and prior[0] == "complete":
+                if year < current_year and prior and prior[0] in {"complete", "non_textual"}:
                     continue
                 logger.info("Archive %s %s: discovery", source["id"], year)
-                write_json(destination / "archive-progress.json", {
-                    "pid": os.getpid(), "phase": "discovery", "source": source["id"], "year": year,
-                    "updated_at": datetime.now(timezone.utc).isoformat(), "downloaded_this_run": downloaded})
+                window = {"source": source["id"], "year": year}
+                progress("discovery", **window)
                 try:
                     data = {"annoPubblicazione": str(year), "cerca": "Cerca"}
                     if source.get("mode") == "acts":
@@ -508,18 +676,20 @@ def archive(destination: Path, *, since_year: int = 1861, until_year: int | None
                     else:
                         raw = collector.request(source["action"], data=data, refresh=year == current_year)
                         links = result_links(raw.decode("utf-8"), source["kind"], year)
-                    for url, kind in links.items():
-                        db.execute("INSERT OR IGNORE INTO publications(url,kind) VALUES (?,?)", (url, kind))
-                        db.execute("INSERT OR IGNORE INTO window_items VALUES (?,?,?)", (source["id"], year, url))
+                    db.executemany("INSERT OR IGNORE INTO publications(url,kind) VALUES (?,?)", links.items())
+                    db.executemany("INSERT OR IGNORE INTO window_items VALUES (?,?,?)",
+                                   ((source["id"], year, url) for url in links))
                     db.execute("INSERT OR REPLACE INTO windows VALUES (?,?,'pending',?,NULL)",
                                (source["id"], year, datetime.now(timezone.utc).isoformat()))
-                    db.commit()
+                    checkpoint.save(force=True)
                     rows = db.execute("""SELECT p.* FROM publications p JOIN window_items w ON p.url=w.url
                         WHERE w.source=? AND w.year=? AND p.kind<>'p7m' ORDER BY p.url""", (source["id"], year)).fetchall()
                     failures = 0
                     first_error = None
                     pending_rows = []
                     for row in rows:
+                        if row["status"] == "non_textual":
+                            continue
                         if row["status"] == "complete":
                             if row["kind"] == "issue":
                                 continue
@@ -536,6 +706,8 @@ def archive(destination: Path, *, since_year: int = 1861, until_year: int | None
                         results = pdf_download_results(destination, pending_rows, pdf_workers, pacer)
                     else:
                         results = ((row, None, None, True) for row in pending_rows)
+                    progress_at = progress("acquiring", **window) if pending_rows else time.monotonic()
+                    progress_items = 0
                     for row, prepared, error, downloads_drained in results:
                         if source["kind"] != "pdf" and shutil.disk_usage(destination).free < 20 * 1024 ** 3:
                             raise OSError("less than 20 GiB free; archive paused without deleting data")
@@ -543,53 +715,70 @@ def archive(destination: Path, *, since_year: int = 1861, until_year: int | None
                             if error:
                                 raise error
                             if row["kind"] == "issue":
-                                info = acquire_issue(collector, db, row["url"], source["series"])
+                                info = metadata = acquire_issue(collector, db, row["url"], source["series"],
+                                                                source_id=source["id"])
                             elif row["kind"] == "act":
-                                record = _acquire_archived_act(collector, db, row["url"], source["series"])
+                                record = _acquire_archived_act(collector, db, row["url"],
+                                                               source["series"], source["id"])
                                 path = destination / record["path"]
                                 info = {"path": record["path"], "sha256": record["xml_sha256"],
-                                        "bytes": path.stat().st_size, "act": record}
+                                        "bytes": path.stat().st_size}
+                                metadata = {key: record[key] for key in ("urn", "series", "articles")}
                             else:
                                 assert prepared is not None
-                                info = prepared
+                                info = metadata = prepared
                             db.execute("""UPDATE publications SET status='complete',path=?,sha256=?,bytes=?,
                                 metadata=?,error=NULL WHERE url=?""", (
-                                info.get("path"), info.get("sha256"), info.get("bytes"), json.dumps(info), row["url"]))
+                                info.get("path"), info.get("sha256"), info.get("bytes"),
+                                json.dumps(metadata), row["url"]))
                             downloaded += 1
                             logger.info("Archived %s %s (%s)", source["id"], year, downloaded)
-                            write_json(destination / "archive-progress.json", {
-                                "pid": os.getpid(), "phase": "acquiring", "source": source["id"], "year": year,
-                                "updated_at": datetime.now(timezone.utc).isoformat(), "downloaded_this_run": downloaded})
-                        except MissingPublication as exc:
-                            first_error = first_error or str(exc)
-                            status = "partial" if row["kind"] == "issue" else "missing"
+                        except (MissingPublication, NonTextualPublication) as exc:
+                            if isinstance(exc, NonTextualPublication):
+                                status = "non_textual"
+                                logger.info("Archive fascicle has graphical text only: %s", exc)
+                            else:
+                                first_error = first_error or str(exc)
+                                status = "partial" if row["kind"] == "issue" else "missing"
+                                logger.warning("Archive publication incomplete: %s", exc)
                             db.execute("""UPDATE publications SET status=?,path=NULL,sha256=NULL,
                                 bytes=NULL,metadata=NULL,error=? WHERE url=?""",
                                 (status, str(exc), row["url"]))
-                            logger.warning("Archive publication incomplete: %s", exc)
                         except Exception as exc:
                             if not failures:
                                 first_error = str(exc)
                             failures += 1
                             db.execute("UPDATE publications SET status='failed',error=? WHERE url=?", (str(exc), row["url"]))
+                            checkpoint.save(force=True)
                             logger.error("Archive publication failed: %s", exc)
-                        db.commit()
+                        checkpoint.save(force=row["kind"] == "issue")
+                        progress_items += 1
+                        if progress_items >= 25 or time.monotonic() - progress_at >= 5:
+                            progress_at = progress("acquiring", **window)
+                            progress_items = 0
                         if failures >= 3 and downloads_drained:
                             break
                     stopped = limited
                     if not limited or first_error:
-                        missing = db.execute("""SELECT count(*) FROM window_items w JOIN publications p ON p.url=w.url
-                            WHERE w.source=? AND w.year=? AND p.kind<>'p7m' AND p.status<>'complete'""", (source["id"], year)).fetchone()[0]
+                        unfinished, non_textual, total = db.execute("""
+                            SELECT sum(p.status NOT IN ('complete','non_textual')),
+                                sum(p.status='non_textual'), count(*)
+                            FROM window_items w JOIN publications p ON p.url=w.url
+                            WHERE w.source=? AND w.year=? AND p.kind<>'p7m'
+                        """, (source["id"], year)).fetchone()
+                        status = "partial" if unfinished else "complete"
+                        if total and non_textual == total:
+                            status = "non_textual"
                         db.execute("UPDATE windows SET status=?,error=? WHERE source=? AND year=?", (
-                            "partial" if missing else "complete", first_error, source["id"], year))
-                        db.commit()
+                            status, first_error, source["id"], year))
+                    checkpoint.save(force=True)
                     if failures:
                         # Stop instead of retrying a blocked or unavailable site across centuries.
                         stopped = True
                 except Exception as exc:
                     db.execute("INSERT OR REPLACE INTO windows VALUES (?,?,'failed',?,?)", (
                         source["id"], year, datetime.now(timezone.utc).isoformat(), str(exc)))
-                    db.commit()
+                    checkpoint.save(force=True)
                     logger.error("Archive window failed: %s", exc)
                     stopped = True
                 if stopped:
@@ -603,11 +792,21 @@ def archive(destination: Path, *, since_year: int = 1861, until_year: int | None
                        "downloaded_this_run": downloaded, "bounded_or_interrupted": stopped,
                        "publications": [dict(row) for row in db.execute(
                            "SELECT kind,status,count(*) AS count,sum(bytes) AS bytes FROM publications GROUP BY kind,status")],
-                       "windows": [dict(row) for row in db.execute(
-                           "SELECT source,status,count(*) AS count FROM windows GROUP BY source,status")],
+                       "windows": [dict(row) for row in db.execute("""
+                           SELECT source,status,count(*) AS count, sum((
+                               SELECT count(*) FROM window_items w JOIN publications p ON p.url=w.url
+                               WHERE w.source=windows.source AND w.year=windows.year
+                                   AND p.status='non_textual'
+                           )) AS non_textual FROM windows GROUP BY source,status
+                       """)],
                        "acts": [dict(row) for row in db.execute("SELECT status,count(*) AS count FROM acts GROUP BY status")],
                        "published": False, "pdf_text_extraction": "not performed", "historical_revalidation": "explicit only"}
             write_json(destination / "archive-status.json", summary)
+            final_phase = "paused" if stopped else "complete"
             return summary
         finally:
-            db.close()
+            try:
+                db.commit()
+            finally:
+                db.close()
+            progress(final_phase, **window)

@@ -58,6 +58,60 @@ def test_rss_upgrades_official_http_links_and_preserves_series(tmp_path, monkeyp
         ga.canonical_url('http://evil.test/a')
 
 
+def test_archive_discovers_only_the_five_normative_text_catalogs_by_default(tmp_path, monkeypatch):
+    seed_paths = (
+        "/ricerca/atto/serie_generale/originario?normativi=true",
+        "/ricerca/testuale/serie_generale",
+        "/ricerca/testuale/corte_costituzionale",
+        "/ricerca/testuale/unione_europea",
+        "/ricerca/testuale/regioni",
+        "/ricerca/testuale/concorsi",
+        "/ricerca/pdf/serie_generale/3/0/0",
+    )
+    expected_ids = (
+        "atto-serie_generale-originario", "testuale-serie_generale", "testuale-corte_costituzionale",
+        "testuale-unione_europea", "testuale-regioni",
+    )
+    year = datetime.now(timezone.utc).year
+    requested = []
+
+    def get(self, url, **kwargs):
+        requested.append(url)
+        if url in {"/homePostLogin", "/homeArchivi"}:
+            return "".join(f'<a href="{seed}">catalogo</a>' for seed in seed_paths).encode()
+        if url.startswith(ga.BASE + "/rss/"):
+            return b"<rss><channel><link>/eli/gu/2026/10/22/246/SG/html</link></channel></rss>"
+        if url.removeprefix(ga.BASE) not in seed_paths:
+            pytest.fail(f"unexpected GET {url}")
+        return (f'<form id="ricercaBean" action="/do/search"><select name="annoPubblicazione">'
+                f'<option value="{year}"></select></form>').encode()
+
+    monkeypatch.setattr(Collector, "get", get)
+    monkeypatch.setattr(Collector, "request", lambda *a, **kw: b"La ricerca non ha prodotto risultati: nessun risultato")
+    monkeypatch.setattr(ga, "normative_links", lambda *a: {})
+    result = ga.archive(tmp_path, since_year=year)
+    assert ga.NORMATIVE_TEXT_SOURCES == expected_ids
+    assert result["requested"]["kinds"] == ["text"]
+    assert result["requested"]["sources"] == list(expected_ids)
+    assert result["requested_source_years"] == 5
+    assert requested[:2] == ["/homePostLogin", "/homeArchivi"]
+    assert set(requested[2:7]) == {ga.BASE + seed for seed in seed_paths[:5]}
+    assert requested[7:] == [ga.BASE + f"/rss/{code}" for code in ("SG", "S1", "S2", "S3")]
+
+    requested.clear()
+    ga.archive(tmp_path, since_year=year, source_filter=("testuale-concorsi",))
+    assert requested == ["/homePostLogin", "/homeArchivi", ga.BASE + seed_paths[5], ga.BASE + "/rss/S4"]
+
+    requested.clear()
+    ga.archive(tmp_path, since_year=year - 1, until_year=year - 1)
+    assert set(requested[2:]) == {ga.BASE + seed for seed in seed_paths[:5]}
+
+    requested.clear()
+    all_sources = ga.discover_sources(Collector(tmp_path))
+    assert len(all_sources) == len(seed_paths)
+    assert set(requested[2:]) == {ga.BASE + seed for seed in seed_paths}
+
+
 def test_http_200_rejection_is_never_cached(tmp_path, monkeypatch):
     c = Collector(tmp_path)
     class Response:
@@ -105,7 +159,7 @@ def test_old_pending_signed_copies_do_not_block_or_trigger_downloads(tmp_path, m
     db.execute('INSERT INTO window_items VALUES (?,?,?)', ('pdf-test', year, signed))
     db.commit()
     db.close()
-    result = ga.archive(tmp_path, since_year=year)
+    result = ga.archive(tmp_path, since_year=year, kinds=("pdf",))
     assert sorted(calls) == sorted(urls) and result['windows'][0]['status'] == 'complete'
     db = sqlite3.connect(tmp_path/'archive.sqlite')
     assert db.execute('SELECT status FROM publications WHERE url=?', (signed,)).fetchone()[0] == 'excluded'
@@ -116,8 +170,8 @@ def setup_archive(tmp_path, monkeypatch, year):
     monkeypatch.setattr(ga.shutil, 'disk_usage', lambda p: SimpleNamespace(free=100 * 1024**3))
     source = {'id': 'pdf-test', 'kind': 'pdf', 'series': 'sg', 'years': [year], 'action': ga.BASE+'/search'}
     urls = [ga.BASE+f'/do/gazzetta/downloadPdf?dataPubblicazioneGazzetta={year}010{i}&estensione=pdf' for i in [1, 2]]
-    monkeypatch.setattr(ga, 'discover_sources', lambda c: [source])
-    monkeypatch.setattr(ga, 'rss_updates', lambda c: {})
+    monkeypatch.setattr(ga, 'discover_sources', lambda c, **kwargs: [source])
+    monkeypatch.setattr(ga, 'rss_updates', lambda c, **kwargs: {})
     monkeypatch.setattr(Collector, 'request', lambda *a, **kw: ''.join(f'<a href="{u}">PDF</a>' for u in urls).encode())
     calls = []
     def download(c, url, kind, **kwargs):
@@ -132,29 +186,29 @@ def setup_archive(tmp_path, monkeypatch, year):
 def test_bounded_run_resumes_without_downloading_saved_assets(tmp_path, monkeypatch):
     year = datetime.now(timezone.utc).year - 1
     calls, urls = setup_archive(tmp_path, monkeypatch, year)
-    first = ga.archive(tmp_path, since_year=year, max_downloads=1)
+    first = ga.archive(tmp_path, since_year=year, kinds=("pdf",), max_downloads=1)
     assert first['bounded_or_interrupted'] and calls == [urls[0]]
     assert first['windows'][0]['status'] == 'pending'
-    second = ga.archive(tmp_path, since_year=year)
+    second = ga.archive(tmp_path, since_year=year, kinds=("pdf",))
     assert sorted(calls) == sorted(urls) and second['windows'][0]['status'] == 'complete'
     monkeypatch.setattr(Collector, 'request', lambda *a, **kw: pytest.fail('historical year should stay cached'))
-    assert ga.archive(tmp_path, since_year=year)['downloaded_this_run'] == 0
+    assert ga.archive(tmp_path, since_year=year, kinds=("pdf",))['downloaded_this_run'] == 0
 
 
 def test_current_year_rechecks_catalogue_but_reuses_downloads(tmp_path, monkeypatch):
     year = datetime.now(timezone.utc).year
     calls, urls = setup_archive(tmp_path, monkeypatch, year)
-    ga.archive(tmp_path, since_year=year)
-    assert ga.archive(tmp_path, since_year=year)['downloaded_this_run'] == 0
+    ga.archive(tmp_path, since_year=year, kinds=("pdf",))
+    assert ga.archive(tmp_path, since_year=year, kinds=("pdf",))['downloaded_this_run'] == 0
     assert sorted(calls) == sorted(urls)
 
 
 def test_explicit_verification_repairs_a_damaged_historical_asset(tmp_path, monkeypatch):
     year = datetime.now(timezone.utc).year - 1
     calls, urls = setup_archive(tmp_path, monkeypatch, year)
-    ga.archive(tmp_path, since_year=year)
+    ga.archive(tmp_path, since_year=year, kinds=("pdf",))
     (tmp_path/'one.pdf').write_bytes(b'damaged')
-    ga.archive(tmp_path, since_year=year, verify=True)
+    ga.archive(tmp_path, since_year=year, kinds=("pdf",), verify=True)
     assert sorted(calls) == sorted(urls + [urls[0]])
 
 
@@ -164,7 +218,7 @@ def test_failure_leaves_window_partial_and_retryable(tmp_path, monkeypatch):
     def fail(*args, **kwargs):
         raise ValueError('HTTP 200 request rejected')
     monkeypatch.setattr(ga, 'download_publication', fail)
-    result = ga.archive(tmp_path, since_year=year)
+    result = ga.archive(tmp_path, since_year=year, kinds=("pdf",))
     assert result['bounded_or_interrupted'] and result['windows'][0]['status'] == 'partial'
     db = sqlite3.connect(tmp_path/'archive.sqlite')
     assert db.execute("select count(*) from publications where status='failed'").fetchone()[0] == 2
@@ -185,8 +239,8 @@ def http_response(url, status=200, body=b"", location=None):
 def setup_http_archive(monkeypatch, kind, source_id, years):
     source = {"id": source_id, "kind": kind, "series": "s4", "years": years,
               "action": ga.BASE + "/search"}
-    monkeypatch.setattr(ga, "discover_sources", lambda c: [source])
-    monkeypatch.setattr(ga, "rss_updates", lambda c: {})
+    monkeypatch.setattr(ga, "discover_sources", lambda c, **kwargs: [source])
+    monkeypatch.setattr(ga, "rss_updates", lambda c, **kwargs: {})
     monkeypatch.setattr(ga.shutil, "disk_usage", lambda p: SimpleNamespace(free=100 * 1024**3))
     monkeypatch.setattr(ga.time, "sleep", lambda delay: None)
     monkeypatch.setattr(ga.PDFRequestPacer, "wait", lambda self: None)
@@ -218,7 +272,7 @@ def test_missing_pdfs_do_not_stop_their_window_or_later_years(tmp_path, monkeypa
 
     monkeypatch.setattr(requests.Session, "get", get)
     monkeypatch.setattr(requests.Session, "post", post)
-    result = ga.archive(tmp_path, since_year=2006, until_year=2007, pdf_workers=1)
+    result = ga.archive(tmp_path, since_year=2006, until_year=2007, kinds=("pdf",), pdf_workers=1)
     assert not result["bounded_or_interrupted"]
     assert result["downloaded_this_run"] == 2
     status = json.loads((tmp_path / "archive-status.json").read_text())
@@ -273,7 +327,7 @@ def test_act_400s_stay_missing_and_later_windows_are_acquired(tmp_path, monkeypa
     monkeypatch.setattr(ga, "normative_links", lambda c, s, year: {
         ga.BASE + act.format(code=code): "act" for code in codes[year]
     })
-    result = ga.archive(tmp_path, since_year=2025, until_year=2026)
+    result = ga.archive(tmp_path, since_year=2025, until_year=2026, source_filter=(source['id'],))
     assert not result["bounded_or_interrupted"]
     assert {row["status"]: row["count"] for row in result["acts"]} == {
         "complete": 2, "missing": 3,
@@ -331,11 +385,190 @@ def test_act_upstream_errors_stop_before_later_windows(tmp_path, monkeypatch, fa
 
     monkeypatch.setattr(ga, "normative_links", search)
     monkeypatch.setattr(requests.Session, "get", get)
-    result = ga.archive(tmp_path, since_year=2025, until_year=2026)
+    result = ga.archive(tmp_path, since_year=2025, until_year=2026, source_filter=(source['id'],))
     assert result["bounded_or_interrupted"]
     assert searched == [2026]
     assert result["acts"] == [{"status": "failed", "count": 1}]
     assert result["publications"][0]["status"] == "failed"
+
+
+@pytest.mark.parametrize("layout", ["pdf", "permalink", "waf", "503", "429", "unknown", "maintenance"])
+def test_graphical_issues_do_not_block_older_windows_but_upstream_errors_do(tmp_path, monkeypatch, layout):
+    source_id = "testuale-unione_europea"
+    setup_http_archive(monkeypatch, "text", source_id, [2006, 2007])["series"] = "s2"
+    searched = []
+    act = "/atto/unione_europea/caricaDettaglioAtto/originario?codice=06A00001"
+    issue = "/gazzetta/unione_europea/caricaDettaglio?dataPubblicazioneGazzetta={year}-01-01&numeroGazzetta={number}"
+    pdf_link = '<a href="/do/gazzetta/unione_europea/3/pdfPaginato?numPagina=8">titolo</a>'
+
+    def post(session, url, *, data, **kwargs):
+        year = int(data["annoPubblicazione"])
+        searched.append(year)
+        links = [issue.format(year=year, number=n) for n in range(1, 4 if year == 2007 else 2)]
+        return http_response(url, body="".join(f'<a href="{link}">fascicolo</a>' for link in links).encode())
+
+    def get(session, url, **kwargs):
+        if "/gazzetta/unione_europea/caricaDettaglio" in url:
+            if "2006-01-01" in url:
+                return http_response(url, body=f'<a href="{act}">atto</a>'.encode())
+            if layout in {"503", "429"}:
+                return http_response(url, int(layout))
+            if layout == "permalink":
+                query = urlparse(url).query
+                html = f'<a href="/gu/vediPermalink?{query}&tipoSerie=unione_europea">Permalink</a>'
+            elif layout == "pdf":
+                html = pdf_link
+            elif layout == "waf":
+                html = "<title>Request Rejected</title>" + pdf_link
+            elif layout == "maintenance":
+                html = "<h1>Sito in manutenzione</h1>" + pdf_link
+            else:
+                html = '<a href="/caricaHtml?nomeTiles=formatoGraficoPdf">Formato Grafico PDF</a>'
+            return http_response(url, body=html.encode())
+        if url == ga.BASE + act:
+            return http_response(url, body=b'<meta property="eli:id_local" content="06A00001">'
+                                 b'<meta property="eli:date_publication" content="2006-01-01">'
+                                 b'<iframe src="/caricaArticoloDefault"></iframe>')
+        if url == ga.BASE + "/caricaArticoloDefault":
+            return http_response(url, body=b"<pre>Testo ufficiale</pre>")
+        pytest.fail(f"unexpected GET {url}")
+
+    monkeypatch.setattr(requests.Session, "post", post)
+    monkeypatch.setattr(requests.Session, "get", get)
+    result = ga.archive(tmp_path, since_year=2006, until_year=2007, source_filter=(source_id,))
+    counts = {row["status"]: row["count"] for row in result["publications"]}
+    if layout in {"pdf", "permalink"}:
+        assert searched == [2007, 2006]
+        assert not result["bounded_or_interrupted"]
+        assert counts == {"complete": 1, "non_textual": 3}
+        assert {row["status"]: row["non_textual"] for row in result["windows"]} == {
+            "complete": 0, "non_textual": 3,
+        }
+        with closing(sqlite3.connect(tmp_path / "archive.sqlite")) as db:
+            reasons = db.execute("SELECT url,error FROM publications WHERE status='non_textual'").fetchall()
+            assert all(url in reason and "no article text links" in reason for url, reason in reasons)
+        searched.clear()
+        ga.archive(tmp_path, since_year=2006, until_year=2007, source_filter=(source_id,))
+        assert searched == []
+    else:
+        assert searched == [2007]
+        assert result["bounded_or_interrupted"]
+        assert counts == {"failed": 3}
+
+
+def test_database_migrates_and_backfills_indexed_act_columns(tmp_path):
+    record = {"urn": "urn:gu:sg:2025-01-02;25A00001", "series": "sg", "articles": 4,
+              "path": "act.xml", "resources": [{"url": "https://example.test"}]}
+    url = ga.BASE + "/atto/serie_generale/caricaDettaglioAtto/originario?id=25A00001"
+    source = "atto-serie_generale-originario"
+    with closing(sqlite3.connect(tmp_path / "archive.sqlite")) as db, db:
+        db.executescript("""
+            CREATE TABLE acts (url TEXT PRIMARY KEY, status TEXT NOT NULL, record TEXT, error TEXT);
+            CREATE TABLE window_items (source TEXT NOT NULL, year INTEGER NOT NULL, url TEXT NOT NULL,
+                PRIMARY KEY(source,year,url));
+            CREATE TABLE publications (url TEXT PRIMARY KEY, kind TEXT NOT NULL,
+                status TEXT NOT NULL, path TEXT, sha256 TEXT, bytes INTEGER, metadata TEXT, error TEXT);
+        """)
+        db.execute("INSERT INTO acts VALUES (?,'complete',?,NULL)", (url, json.dumps(record)))
+        db.execute("INSERT INTO acts VALUES ('unavailable','missing',NULL,'HTTP 400')")
+        db.execute("INSERT INTO window_items VALUES (?,2025,?)", (source, url))
+        db.execute("INSERT INTO publications(url,kind,status,metadata) VALUES (?,'act','complete',?)",
+                   (url, json.dumps({"act": record, "path": record["path"]})))
+
+    for _ in range(2):
+        with closing(ga._database(tmp_path)) as db:
+            indexed = db.execute("SELECT series,urn,articles,source_id FROM acts WHERE url=?", (url,))
+            assert tuple(indexed.fetchone()) == ("sg", record["urn"], 4, source)
+            assert db.execute("SELECT error FROM acts WHERE url='unavailable'").fetchone()[0] == "HTTP 400"
+            assert [row["name"] for row in db.execute("PRAGMA index_info(acts_export)")] == [
+                "status", "series", "articles", "urn", "url",
+            ]
+            metadata = db.execute("SELECT metadata FROM publications WHERE url=?", (url,)).fetchone()[0]
+            assert json.loads(metadata) == {key: record[key] for key in ("urn", "series", "articles")}
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_verify_reopens_an_issue_with_same_size_damaged_xml(tmp_path, monkeypatch, legacy):
+    c = Collector(tmp_path)
+    issue = ga.BASE + "/gazzetta/serie_generale/caricaDettaglio?dataPubblicazioneGazzetta=2024-01-03&numeroGazzetta=2"
+    act = ga.BASE + "/atto/serie_generale/caricaDettaglioAtto/originario?id=24A00001"
+    source = "testuale-serie_generale"
+    xml = tmp_path / "act.xml"
+    original = b"<act>Originale</act>"
+    xml.write_bytes(original)
+    record = {
+        "path": xml.name, "urn": "urn:gu:sg:2024-01-03;24A00001", "series": "sg",
+        "articles": 1, "publication_date": "2024-01-03",
+        "xml_sha256": hashlib.sha256(original).hexdigest(),
+    }
+    if not legacy:
+        record["xml_bytes"] = len(original)
+    monkeypatch.setattr(c, "get", lambda url: f'<a href="{act}">atto</a>'.encode())
+    monkeypatch.setattr(c, "acquire_act", lambda url, series: record)
+    with closing(ga._database(tmp_path)) as db:
+        ga.acquire_issue(c, db, issue, "sg", source_id=source)
+        db.execute("INSERT INTO publications(url,kind,status) VALUES (?,'issue','complete')", (issue,))
+        db.execute("INSERT INTO window_items VALUES (?,2024,?)", (source, issue))
+        db.execute("INSERT INTO windows(source,year,status) VALUES (?,2024,'complete')", (source,))
+        if legacy:
+            db.execute("DELETE FROM issue_acts")
+        db.commit()
+        assert ga.verify_archive(db, tmp_path) == 0
+        xml.write_bytes(original.replace(b"Originale", b"Corrotto!"))
+        monkeypatch.setattr(c, "acquire_act", lambda *args: pytest.fail("ordinary run read the XML checksum"))
+        assert ga._acquire_archived_act(c, db, act, "sg", source) == record
+        assert ga.verify_archive(db, tmp_path) == 1
+        for table in ("acts", "publications", "windows"):
+            assert db.execute(f"SELECT status FROM {table}").fetchone()[0] == "pending"
+
+
+def test_archive_batches_commits_and_progress_and_saves_on_interrupt(tmp_path, monkeypatch):
+    source_id = "atto-serie_generale-originario"
+    setup_http_archive(monkeypatch, "text", source_id, [2006]).update(series="sg", mode="acts")
+    urls = [f"{ga.BASE}/atto/serie_generale/caricaDettaglioAtto/originario?id={n:02}" for n in range(53)]
+    monkeypatch.setattr(ga, "normative_links", lambda *args: dict.fromkeys(urls, "act"))
+    xml = tmp_path / "act.xml"
+    xml.write_bytes(b"<act/>")
+    record = {
+        "path": xml.name, "urn": "urn:gu:sg:2006-01-03;06A00001", "series": "sg",
+        "articles": 1, "xml_sha256": hashlib.sha256(xml.read_bytes()).hexdigest(),
+    }
+
+    def acquire(self, url, series):
+        if url == urls[-1]:
+            raise KeyboardInterrupt
+        return record
+
+    db = ga._database(tmp_path)
+    commits = []
+    progress = []
+    db.set_trace_callback(lambda statement: commits.append(statement) if statement == "COMMIT" else None)
+    original_write = ga.write_json
+
+    def write(path, data):
+        if path.name == "archive-progress.json":
+            progress.append((data["phase"], data["downloaded_this_run"]))
+        original_write(path, data)
+
+    monkeypatch.setattr(ga, "_database", lambda destination: db)
+    monkeypatch.setattr(ga, "write_json", write)
+    monkeypatch.setattr(Collector, "acquire_act", acquire)
+    with pytest.raises(KeyboardInterrupt):
+        ga.archive(tmp_path, since_year=2006, until_year=2006, source_filter=(source_id,))
+    assert len(commits) == 5
+    assert progress == [
+        ("initializing", 0), ("discovery", 0), ("acquiring", 0),
+        ("acquiring", 25), ("acquiring", 50), ("interrupted", 52),
+    ]
+    with closing(sqlite3.connect(tmp_path / "archive.sqlite")) as saved:
+        assert saved.execute("SELECT status,count(*) FROM publications GROUP BY status").fetchall() == [
+            ("complete", 52), ("pending", 1),
+        ]
+        assert saved.execute("SELECT source_id,count(*) FROM acts GROUP BY source_id").fetchall() == [
+            (source_id, 52),
+        ]
+        metadata = saved.execute("SELECT metadata FROM publications WHERE url=?", (urls[0],)).fetchone()[0]
+        assert json.loads(metadata) == {key: record[key] for key in ("urn", "series", "articles")}
 
 
 def test_issue_includes_supplement_acts_and_preserves_successful_checkpoints(tmp_path, monkeypatch):
@@ -456,14 +689,14 @@ def test_historical_pdf_precedes_current_year_text(tmp_path, monkeypatch):
         {'id': 'text-test', 'kind': 'text', 'series': 'sg', 'years': [current], 'action': ga.BASE+'/text-search'},
         {'id': 'pdf-test', 'kind': 'pdf', 'series': 'sg', 'years': [current-1], 'action': ga.BASE+'/pdf-search'},
     ]
-    monkeypatch.setattr(ga, 'discover_sources', lambda c: sources)
+    monkeypatch.setattr(ga, 'discover_sources', lambda c, **kwargs: sources)
     def request(c, url, **kw):
         if 'text-search' in url:
             return f'<a href="/gazzetta/serie_generale/caricaDettaglio?dataPubblicazioneGazzetta={current}-01-01&numeroGazzetta=1">issue</a>'.encode()
         return f'<a href="/do/gazzetta/downloadPdf?dataPubblicazioneGazzetta={current-1}0101&estensione=pdf">pdf</a>'.encode()
     monkeypatch.setattr(Collector, 'request', request)
-    monkeypatch.setattr(ga, 'acquire_issue', lambda *a: calls.append('text') or {'acts': 1})
-    result = ga.archive(tmp_path, since_year=current-1)
+    monkeypatch.setattr(ga, 'acquire_issue', lambda *a, **kwargs: calls.append('text') or {'acts': 1})
+    result = ga.archive(tmp_path, since_year=current-1, kinds=("pdf", "text"))
     assert 'downloadPdf' in calls[0] and calls[1] == 'text'
     assert result['downloaded_this_run'] == 2
 
@@ -487,7 +720,7 @@ def test_error_stop_commits_the_other_inflight_result(tmp_path, monkeypatch):
         target.write_bytes(b'%PDF-1.7\n%%EOF')
         return {'path': target.name, 'bytes': target.stat().st_size, 'sha256': 'checksum'}
     monkeypatch.setattr(ga, 'download_publication', download)
-    result = ga.archive(tmp_path, since_year=year)
+    result = ga.archive(tmp_path, since_year=year, kinds=("pdf",))
     assert sorted(calls) == sorted(urls)
     assert result['downloaded_this_run'] == 1
     db = sqlite3.connect(tmp_path/'archive.sqlite')

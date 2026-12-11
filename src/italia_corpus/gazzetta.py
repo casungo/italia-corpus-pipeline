@@ -6,7 +6,6 @@ import hashlib
 import json
 import re
 import time
-from io import BytesIO
 import xml.etree.ElementTree as ET
 from datetime import date, datetime, timedelta, timezone
 from html.parser import HTMLParser
@@ -76,10 +75,15 @@ class Body(HTMLParser):
         super().__init__(convert_charrefs=True)
         self.depth = 0
         self.parts: list[str] = []
+        self.pdf_links: set[str] = set()
         self.feed(text)
 
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
+        if tag == "a" and (href := attrs.get("href")):
+            path = urlparse(href).path.lower()
+            if path.endswith(("/caricapdf", ".pdf")):
+                self.pdf_links.add(official_url(href))
         if tag in {"pre", "div"} and (tag == "pre" or "bodyTesto" in attrs.get("class", "")):
             self.depth += 1
         elif self.depth and tag == "div":
@@ -189,46 +193,24 @@ class Collector:
         empty_sections = []
         text_complete = True
         resources = [{"url": url, "sha256": hashlib.sha256(raw).hexdigest()}]
+        seen_pdfs: set[str] = set()
         for index, (body_url, label) in enumerate(dict.fromkeys(body_urls), 1):
             data = self.get(body_url)
-            text = Body(data.decode("utf-8")).text()
+            body = Body(data.decode("utf-8"))
+            text = body.text()
             resources.append({"url": official_url(body_url), "sha256": hashlib.sha256(data).hexdigest()})
-            pdf_links = {official_url(u) for u, _ in Page(data.decode("utf-8")).links
-                         if "caricaPdf?" in u or urlparse(u).path.lower().endswith(".pdf")}
-            for pdf_url in sorted(pdf_links):
-                from pypdf import PdfReader
-                from pypdf.errors import PdfReadError
-
-                pdf = self.get(pdf_url)
-                if not pdf.startswith(b"%PDF-"):
-                    raise ValueError(f"Gazzetta attachment is not PDF: {pdf_url}")
-                digest = hashlib.sha256(pdf).hexdigest()
-                asset = self.destination / "assets" / f"{digest}.pdf"
-                asset.parent.mkdir(parents=True, exist_ok=True)
-                asset.write_bytes(pdf)
-                extraction_error = None
-                try:
-                    extracted = "\n".join(page.extract_text(extraction_mode="layout") or ""
-                                          for page in PdfReader(BytesIO(pdf)).pages).strip()
-                    status = "extracted" if extracted else "requires_ocr"
-                except PdfReadError as exc:
-                    # Keep the original even when the upstream PDF cannot be parsed.
-                    extracted, status, extraction_error = "", "unreadable_pdf", str(exc)
-                if not extracted:
-                    text_complete = False
-                resources.append({"url": pdf_url, "sha256": digest, "format": "pdf",
-                                  "path": str(asset.relative_to(self.destination)),
-                                  "text_status": status} |
-                                 ({"extraction_error": extraction_error} if extraction_error else {}))
-                if extracted:
-                    text += "\n\n" + extracted
+            if body.pdf_links:
+                text_complete = False
+                resources.extend({"url": pdf_url, "format": "pdf", "text_status": "not_extracted"}
+                                 for pdf_url in sorted(body.pdf_links - seen_pdfs))
+                seen_pdfs.update(body.pdf_links)
             if text:
                 articles.append((label or str(index), text))
             else:
                 empty_sections.append({"label": label, "url": official_url(body_url)})
                 if label.casefold() != "allegati":
                     text_complete = False
-        if not articles and not any(r.get("format") == "pdf" for r in resources):
+        if not articles and not seen_pdfs:
             raise ValueError(f"Gazzetta act has no text or source attachment: {url}")
         identifier = f"urn:gu:{series}:{publication};{code}"
         kind = metadata.get("eli:type_document", "").split("#")[-1].replace("_", " ")
@@ -255,6 +237,7 @@ class Collector:
                          "resources": resources, "articles": len(articles), "series": series,
                          "text_complete": text_complete, "empty_sections": empty_sections,
                          "identity_source": identity_source,
+                         "xml_bytes": target.stat().st_size,
                          "xml_sha256": hashlib.sha256(target.read_bytes()).hexdigest()}
 
 
@@ -267,39 +250,48 @@ def collect(destination: Path, since: str | None = None, until: str | None = Non
     if start < date.today() - timedelta(days=29):
         raise ValueError("30-day discovery cannot backfill older dates; supply archived issue URLs with gazzetta-act")
     collector = Collector(destination)
-    inventory = load_json(destination / "inventory.json", {"schema_version": 1, "acts": {}})
+    inventory_path = destination / "inventory.json"
+    inventory = load_json(inventory_path, {"schema_version": 1, "acts": {}})
     completed = []
-    for value in series:
-        index = Page(collector.get(f"/30giorni/{SERIES[value]}", refresh=True).decode("utf-8"))
-        issues = set()
-        recognized = 0
-        for url, _ in index.links:
-            if "/gazzetta/" not in url or "caricaDettaglio?" not in url:
-                continue
-            recognized += 1
-            published = parse_qs(urlparse(url).query).get("dataPubblicazioneGazzetta", [""])[0]
-            if start.isoformat() <= published <= end.isoformat():
-                issues.add(official_url(url))
-        if not recognized:
-            raise ValueError(f"unrecognized Gazzetta index for {value}; checkpoint unchanged")
-        for issue in sorted(issues):
-            page = Page(collector.get(issue).decode("utf-8"))
-            acts = sorted({official_url(u) for u, _ in page.links if "caricaDettaglioAtto/" in u})
-            if not acts:
-                raise ValueError(f"empty Gazzetta issue: {issue}")
-            for url in acts:
-                previous = inventory["acts"].get(url)
-                cached = destination / previous["path"] if previous else None
-                if (cached and cached.is_file()
-                        and hashlib.sha256(cached.read_bytes()).hexdigest() == previous["xml_sha256"]):
+    unflushed = 0
+    try:
+        for value in series:
+            index = Page(collector.get(f"/30giorni/{SERIES[value]}", refresh=True).decode("utf-8"))
+            issues = set()
+            recognized = 0
+            for url, _ in index.links:
+                if "/gazzetta/" not in url or "caricaDettaglio?" not in url:
                     continue
-                inventory["acts"][url] = collector.acquire_act(url, value)
-                write_json(destination / "inventory.json", inventory)
-            completed.append(issue)
-    inventory["coverage"] = {"since": start.isoformat(), "until": end.isoformat(),
-                             "series": list(series), "issues": completed,
-                             "checked_at": datetime.now(timezone.utc).isoformat()}
-    write_json(destination / "inventory.json", inventory)
+                recognized += 1
+                published = parse_qs(urlparse(url).query).get("dataPubblicazioneGazzetta", [""])[0]
+                if start.isoformat() <= published <= end.isoformat():
+                    issues.add(official_url(url))
+            if not recognized:
+                raise ValueError(f"unrecognized Gazzetta index for {value}; checkpoint unchanged")
+            for issue in sorted(issues):
+                page = Page(collector.get(issue).decode("utf-8"))
+                acts = sorted({official_url(u) for u, _ in page.links if "caricaDettaglioAtto/" in u})
+                if not acts:
+                    raise ValueError(f"empty Gazzetta issue: {issue}")
+                for url in acts:
+                    previous = inventory["acts"].get(url)
+                    cached = destination / previous["path"] if previous else None
+                    if (cached and cached.is_file()
+                            and hashlib.sha256(cached.read_bytes()).hexdigest() == previous["xml_sha256"]):
+                        continue
+                    inventory["acts"][url] = collector.acquire_act(url, value)
+                    unflushed += 1
+                    if unflushed >= 25:
+                        write_json(inventory_path, inventory)
+                        unflushed = 0
+                completed.append(issue)
+        inventory["coverage"] = {"since": start.isoformat(), "until": end.isoformat(),
+                                 "series": list(series), "issues": completed,
+                                 "checked_at": datetime.now(timezone.utc).isoformat()}
+        unflushed += 1
+    finally:
+        if unflushed:
+            write_json(inventory_path, inventory)
     return inventory
 
 
@@ -338,9 +330,11 @@ def add_to_snapshot(snapshot: Path, destination: Path, inventory: dict, candidat
         target.write_text(markdown, encoding="utf-8")
         files.append(path)
         for resource in source.get("resources", []):
-            if resource.get("format") != "pdf":
+            if resource.get("format") != "pdf" or not resource.get("path"):
                 continue
             original = destination / resource["path"]
+            if not original.is_file():
+                continue
             if hashlib.sha256(original.read_bytes()).hexdigest() != resource["sha256"]:
                 raise ValueError(f"Gazzetta attachment checksum mismatch: {original}")
             import shutil

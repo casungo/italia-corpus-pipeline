@@ -1,7 +1,11 @@
 import hashlib
+import json
+from datetime import date
+from html.parser import HTMLParser
 
 import pytest
 
+from italia_corpus import gazzetta
 from italia_corpus.akn import extract_frontmatter, parse_akn_xml
 from italia_corpus.gazzetta import Collector, add_to_snapshot, official_url, reconcile
 
@@ -68,21 +72,96 @@ def test_constitutional_series_identity_uses_verified_frames_and_allows_hyphens(
     assert fm.data_pubblicazione == "2026-10-21" and fm.tipo == "SENTENZA"
 
 
-def test_unreadable_upstream_pdf_is_preserved_and_text_marked_incomplete(tmp_path, monkeypatch):
+def test_article_text_and_pdf_links_use_one_html_pass_without_pdf_downloads(tmp_path, monkeypatch):
     collector = Collector(tmp_path)
-    broken = b'%PDF-1.7\ntruncated upstream file'
-    def fetch(url, **kwargs):
-        if 'caricaPdf?' in url:
-            return broken
-        if 'caricaAlbero' in url:
-            return TREE.encode()
-        if 'caricaArticolo?' in url:
-            return b'<pre>Testo disponibile.</pre><a href="/do/atto/serie_generale/caricaPdf?id=1">allegato</a>'
-        return ACT.encode()
-    monkeypatch.setattr(collector, 'get', fetch)
-    result = collector.acquire_act('/eli/id/2026/10/22/26A00001/sg', 'sg')
-    assert result['text_complete'] is False
-    attachment = next(r for r in result['resources'] if r.get('format') == 'pdf')
-    assert attachment['text_status'] == 'unreadable_pdf' and attachment['extraction_error']
-    assert (tmp_path/attachment['path']).read_bytes() == broken
-    assert 'Testo disponibile.' in (tmp_path/result['path']).read_text()
+    act_url = official_url("/eli/id/2026/10/22/26A00001/sg")
+    tree_url = "/atto/serie_generale/caricaAlberoArticoli/originario?code=26A00001"
+    article_url = "/atto/serie_generale/caricaArticolo?art.idArticolo=1"
+    body = ('<div class="bodyTesto">Testo disponibile.<br>Seconda riga.</div>'
+            '<a href="/do/atto/serie_generale/caricaPdf?id=1"><span>Allegato</span></a>'
+            '<a href="/atti/allegato.PDF?versione=2#pagina">PDF</a>'
+            '<a href="/do/atto/serie_generale/caricaPdf?id=1">Duplicato</a>')
+    decodes = []
+    parses = []
+    requests = []
+
+    class ArticleBytes(bytes):
+        def decode(self, encoding):
+            decodes.append(encoding)
+            return super().decode(encoding)
+
+    def feed(parser, html):
+        if html == body:
+            parses.append(html)
+        return original_feed(parser, html)
+
+    def fetch(url):
+        requests.append(url)
+        return payloads[url]
+
+    original_feed = HTMLParser.feed
+    payloads = {act_url: ACT.encode(), tree_url: TREE.encode(), article_url: ArticleBytes(body.encode())}
+    monkeypatch.setattr(HTMLParser, "feed", feed)
+    monkeypatch.setattr(collector, "get", fetch)
+    result = collector.acquire_act(act_url, "sg")
+
+    assert requests == [act_url, tree_url, article_url]
+    assert decodes == ["utf-8"] and len(parses) == 1
+    assert result["text_complete"] is False
+    assert [r for r in result["resources"] if r.get("format") == "pdf"] == [
+        {"url": official_url(link), "format": "pdf", "text_status": "not_extracted"}
+        for link in ("/atti/allegato.PDF?versione=2", "/do/atto/serie_generale/caricaPdf?id=1")
+    ]
+    assert not (tmp_path / "assets").exists()
+    xml = tmp_path / result["path"]
+    assert "<p>Testo disponibile.</p><p>Seconda riga.</p>" in xml.read_text()
+    assert result["xml_bytes"] == xml.stat().st_size
+    inventory = {"acts": {act_url: result}}
+    snapshot = tmp_path / "snapshot"
+    assert add_to_snapshot(snapshot, tmp_path, inventory, [])["originals"] == 1
+    assert not (snapshot / "originals" / "assets").exists()
+
+    # Legacy inventory entries can still carry checksummed local attachments.
+    attachment = tmp_path / "legacy.pdf"
+    data = b"%PDF-1.7\nlegacy\n%%EOF"
+    attachment.write_bytes(data)
+    result["resources"].extend([
+        {"format": "pdf", "path": attachment.name, "sha256": hashlib.sha256(data).hexdigest()},
+        {"format": "pdf", "path": "missing.pdf"},
+    ])
+    add_to_snapshot(snapshot, tmp_path, inventory, [])
+    assert list((snapshot / "originals" / "assets").iterdir()) == [
+        snapshot / "originals" / "assets" / "legacy.pdf"
+    ]
+    assert (snapshot / "originals" / "assets" / "legacy.pdf").read_bytes() == data
+
+
+def test_collect_batches_checkpoints_and_flushes_completed_acts_on_interrupt(tmp_path, monkeypatch):
+    today = date.today().isoformat()
+    issue = f"/gazzetta/serie_generale/caricaDettaglio?dataPubblicazioneGazzetta={today}"
+    acts = [f"/atto/serie_generale/caricaDettaglioAtto/originario?id={n:02}" for n in range(28)]
+    saved_counts = []
+    original_write = gazzetta.write_json
+
+    def write(path, inventory):
+        saved_counts.append(len(inventory["acts"]))
+        original_write(path, inventory)
+
+    def fetch(self, url, **kwargs):
+        links = [issue] if url.startswith("/30giorni/") else acts
+        return "".join(f'<a href="{link}">link</a>' for link in links).encode()
+
+    def acquire(self, url, series):
+        if url.endswith("27"):
+            raise KeyboardInterrupt
+        return {"path": "act.xml"}
+
+    monkeypatch.setattr(gazzetta, "write_json", write)
+    monkeypatch.setattr(Collector, "get", fetch)
+    monkeypatch.setattr(Collector, "acquire_act", acquire)
+    with pytest.raises(KeyboardInterrupt):
+        gazzetta.collect(tmp_path, today, today)
+    assert saved_counts == [25, 27]
+    assert set(json.loads((tmp_path / "inventory.json").read_text())["acts"]) == {
+        official_url(act) for act in acts[:-1]
+    }
