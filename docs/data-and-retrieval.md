@@ -25,6 +25,52 @@ La Costituzione è acquisita dall'AKN ufficiale, controllando URN, codice e alme
 Il codice `047U0001` è condiviso con un'altra legge: l'identità è la URN. I percorsi già
 pubblicati sono mantenuti e il nuovo documento riceve un suffisso, senza spostare quello esistente.
 
+## Gazzetta Ufficiale
+
+Per il recupero storico dal 1861, fascicoli integrali, supplementi, volumi RUAN e RSS,
+vedere [Archivio persistente della Gazzetta](gazzetta-archive.md). Il comando `gazzetta-sync`
+descritto sotto rimane il percorso limitato alla finestra recente per la pipeline degli snapshot.
+
+```bash
+italia-corpus gazzetta-sync /percorso/gazzetta --since 2026-10-21 --until 2026-10-22 --series sg s1
+italia-corpus gazzetta-act 'https://www.gazzettaufficiale.it/eli/id/2026/10/22/26A05527/sg' /percorso/gazzetta
+```
+
+Il primo comando scopre le pubblicazioni nella finestra ufficiale degli ultimi 30 giorni,
+compresi i supplementi. Gli originali acquisiti e l'inventario rimangono nella cache anche
+quando escono dalla finestra. Il secondo permette di acquisire singoli atti storici.
+Non viene dichiarata una copertura storica completa attraverso l'elenco degli ultimi 30 giorni.
+
+Le serie disponibili sono `sg`, `s1`, `s2`, `s3`, `s4`, `s5`, `p2`. La verifica iniziale
+si concentra sulla Serie Generale e sulla Corte costituzionale; le altre serie richiedono
+una verifica reale prima di dichiararne la copertura.
+
+La cache conserva XML, risposte sorgenti, checksum e allegati PDF. Le richieste sono sequenziali,
+con retry e pausa; solo URL HTTPS del dominio ufficiale sono accettati, anche nei redirect.
+Un checkpoint di copertura viene avanzato dopo il completamento di tutte le pubblicazioni richieste.
+I singoli atti già acquisiti possono essere riusati dopo un'interruzione, verificandone il checksum.
+
+Gli allegati PDF vengono conservati integralmente; il testo estraibile viene aggiunto con layout.
+Una scansione senza testo è marcata `requires_ocr`, non presentata come testo estratto.
+Anche sezioni vuote e `text_complete=false` sono esplicite nell'inventario. Formule e tabelle
+complesse devono essere controllate sull'originale: l'estrazione testuale non garantisce fedeltà grafica.
+
+Per includere gli originali negli snapshot futuri, impostare nell'ambiente della pipeline:
+
+```dotenv
+GAZZETTA_SERIES=sg,s1
+```
+
+La raccolta è opt-in. `GAZZETTA_SINCE` può restringere l'avvio iniziale e va poi rimosso per
+usare la finestra mobile. Questa configurazione non è stata attivata sul servizio installato.
+Disattivare la raccolta conserva gli originali precedenti, marcandoli come non aggiornati.
+
+Gli originali sono in `originals/`, separati dagli atti consolidati in `atti/`. Una corrispondenza
+fra fonti richiede codice redazionale e data di pubblicazione coincidenti e non ambigui.
+Un codice da solo non basta. `source-aliases.json` registra la relazione, mentre
+`gazzetta-provenance.json` conserva fonti, finestre controllate, allegati e checksum.
+Le NTC 2018 restano un testo originario: le modifiche successive vanno acquisite come atti distinti.
+
 ## Dataset e frammenti
 
 ```bash

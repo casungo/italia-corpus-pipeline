@@ -202,6 +202,27 @@ def build_parser() -> argparse.ArgumentParser:
     sample.add_argument("questions", type=Path)
     sample.add_argument("destination", type=Path)
     sample.set_defaults(handler=_sample)
+    gazette = sub.add_parser("gazzetta-sync", help="cache original publications; never publishes")
+    gazette.add_argument("destination", type=Path)
+    gazette.add_argument("--since")
+    gazette.add_argument("--until")
+    gazette.add_argument("--series", nargs="+", default=["sg"])
+    gazette.set_defaults(handler=_gazzetta)
+    archive = sub.add_parser("gazzetta-archive", help="resume historical fascicles and act acquisition; never publishes")
+    archive.add_argument("destination", type=Path)
+    archive.add_argument("--since-year", type=int, default=1861)
+    archive.add_argument("--until-year", type=int)
+    archive.add_argument("--kinds", nargs="+", choices=["pdf", "text"], default=["pdf", "text"])
+    archive.add_argument("--sources", nargs="+", default=[])
+    archive.add_argument("--max-downloads", type=int)
+    archive.add_argument("--pdf-workers", type=int, choices=[1, 2, 4], default=2)
+    archive.add_argument("--verify", action="store_true", help="check archived binary hashes and requeue missing or damaged files")
+    archive.set_defaults(handler=_gazzetta_archive)
+    act = sub.add_parser("gazzetta-act", help="acquire one original act, including historical acts")
+    act.add_argument("url")
+    act.add_argument("destination", type=Path)
+    act.add_argument("--series", default="sg")
+    act.set_defaults(handler=_gazzetta_act)
     embed = sub.add_parser("embed", help="generate or resume revision-pinned embeddings")
     embed.add_argument("--database", type=Path, required=True)
     embed.add_argument("--model", default="google/embeddinggemma-2")
@@ -245,6 +266,35 @@ def _prepare(args):
 def _sample(args):
     from .dataset import prepare_benchmark_sample
     _print(prepare_benchmark_sample(args.snapshot, args.questions, args.destination), True)
+    return 0
+
+
+def _gazzetta(args):
+    from .gazzetta import collect
+    inventory = collect(args.destination, args.since, args.until, tuple(args.series))
+    _print({"acts": len(inventory["acts"]), "coverage": inventory["coverage"]}, True)
+    return 0
+
+
+def _gazzetta_archive(args):
+    from .gazzetta_archive import archive
+    result = archive(args.destination, since_year=args.since_year, until_year=args.until_year,
+                     kinds=tuple(args.kinds), source_filter=tuple(args.sources), max_downloads=args.max_downloads,
+                     verify=args.verify, pdf_workers=args.pdf_workers)
+    _print(result, True)
+    return 1 if any(row["status"] in {"failed", "partial"} for row in result["windows"]) else 0
+
+
+def _gazzetta_act(args):
+    from .dataset import load_json, write_json
+    from .gazzetta import Collector, SERIES, official_url
+    if args.series not in SERIES:
+        raise ValueError("unknown Gazzetta series")
+    inventory = load_json(args.destination / "inventory.json", {"schema_version": 1, "acts": {}})
+    source = Collector(args.destination).acquire_act(args.url, args.series)
+    inventory["acts"][official_url(args.url)] = source
+    write_json(args.destination / "inventory.json", inventory)
+    _print(source, True)
     return 0
 
 

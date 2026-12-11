@@ -1138,6 +1138,28 @@ def extract_and_push(
             previous=previous,
             source_editions={c["nomeCollezione"]: str(c.get("dataCreazione") or "") for c in collections},
         )
+        if series := os.getenv("GAZZETTA_SERIES", "").strip():
+            from .dataset import write_json
+            from .gazzetta import add_to_snapshot, collect
+
+            gazzetta_dir = cache_root / "gazzetta"
+            inventory = collect(gazzetta_dir, since=os.getenv("GAZZETTA_SINCE") or None,
+                                series=tuple(value.strip() for value in series.split(",")))
+            manifest["gazzetta"] = add_to_snapshot(snapshot, gazzetta_dir, inventory, canonical)
+            write_json(snapshot / "manifest.json", manifest)
+        elif previous and previous.get("gazzetta"):
+            from .dataset import write_json
+
+            source = baseline or clone
+            for name in ("originals", "source-aliases.json", "gazzetta-provenance.json"):
+                if (source / name).is_dir():
+                    shutil.copytree(source / name, snapshot / name)
+                elif (source / name).is_file():
+                    shutil.copy2(source / name, snapshot / name)
+                else:
+                    raise QualityGateError(f"previous Gazzetta source missing: {name}")
+            manifest["gazzetta"] = {**previous["gazzetta"], "refreshed": False}
+            write_json(snapshot / "manifest.json", manifest)
         write_delta(previous, manifest, snapshot)
         artifacts = build_artifacts(snapshot, root / "artifacts")
         if dry_run:

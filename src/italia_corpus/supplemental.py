@@ -17,6 +17,7 @@ from .config import logger
 
 NORMATTIVA = "https://www.normattiva.it"
 GAZZETTA_PDF = "https://www.gazzettaufficiale.it/eli/gu/2018/02/20/42/so/8/sg/pdf"
+NTC_AMENDMENT_URL = "https://www.gazzettaufficiale.it/eli/id/2023/03/22/23A01847/sg"
 
 SOURCES = (
     {"code": "047U0001", "date": "1947-12-27", "publication_date": "1947-12-27", "number": "Costituzione", "min_articles": "139", "type": "COSTITUZIONE", "title": "Costituzione della Repubblica italiana", "urn": "urn:nir:stato:costituzione"},
@@ -195,11 +196,13 @@ def fetch_missing_sources(
     ]
     if article_counts.get("18A00716", 0) < 1:
         missing.append({"code": "18A00716"})
+    if article_counts.get("23A01847", 0) < 1:
+        missing.append({"code": "23A01847"})
     vigente = destination / "vigente"
     originale = destination / "originale"
     vigente.mkdir(parents=True, exist_ok=True)
     originale.mkdir(parents=True, exist_ok=True)
-    expected = {f"{source['code']}.xml" for source in SOURCES} | {"18A00716.xml"}
+    expected = {f"{source['code']}.xml" for source in SOURCES} | {"18A00716.xml", "23A01847.xml"}
     for directory in (vigente, originale):
         for stale in directory.glob("*.xml"):
             if stale.name not in expected:
@@ -209,10 +212,19 @@ def fetch_missing_sources(
         return []
     for source in missing:
         code = source["code"]
-        root = _fetch_ntc() if code == "18A00716" else _fetch_normattiva(source)
+        if code == "23A01847":
+            from .gazzetta import Collector
+
+            gazette = destination / "gazzetta"
+            acquired = Collector(gazette).acquire_act(NTC_AMENDMENT_URL, "sg")
+            if acquired["code"] != code or acquired["articles"] < 1:
+                raise ValueError("wrong identity or incomplete NTC 2023 amendment")
+            root = ET.parse(gazette / acquired["path"]).getroot()
+        else:
+            root = _fetch_ntc() if code == "18A00716" else _fetch_normattiva(source)
         articles = sum(1 for _ in root.iter() if _.tag.endswith("}article"))
         logger.info("Supplemental %s: %d articles fetched", code, articles)
-        target = originale if code == "18A00716" else vigente
+        target = originale if code in {"18A00716", "23A01847"} else vigente
         ET.ElementTree(root).write(target / f"{code}.xml", encoding="utf-8", xml_declaration=True)
     output = []
     if any(vigente.iterdir()):

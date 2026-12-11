@@ -52,6 +52,10 @@ espone gli intervalli interrogabili nella tabella `articles`.
 
 ## Artifact della release
 
+Il recupero storico dei fascicoli, supplementi e testi della Gazzetta è
+descritto in [Archivio persistente della Gazzetta](docs/gazzetta-archive.md).
+L'acquisizione è locale e riprendibile; non implica una pubblicazione né una copertura già completa.
+
 - `markdown.tar.zst`
 - `corpus.jsonl.zst`
 - `corpus.parquet`
@@ -218,6 +222,8 @@ La CI esegue parser, golden multi-collezione, sicurezza ZIP, riproducibilità, m
 
 ## Dataset e ricerca semantica
 
-I metadati di freschezza e i comandi locali `prepare`, `embed`, `retrieve` e `benchmark`
-sono descritti in [docs/data-and-retrieval.md](docs/data-and-retrieval.md). Le release
-includono anche `chunks.jsonl.zst` e `chunks.parquet`.
+Le nuove acquisizioni, gli originali Gazzetta, i metadati di freschezza e i comandi locali
+`prepare`, `embed`, `retrieve` e `benchmark` sono descritti in
+[docs/data-and-retrieval.md](docs/data-and-retrieval.md). Le release includono anche
+`chunks.jsonl.zst` e `chunks.parquet`. La raccolta Gazzetta è configurabile e non è stata
+attivata sul servizio installato da questa modifica.

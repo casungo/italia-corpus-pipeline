@@ -10,8 +10,8 @@ from .pipeline import extract_and_push, upstream_collections_are_cached
 
 def main() -> None:
     if len(sys.argv) > 1 and sys.argv[1] in {
-        "get", "search", "verify", "download", "prepare",
-        "embed", "retrieve", "benchmark", "benchmark-sample", "compare",
+        "get", "search", "verify", "download", "prepare", "gazzetta-sync", "gazzetta-act",
+        "embed", "retrieve", "benchmark", "benchmark-sample", "compare", "gazzetta-archive",
     }:
         from .cli import main as cli_main
         raise SystemExit(cli_main())

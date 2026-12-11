@@ -49,7 +49,9 @@ def git(
 def stage_snapshot(snapshot: Path, clone_dir: Path, collection_dirs: list[str]) -> tuple[str, str] | None:
     """Replace generated paths and create one local commit and tag."""
     previous_sha = git(["rev-parse", "HEAD"], str(clone_dir)).stdout.strip()
-    for name in ["atti", "collections", "manifest.json", "urn-index.json", *collection_dirs]:
+    source_paths = ["originals", "source-aliases.json", "gazzetta-provenance.json"]
+    for name in ["atti", "collections", "manifest.json", "urn-index.json", *collection_dirs,
+                 *(name for name in source_paths if (snapshot / name).exists())]:
         target = clone_dir / name
         if target.is_dir():
             shutil.rmtree(target)
@@ -61,6 +63,13 @@ def stage_snapshot(snapshot: Path, clone_dir: Path, collection_dirs: list[str]) 
             shutil.copytree(source, target)
         else:
             shutil.copy2(source, target)
+    readme = clone_dir / "README.md"
+    if readme.is_file() and (clone_dir / "SOURCE_CONDITIONS.md").is_file():
+        text = readme.read_text(encoding="utf-8")
+        updated = text.replace("[Data: Public Domain](https://www.normattiva.it)",
+                               "[Data: condizioni delle fonti](SOURCE_CONDITIONS.md)")
+        if updated != text:
+            readme.write_text(updated, encoding="utf-8")
     git(["add", "-A"], str(clone_dir))
     status = git(["status", "--porcelain"], str(clone_dir), check=False)
     if not status.stdout.strip():
