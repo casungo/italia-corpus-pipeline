@@ -18,6 +18,24 @@ from .dataset import _chunk_record, open_index, write_json
 
 GEMMA = "google/embeddinggemma-2"
 E5 = "intfloat/multilingual-e5-small"
+ITALIAN_STOPWORDS = frozenset({
+    "a", "ad", "agli", "ai", "al", "all", "alla", "alle", "allo",
+    "anche", "c", "che", "chi", "ci", "coi", "col", "come", "con", "cui",
+    "d", "da", "dagli", "dai", "dal", "dall", "dalla", "dalle", "dallo",
+    "degli", "dei", "del", "dell", "della", "delle", "dello", "di", "dove",
+    "e", "ed", "era", "erano", "essere", "è", "é",
+    "fra", "gli", "ha", "hai", "hanno", "ho",
+    "i", "il", "in", "l", "la", "le", "li", "lo", "loro",
+    "ma", "me", "mi", "ne", "negli", "nei", "nel", "nell", "nella", "nelle", "nello",
+    "noi", "non", "o", "od", "per", "perché", "perche", "più", "piu", "poi", "può", "puo",
+    "quale", "quali", "quando", "quanta", "quante", "quanti", "quanto",
+    "quel", "quell", "quella", "quelle", "quelli", "quello",
+    "quest", "questa", "queste", "questi", "questo",
+    "se", "sei", "si", "sia", "siamo", "siano", "sono",
+    "su", "sua", "sue", "sugli", "sui", "sul", "sull", "sulla", "sulle", "sullo", "suo", "suoi",
+    "tra", "tu", "tua", "tue", "tuo", "tuoi",
+    "un", "una", "uno", "vi", "voi",
+})
 
 
 class Encoder:
@@ -277,6 +295,37 @@ def _filters(vigente_al: str | None, source: str | None, tipo: str | None,
     return sql, values
 
 
+def _lexical_terms(tokens: Sequence[str]) -> list[str]:
+    filtered = [token for token in tokens if token.casefold() not in ITALIAN_STOPWORDS]
+    seen: set[str] = set()
+    terms: list[str] = []
+    for token in filtered or tokens:
+        key = token.casefold()
+        if key not in seen:
+            seen.add(key)
+            terms.append(token)
+            if len(terms) == 64:
+                break
+    return terms
+
+
+def _lexical_matches(
+    db: sqlite3.Connection, terms: Sequence[str], filters: str, values: Sequence, limit: int,
+) -> list[str]:
+    expression = " OR ".join('"' + term + '"' for term in terms)
+    # ORDER BY rank alone enables FTS5's native rank-ordered scan instead of a temp B-tree sort.
+    if not filters:
+        return [row[0] for row in db.execute(
+            "SELECT id FROM chunks_fts WHERE chunks_fts MATCH ? ORDER BY rank LIMIT ?",
+            (expression, limit),
+        )]
+    return [row[0] for row in db.execute(
+        "SELECT c.id FROM chunks_fts f JOIN chunks c ON c.id=f.id "
+        "WHERE chunks_fts MATCH ?" + filters + " ORDER BY f.rank LIMIT ?",
+        [expression, *values, limit],
+    )]
+
+
 def _semantic_matches(
     cursor: sqlite3.Cursor, vector, pool: int,
 ) -> list[tuple[float, str]]:
@@ -363,12 +412,8 @@ def search(database: Path, query: str, *, mode: str = "hybrid", limit: int = 10,
         _require_ready(db)
         pending_attestation = None
         if mode in {"lexical", "hybrid"}:
-            expression = " OR ".join('"' + token + '"' for token in tokens[:64])
-            lexical = [row[0] for row in db.execute(
-                "SELECT c.id FROM chunks_fts f JOIN chunks c ON c.id=f.id "
-                "WHERE chunks_fts MATCH ?" + filters + " ORDER BY rank,c.id LIMIT ?",
-                [expression, *values, pool],
-            )]
+            lexical_limit = limit if mode == "lexical" else pool
+            lexical = _lexical_matches(db, _lexical_terms(tokens), filters, values, lexical_limit)
         if mode in {"semantic", "hybrid"}:
             active = db.execute("SELECT value FROM index_meta WHERE key='active_model'").fetchone()
             model_key = model_key or (active[0] if active else None)

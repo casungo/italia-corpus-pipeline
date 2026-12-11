@@ -720,3 +720,93 @@ def test_unknown_start_never_overrides_a_known_end(tmp_path):
     db = destination / "search.sqlite"
     assert search(db, "abrogato", mode="lexical", vigente_al="2021-01-01", include_unknown=True)
     assert not search(db, "abrogato", mode="lexical", vigente_al="2023-01-01", include_unknown=True)
+
+
+def test_lexical_terms_filters_italian_stopwords_deduplicates_and_keeps_fallbacks():
+    def tokenize(query: str) -> list[str]:
+        return retrieval._lexical_terms(re.findall(r"\w+", query, flags=re.UNICODE))
+
+    assert tokenize("termini di conclusione del procedimento amministrativo") == [
+        "termini", "conclusione", "procedimento", "amministrativo",
+    ]
+    assert tokenize("Quali lavori rientrano nell’attività edilizia libera?") == [
+        "lavori", "rientrano", "attività", "edilizia", "libera",
+    ]
+    assert tokenize("art. 2 l. 241/1990") == ["art", "2", "241", "1990"]
+    assert tokenize("d.lgs. 165/2001") == ["lgs", "165", "2001"]
+    assert tokenize("capacità") == ["capacità"]
+    assert tokenize("di del della di") == ["di", "del", "della"]
+    repeated = "di " + " ".join(f"termine{index}" for index in range(70)) + " TERMINE0"
+    terms = tokenize(repeated)
+    assert len(terms) == 64
+    assert terms[0] == "termine0" and terms[-1] == "termine63"
+
+
+def test_lexical_search_uses_rank_ordered_fts_scan_and_handles_edge_cases(tmp_path, monkeypatch):
+    source = snapshot(tmp_path / "source")
+    destination = tmp_path / "dataset"
+    database = destination / "search.sqlite"
+    prepare_dataset(source, destination, index_only=True)
+    with dataset.open_index(database) as db:
+        db.execute(
+            "INSERT INTO chunks_fts(id,title,text) VALUES ('ref-241','Legge 241 1990',"
+            "'Art. 2 l. 241/1990 termini di conclusione del procedimento amministrativo')"
+        )
+        db.execute(
+            "INSERT INTO chunks (id,document_urn,anchor,title,text,sha256,record,temporal_known,"
+            "fonte,tipo) VALUES ('ref-241','urn:nir:stato:legge:1990-08-07;241','art-2',"
+            "'Legge 241 1990','Art. 2 l. 241/1990 termini di conclusione del procedimento "
+            "amministrativo','hash-ref',?,0,'Normattiva','LEGGE')",
+            (json.dumps({"id": "ref-241", "document_urn": "urn:nir:stato:legge:1990-08-07;241",
+                         "anchor": "art-2"}),),
+        )
+    encoder = FakeEncoder()
+    assert build_embeddings(database, encoder)["complete"]
+
+    traced: list[tuple[str, list[str]]] = []
+
+    @contextmanager
+    def trace_search(path):
+        captured: list[str] = []
+        with dataset.open_index(path) as db:
+            db.set_trace_callback(captured.append)
+            yield db
+            db.set_trace_callback(None)
+            for sql in captured:
+                if "chunks_fts MATCH" in sql:
+                    plan = [row[3] for row in db.execute("EXPLAIN QUERY PLAN " + sql)]
+                    traced.append((sql, plan))
+
+    monkeypatch.setattr(retrieval, "open_index", trace_search)
+
+    unfiltered = search(
+        database, "la capacità di giuridica", mode="lexical", limit=2,
+    )
+    assert unfiltered and unfiltered[0]["document_urn"].endswith("1942-03-16;262")
+    sql, plan = traced[-1]
+    assert "JOIN chunks" not in sql
+    assert "LIMIT 2" in sql
+    assert any("chunks_fts VIRTUAL TABLE INDEX 32:" in step for step in plan)
+    assert not any("TEMP B-TREE" in step for step in plan)
+
+    traced.clear()
+    filtered = search(
+        database, "art. 2 l. 241/1990", mode="lexical", limit=2,
+        source="Normattiva", tipo="LEGGE",
+    )
+    assert filtered and filtered[0]["id"] == "ref-241"
+    assert all(row.get("fonte", "Normattiva") == "Normattiva" for row in filtered)
+    sql, plan = traced[-1]
+    assert "JOIN chunks" in sql
+    assert any("VIRTUAL TABLE INDEX 32:" in step for step in plan)
+    assert not any("TEMP B-TREE" in step for step in plan)
+
+    stopwords_only = search(database, "di del la", mode="lexical", limit=3)
+    assert stopwords_only
+
+    traced.clear()
+    hybrid = search(database, "la capacità giuridica", mode="hybrid", limit=2, encoder=encoder)
+    assert hybrid and any(row["document_urn"].endswith("1942-03-16;262") for row in hybrid)
+    sql, plan = traced[-1]
+    assert "LIMIT 100" in sql
+    assert any("VIRTUAL TABLE INDEX 32:" in step for step in plan)
