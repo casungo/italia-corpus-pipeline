@@ -1,7 +1,7 @@
 # Dati, fonti e ricerca
 
-La pipeline principale continua a produrre snapshot verificati. I comandi descritti qui
-scrivono artifact locali: non pubblicano, non avviano il servizio e non richiedono credenziali GitHub.
+La pipeline principale produce gli snapshot verificati. Da uno snapshot locale si possono
+preparare i Parquet, costruire un indice di ricerca e pubblicare su Hugging Face.
 
 ## Copertura e freschezza
 
@@ -146,6 +146,28 @@ l'articolo atteso nei primi dieci risultati in 49 casi, Gemma in 50, E5 in 51.
 La scelta iniziale è quindi E5 semantico a 384 dimensioni; entrambe le modalità ibride restano
 disponibili. Questa scelta va rivalutata su un insieme indipendente e più ampio.
 
+## Distribuzione su Hugging Face
+
+```bash
+italia-corpus publish-hf /percorso/staging --snapshot /percorso/snapshot \
+  --gazzetta-archive /percorso/archivio-gazzetta --dry-run
+```
+
+Il comando accetta uno o entrambi gli input. Per ogni configurazione presente crea
+`documents.parquet`, `chunks.parquet` e `dataset.json`. La directory di staging contiene
+anche la scheda del dataset e le condizioni delle fonti. `--dry-run` verifica i Parquet
+localmente e si può usare senza token. Per pubblicare, installare `italia-corpus[hf]`,
+indicare `--repo-id owner/dataset` o impostare `HF_DATASET_REPO` e fornire
+`HF_TOKEN` o `HF_TOKEN_FILE`. Ogni export usa una directory di staging nuova o vuota.
+
+Il runner Docker può aggiornare `normattiva` dopo uno snapshot riuscito impostando
+`HF_DATASET_REPO` e il token. Per usare un secret da file, abilitare le due voci
+`hf_token` in `compose.yaml` e impostare `HF_TOKEN_FILE=/run/secrets/hf_token`.
+Un errore Hugging Face viene registrato separatamente dall'esito dello snapshot Git.
+Per aggiornare `gazzetta` si può usare il comando con il solo archivio testuale.
+Le configurazioni e gli split seguono la
+[configurazione dei dataset su Hugging Face](https://huggingface.co/docs/hub/datasets-manual-configuration).
+
 ## Condizioni delle fonti
 
 Il codice conserva la licenza MIT e le attribuzioni del progetto originario. La licenza del
@@ -158,6 +180,13 @@ Il corpus è una rielaborazione informativa e non una pubblicazione ufficiale.
 - [Modello EmbeddingGemma 2, Apache 2.0](https://huggingface.co/google/embeddinggemma-2)
 - [Modello E5 multilingual small, MIT](https://huggingface.co/intfloat/multilingual-e5-small)
 
-Prima di una distribuzione pubblica, accompagnare testi e vettori con queste condizioni,
-la provenienza e la configurazione del modello. Nessuna pubblicazione su Hugging Face,
-API o interfaccia web fa parte di questa modifica.
+Prima di distribuire i vettori, accompagnarli con queste condizioni, la provenienza
+e la configurazione del modello.
+
+## TODO per RAG/MCP
+
+La scansione lineare in SQLite dei vettori float32 resta in uso per semplicità.
+Le priorità attuali sono il dataset pubblico e la preservazione dei testi. Quando
+verrà aggiunto un servizio RAG/MCP a bassa latenza, misurare su tutto il corpus un
+indice ANN (`usearch`, `hnswlib` o `faiss`) e una ricerca in due stadi, con FTS5
+per selezionare i candidati e riordinamento vettoriale.

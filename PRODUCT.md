@@ -2,11 +2,16 @@
 
 Aggiornato il 2026-12-11.
 
-Italia Corpus produce snapshot riproducibili della legislazione italiana per manutentori
-e utilizzatori del dataset. La pipeline Python 3.13 acquisisce le collezioni Akoma Ntoso
-di Normattiva, sceglie una copia canonica per URN e genera Markdown con frontmatter v4,
-manifest, indici, delta e artifact. La pubblicazione richiede il superamento dei controlli
-di qualità. [Pipeline e configurazione](README.md)
+## Priorità
+
+1. Distribuire il dataset pubblico su GitHub (Markdown e snapshot) e Hugging Face (Parquet).
+2. Preservare i testi originali e la provenienza delle fonti.
+3. Valutare un servizio RAG/MCP quando il dataset e la preservazione sono consolidati.
+
+Il repository Git [casungo/italia-corpus](https://github.com/casungo/italia-corpus) è
+la fonte di riferimento per gli snapshot Normattiva. La pipeline acquisisce le
+collezioni Akoma Ntoso, sceglie una copia canonica per URN e genera Markdown con
+frontmatter v4, manifest, indici, delta e artifact. [Pipeline e configurazione](README.md)
 
 ## Normattiva
 
@@ -14,6 +19,11 @@ I confronti tra edizioni usano le appartenenze alle collezioni prima della dedup
 Quando una collezione perde copertura o un atto rischia di perdere articoli o il suo
 percorso pubblicato, il fallback conserva il contenuto precedente e lo registra nel
 manifest. Le regressioni sui totali del corpus restano soggette ai controlli di qualità.
+
+Il gate blocca la pubblicazione degli snapshot che non superano i controlli.
+`ALERT_WEBHOOK_URL` abilita gli avvisi per errori dello snapshot, fallback e arresti
+anomali. Il container diventa `unhealthy` quando il heartbeat supera tre giorni o dopo
+due snapshot falliti di seguito. Il contatore persistente si azzera al primo snapshot riuscito.
 
 La pipeline recupera i payload AKN troncati e acquisisce le fonti integrative richieste.
 La Costituzione ha un controllo di copertura dedicato basato sull’URN, poiché condivide
@@ -23,20 +33,19 @@ modificativo del 2023 sono conservati come testi originari distinti.
 
 ## Gazzetta Ufficiale
 
-`gazzetta-sync` conserva gli atti originali nella finestra recente e può integrarli
-negli snapshot tramite `GAZZETTA_SERIES`. `gazzetta-archive` acquisisce in locale
-fascicoli PDF, supplementi, volumi RUAN e testi dei singoli atti per gli anni offerti
-dai cataloghi ufficiali. L’acquisizione storica è riprendibile tramite SQLite.
-
-I PDF segnalati come mancanti dal sito e gli atti che rispondono con HTTP 400 sono
-registrati come `missing`, con copertura `partial`. Le altre finestre proseguono.
-Le pagine di blocco e gli errori di servizio fermano il run. I PDF dei fascicoli
-restano disponibili come originali. L’OCR e l’estrazione degli articoli dai fascicoli
-restano da implementare. [Archivio storico](docs/gazzetta-archive.md)
+La raccolta e la distribuzione pubblica della Gazzetta si concentrano sui testi
+strutturati di cinque cataloghi: Serie Generale originaria, Serie Generale testuale,
+Corte costituzionale, Unione europea e Regioni. I fascicoli PDF storici e l’OCR sono
+fuori dal perimetro. L’archivio testuale riprende dai checkpoint SQLite e alimenta
+la configurazione `gazzetta` di Hugging Face con cadenza indipendente da Normattiva.
+[Archivio storico](docs/gazzetta-archive.md)
 
 ## Dataset e ricerca
 
 `prepare` esporta documenti e passaggi in JSONL e Parquet e aggiorna un indice SQLite.
+`publish-hf` prepara i Parquet, la scheda del dataset e le condizioni delle fonti per
+Hugging Face. Dopo uno snapshot riuscito il runner può pubblicare automaticamente la
+configurazione `normattiva` quando sono configurati repository e token.
 `embed` e `retrieve` supportano ricerca testuale, semantica e ibrida, con filtri di
 fonte, tipo e validità temporale. Il dataset usa lo schema 5 e conserva provenienza,
 date note e motivi di conservazione. Il contratto del manifest e del frontmatter
@@ -45,7 +54,7 @@ domande con risposta e 5 fuori corpus. [Dataset e valutazione](docs/data-and-ret
 
 ## Verifica
 
-In locale sono passati 178 test, Ruff e mypy. `pip_audit` ha segnalato 85 vulnerabilità
-note in 6 pacchetti dell’ambiente locale e ha saltato tre pacchetti senza una
-corrispondenza su PyPI. Lo stato di CI, deploy e copertura effettiva dell’archivio
-richiede verifiche separate. [Workflow CI](.github/workflows/ci.yml)
+I controlli locali comprendono pytest, Ruff e mypy. Nella verifica precedente,
+`pip_audit` ha segnalato 85 vulnerabilità in 6 pacchetti dell’ambiente locale e ha
+saltato tre pacchetti senza una corrispondenza su PyPI. Lo stato di CI, deploy e
+copertura effettiva dell’archivio richiede verifiche separate. [Workflow CI](.github/workflows/ci.yml)
