@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from datetime import date
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 
@@ -27,6 +28,10 @@ class AknFrontmatter:
     entrata_in_vigore: str | None
     abrogazione_data: str | None
     fonte_versione: str
+    data_pubblicazione: str | None = None
+    fonte: str = "Normattiva"
+    fonte_url: str | None = None
+    acquisito_il: str | None = None
 
     @property
     def vigente(self) -> bool:
@@ -88,7 +93,7 @@ def extract_frontmatter(root: ET.Element, source_format: str = "V") -> AknFrontm
     tipo = _text(_find_one(root, ".//akn:preface//akn:docType"))
     numero = _text(_find_one(root, ".//akn:preface//akn:docNumber"))
     doc_date = _find_one(root, ".//akn:preface//akn:docDate")
-    data = doc_date.get("date") if doc_date is not None else None
+    data = _iso_date(doc_date.get("date")) if doc_date is not None else None
     titolo = _text(_find_one(root, ".//akn:preface//akn:docTitle"))
     urn_el = _find_one(
         root, ".//akn:meta/akn:identification//akn:FRBRalias[@name='urn:nir']"
@@ -97,27 +102,34 @@ def extract_frontmatter(root: ET.Element, source_format: str = "V") -> AknFrontm
     codice_redazionale = _text(
         _find_one(root, ".//akn:meta/akn:proprietary//eli:id_local")
     )
-    entrata = _event_date(root, "generation") or _event_date(root, "entryIntoForce")
+    entrata = _event_date(root, "entryIntoForce")
     abrogazione = _event_date(root, "repeal")
-    versione_el = _find_one(
-        root, ".//akn:meta/akn:identification//akn:FRBRexpression/akn:FRBRdate"
-    )
-    versione = versione_el.get("date") if versione_el is not None else None
-    reference_date = versione or data or "9999-12-31"
-    if abrogazione and abrogazione <= reference_date:
+    versione_el = _find_one(root, ".//akn:meta/akn:identification/akn:FRBRExpression/akn:FRBRdate")
+    if versione_el is None:
+        versione_el = _find_one(root, ".//akn:meta/akn:identification/akn:FRBRexpression/akn:FRBRdate")
+    versione = _iso_date(versione_el.get("date")) if versione_el is not None else None
+    reference_date = versione
+    if abrogazione and reference_date and abrogazione <= reference_date:
         stato = "abrogato"
-    elif entrata and entrata > reference_date:
+    elif entrata and reference_date and entrata > reference_date:
         stato = "futuro"
-    elif source_format.upper() in {"V", "M"}:
+    elif source_format.upper() == "V":
         stato = "vigente"
     else:
         stato = "ignoto"
     fonte = {"V": "vigente", "O": "originale", "M": "multivigente"}.get(
         source_format.upper(), "ignoto"
     )
+    def eli_value(name: str) -> str | None:
+        return _text(_find_one(root, f".//akn:meta/akn:proprietary//eli:{name}"))
+
+    publication = _find_one(root, ".//akn:meta/akn:publication")
     return AknFrontmatter(
         tipo, numero, data, titolo, urn, codice_redazionale, stato, versione,
         entrata, abrogazione, fonte,
+        eli_value("date_publication") or (publication.get("date") if publication is not None else None),
+        eli_value("publisher") or "Normattiva", eli_value("source_url"),
+        eli_value("date_acquired"),
     )
 
 
@@ -130,6 +142,8 @@ def format_frontmatter(fm: AknFrontmatter) -> str:
         ("entrata_in_vigore", fm.entrata_in_vigore),
         ("abrogazione_data", fm.abrogazione_data),
         ("fonte_versione", fm.fonte_versione), ("vigente", fm.vigente),
+        ("data_pubblicazione", fm.data_pubblicazione), ("fonte", fm.fonte),
+        ("fonte_url", fm.fonte_url), ("acquisito_il", fm.acquisito_il),
     ]
     lines = ["---"]
     for key, value in values:
@@ -170,8 +184,17 @@ def _temporal_intervals(root: ET.Element) -> dict[str, tuple[str | None, str | N
         start = (interval.get("start") or "").lstrip("#")
         end = (interval.get("end") or "").lstrip("#")
         if identifier:
-            intervals[identifier] = (events.get(start, start or None), events.get(end, end or None))
+            intervals[identifier] = (_iso_date(events.get(start, start)), _iso_date(events.get(end, end)))
     return intervals
+
+
+def _iso_date(value: str | None) -> str | None:
+    if not value or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+        return None
+    try:
+        return date.fromisoformat(value).isoformat()
+    except ValueError:
+        return None
 
 
 def _validity(el: ET.Element, intervals: dict[str, tuple[str | None, str | None]]) -> tuple[str | None, str | None]:
@@ -179,8 +202,8 @@ def _validity(el: ET.Element, intervals: dict[str, tuple[str | None, str | None]
     if period in intervals:
         return intervals[period]
     return (
-        (el.get("start") or el.get("periodStart") or "").lstrip("#") or None,
-        (el.get("end") or el.get("periodEnd") or "").lstrip("#") or None,
+        _iso_date(el.get("start") or el.get("periodStart")),
+        _iso_date(el.get("end") or el.get("periodEnd")),
     )
 
 
@@ -208,6 +231,8 @@ _IGNORED = {"meta", "preface", "num", "heading"}
 
 
 def _render_inline(el: ET.Element, ctx: RefContext, stats: RenderStats) -> str:
+    if _local(el.tag) in {"br", "eol"}:
+        return "\n"
     if _local(el.tag) == "ref":
         href = el.get("href") or ""
         label = _text(el) or href
@@ -223,7 +248,11 @@ def _render_inline(el: ET.Element, ctx: RefContext, stats: RenderStats) -> str:
     for child in el:
         parts.append(_render_inline(child, ctx, stats))
         parts.append(child.tail or "")
-    return "".join(parts).strip()
+    value = "".join(parts)
+    if _local(el.tag) in {"sup", "sub"}:
+        tag = _local(el.tag)
+        return f"<{tag}>{value}</{tag}>"
+    return value
 
 
 def _render_table(el: ET.Element, lines: list[str], ctx: RefContext, stats: RenderStats) -> None:
@@ -234,7 +263,8 @@ def _render_table(el: ET.Element, lines: list[str], ctx: RefContext, stats: Rend
     if not rows:
         return
     width = max(map(len, rows))
-    rows = [r + [""] * (width - len(r)) for r in rows]
+    rows = [[cell.strip().replace("|", "\\|").replace("\n", "<br>") for cell in r]
+            + [""] * (width - len(r)) for r in rows]
     lines.extend(["| " + " | ".join(rows[0]) + " |", "| " + " | ".join(["---"] * width) + " |"])
     lines.extend("| " + " | ".join(row) + " |" for row in rows[1:])
     lines.append("")
@@ -274,7 +304,7 @@ def _render_block(el: ET.Element, lines: list[str], ctx: RefContext, stats: Rend
                 _render_block(child, lines, ctx, stats, level + 1, (*ancestors, anchor), intervals)
         return
     if tag == "p":
-        text = _render_inline(el, ctx, stats)
+        text = _render_inline(el, ctx, stats).strip()
         if text:
             lines.extend([text, ""])
         return

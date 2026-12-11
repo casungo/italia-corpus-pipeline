@@ -25,7 +25,8 @@ def _configure_git_target(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> No
     monkeypatch.setenv("HEARTBEAT_FILE", str(tmp_path / "state" / "heartbeat"))
     monkeypatch.delenv("RUN_INTERVAL_SECONDS", raising=False)
     monkeypatch.delenv("FULL_RUN_INTERVAL_SECONDS", raising=False)
-    monkeypatch.delenv("RUN_AT", raising=False)
+    monkeypatch.setenv("RUN_AT", "")
+    monkeypatch.setenv("RUN_DAYS", "")
 
 
 def _interrupt_on_sleep(monkeypatch: pytest.MonkeyPatch) -> list[float]:
@@ -238,7 +239,7 @@ def test_run_loop_anchors_sleeps_to_run_at(
     assert len(sleeps) == 1
     # Il primo sleep arriva al prossimo anchor 11:00: meno di 24h, e non deve
     # mai essere l'intervallo fisso di 86400.
-    assert 0 < sleeps[0] < 86400
+    assert 0 < sleeps[0] <= 3600
 
 
 def test_run_loop_rejects_malformed_run_at(
@@ -247,4 +248,101 @@ def test_run_loop_rejects_malformed_run_at(
     _configure_git_target(monkeypatch, tmp_path)
     monkeypatch.setenv("RUN_AT", "ventitre")
     with pytest.raises(SystemExit, match="RUN_AT"):
+        runner.run_loop(str(tmp_path / "work"), tmp_path / "cache")
+
+
+@pytest.mark.parametrize("raw", ["monday", "mon,", "", "0,3", "mon,funday"])
+def test_run_days_rejects_invalid_days(raw: str) -> None:
+    with pytest.raises(SystemExit, match="RUN_DAYS"):
+        runner._run_days(raw)
+
+
+def test_schedule_selects_weekdays_and_rolls_over_week() -> None:
+    days = runner._run_days("mon, WED,thu")
+    assert days == {0, 2, 3}
+    for current, expected in [
+        ((2026, 10, 21, 8, 0), (2026, 10, 21, 9, 0)),
+        ((2026, 10, 21, 9, 0), (2026, 10, 22, 9, 0)),
+        ((2026, 10, 22, 10, 0), (2026, 10, 26, 9, 0)),
+        ((2026, 12, 31, 10, 0), (2027, 1, 4, 9, 0)),
+    ]:
+        now = time.mktime((*current, 0, 0, 0, -1))
+        target = time.mktime((*expected, 0, 0, 0, -1))
+        assert runner._seconds_until("09:00", now, days) == target - now
+
+
+def test_schedule_observes_rome_dst(monkeypatch: pytest.MonkeyPatch) -> None:
+    previous = os.environ.get("TZ")
+    monkeypatch.setenv("TZ", "Europe/Rome")
+    time.tzset()
+    try:
+        for month, day, hours in [(3, 28, 23), (10, 24, 25)]:
+            now = time.mktime((2026, month, day, 9, 0, 0, 0, 0, -1))
+            assert runner._seconds_until("09:00", now) == hours * 3600
+    finally:
+        if previous is None:
+            monkeypatch.delenv("TZ")
+        else:
+            monkeypatch.setenv("TZ", previous)
+        time.tzset()
+
+
+def test_default_schedule_waits_before_any_upstream_work(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _configure_git_target(monkeypatch, tmp_path)
+    monkeypatch.delenv("RUN_AT")
+    monkeypatch.delenv("RUN_DAYS")
+    now = time.mktime((2026, 10, 22, 10, 0, 0, 0, 0, -1))
+    monkeypatch.setattr(runner.time, "time", lambda: now)
+    sleeps = _interrupt_on_sleep(monkeypatch)
+
+    def unexpected(*args: object) -> None:
+        pytest.fail("Upstream work started before the scheduled time")
+
+    monkeypatch.setattr(runner, "run_full_snapshot", unexpected)
+    monkeypatch.setattr(runner, "_upstream_fresh", unexpected)
+    with pytest.raises(KeyboardInterrupt):
+        runner.run_loop(str(tmp_path / "work"), tmp_path / "cache")
+    assert 0 < sleeps[0] <= 3600
+    assert (tmp_path / "state" / "heartbeat").is_file()
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_scheduled_run_and_retry_wait_for_the_next_slot(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, fails: bool
+) -> None:
+    _configure_git_target(monkeypatch, tmp_path)
+    monkeypatch.setenv("RUN_AT", "09:00")
+    monkeypatch.setenv("RUN_DAYS", "mon,wed,thu")
+    clock = [time.mktime((2026, 10, 21, 8, 30, 0, 0, 0, -1))]
+    monkeypatch.setattr(runner.time, "time", lambda: clock[0])
+    monkeypatch.setattr(runner.time, "monotonic", lambda: clock[0])
+    calls = []
+
+    def snapshot(root: str, cache: Path) -> None:
+        calls.append(time.localtime(clock[0])[:6])
+        if len(calls) == 2:
+            raise KeyboardInterrupt
+        if fails:
+            raise RuntimeError("test failure")
+
+    def sleep(seconds: float) -> None:
+        assert seconds <= 3600
+        clock[0] += seconds
+
+    monkeypatch.setattr(runner.time, "sleep", sleep)
+    monkeypatch.setattr(runner, "run_full_snapshot", snapshot)
+    monkeypatch.setattr(runner, "_upstream_fresh", lambda cache: False)
+    with pytest.raises(KeyboardInterrupt):
+        runner.run_loop(str(tmp_path / "work"), tmp_path / "cache")
+    assert calls == [(2026, 10, 21, 9, 0, 0), (2026, 10, 22, 9, 0, 0)]
+    state = tmp_path / "state" / "last-full-run"
+    assert state.exists() is not fails
+
+
+def test_weekdays_require_a_time(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    _configure_git_target(monkeypatch, tmp_path)
+    monkeypatch.setenv("RUN_DAYS", "mon")
+    with pytest.raises(SystemExit, match="RUN_DAYS requires RUN_AT"):
         runner.run_loop(str(tmp_path / "work"), tmp_path / "cache")

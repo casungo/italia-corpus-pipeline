@@ -62,3 +62,13 @@ def target_repo_full_name(repo_name: str, username: str | None = GITHUB_USERNAME
     if not username:
         raise ValueError("GITHUB_USERNAME is required when GITHUB_TARGET_REPO has no owner")
     return f"{username}/{target}"
+
+
+def _worker_processes() -> int:
+    raw = os.getenv("WORKER_PROCESSES", "2").strip()
+    if not (raw.isascii() and raw.isdigit()) or int(raw) < 1:
+        raise ValueError("WORKER_PROCESSES must be a positive integer")
+    return int(raw)
+
+
+WORKER_PROCESSES = _worker_processes()

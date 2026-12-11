@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import math
 import os
 import signal
 import sys
 import time
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from .config import GIT_TARGET_TOKEN, PUBLISH_TARGET, logger
@@ -19,31 +21,34 @@ DEFAULT_LAST_FULL_RUN_FILE = "/data/last-full-run"
 DEFAULT_HEARTBEAT_FILE = "/data/.heartbeat"
 
 
-def _seconds_until(anchor: str, now: float | None = None) -> int:
-    """Seconds until the next occurrence of the wall-clock time ``anchor`` (HH:MM).
+def _run_days(raw: str) -> set[int]:
+    names = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+    days = {day.strip().lower() for day in raw.split(",")}
+    if not days <= set(names):
+        raise SystemExit(f"RUN_DAYS must be comma-separated mon,tue,wed,thu,fri,sat,sun, got {raw!r}")
+    return {names.index(day) for day in days}
 
-    Local time of the container. Raises SystemExit on a malformed anchor so a
-    typo cannot silently disable the schedule.
-    """
+
+def _seconds_until(
+    anchor: str, now: float | None = None, days: set[int] | None = None
+) -> int:
+    """Seconds until the next allowed local wall-clock time, including DST changes."""
     parts = anchor.strip().split(":")
     if len(parts) != 2 or not all(p.isascii() and p.isdigit() and len(p) == 2 for p in parts):
         raise SystemExit(f"RUN_AT must be HH:MM (24h), got {anchor!r}")
     hour, minute = int(parts[0]), int(parts[1])
     if hour > 23 or minute > 59:
         raise SystemExit(f"RUN_AT must be HH:MM (24h), got {anchor!r}")
-    current = time.localtime(now)
-    target = time.struct_time(
-        (current.tm_year, current.tm_mon, current.tm_mday, hour, minute, 0,
-         current.tm_wday, current.tm_yday, current.tm_isdst)
-    )
-    delay = time.mktime(target) - (now if now is not None else time.time())
-    if delay <= 0:
-        target = time.struct_time(
-            (current.tm_year, current.tm_mon, current.tm_mday + 1, hour, minute, 0,
-             current.tm_wday, current.tm_yday, current.tm_isdst)
-        )
-        delay = time.mktime(target) - (now if now is not None else time.time())
-    return max(int(delay), 0)
+    now = time.time() if now is None else now
+    current = datetime.fromtimestamp(now)
+    for offset in range(8):
+        target = (current + timedelta(days=offset)).replace(hour=hour, minute=minute, second=0)
+        if days is not None and target.weekday() not in days:
+            continue
+        delay = time.mktime(target.timetuple()) - now
+        if delay > 0:
+            return math.ceil(delay)
+    raise SystemExit("RUN_DAYS must select at least one weekday")
 
 
 def _read_last_full_run(path: Path) -> int:
@@ -119,7 +124,7 @@ def run_once(root_path: str, download_cache: Path) -> None:
 
 
 def run_loop(root_path: str, download_cache: Path) -> None:
-    """Check Normattiva on an interval and run a full snapshot when needed."""
+    """Check Normattiva on the configured schedule and run a snapshot when needed."""
     _install_sigterm_handler()
     validate_publish_environment()
     check_interval = _seconds("CHECK_INTERVAL_SECONDS", str(DEFAULT_CHECK_INTERVAL_SECONDS))
@@ -128,34 +133,60 @@ def run_loop(root_path: str, download_cache: Path) -> None:
         os.getenv("RUN_INTERVAL_SECONDS", "").strip() or str(DEFAULT_FULL_RUN_INTERVAL_SECONDS),
     )
     retry_delay = _seconds("RETRY_DELAY_SECONDS", str(DEFAULT_RETRY_DELAY_SECONDS))
-    run_at = os.getenv("RUN_AT", "").strip()
+    run_at = os.getenv("RUN_AT", "09:00").strip()
+    raw_days = os.getenv("RUN_DAYS", "mon,wed,thu").strip()
+    days = _run_days(raw_days) if raw_days else None
+    if days and not run_at:
+        raise SystemExit("RUN_DAYS requires RUN_AT; clear both to use interval mode")
     if run_at:
         # Fail fast on a malformed anchor before the first cycle starts.
-        _seconds_until(run_at)
+        _seconds_until(run_at, days=days)
     last_full_run = Path(os.getenv("LAST_FULL_RUN_FILE", DEFAULT_LAST_FULL_RUN_FILE))
     heartbeat = Path(os.getenv("HEARTBEAT_FILE", DEFAULT_HEARTBEAT_FILE))
     Path(root_path).mkdir(parents=True, exist_ok=True)
     download_cache.mkdir(parents=True, exist_ok=True)
 
-    def wake_delay() -> int:
-        """RUN_AT pins wake-ups to a wall-clock time; otherwise sleep the interval."""
-        return _seconds_until(run_at) if run_at else check_interval
+    def wait(seconds: int) -> None:
+        if not run_at:
+            _touch_heartbeat(heartbeat)
+            time.sleep(seconds)
+            return
+        deadline = time.monotonic() + seconds
+        while True:
+            _touch_heartbeat(heartbeat)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            time.sleep(min(remaining, 3600))
 
+    def wait_for_next_check() -> None:
+        delay = _seconds_until(run_at, days=days) if run_at else check_interval
+        logger.info(
+            "Next check at %s",
+            time.strftime("%Y-%m-%d %H:%M:%S %Z", time.localtime(time.time() + delay)),
+        )
+        wait(delay)
+
+    if run_at:
+        wait_for_next_check()
     while True:
         _touch_heartbeat(heartbeat)
         last = _read_last_full_run(last_full_run)
         fresh_window = last > 0 and int(time.time()) - last < full_run_interval
         if fresh_window and _upstream_fresh(download_cache):
-            time.sleep(wake_delay())
+            wait_for_next_check()
             continue
         try:
             run_full_snapshot(root_path, download_cache)
         except Exception as exc:
             logger.error("Snapshot failed: %s", exc)
-            logger.warning("Retrying in %ds with the persisted cache.", retry_delay)
-            _touch_heartbeat(heartbeat)
-            time.sleep(retry_delay)
+            if run_at:
+                logger.warning("Retrying at the next scheduled check with the persisted cache.")
+                wait_for_next_check()
+            else:
+                logger.warning("Retrying in %ds with the persisted cache.", retry_delay)
+                wait(retry_delay)
             continue
         last_full_run.parent.mkdir(parents=True, exist_ok=True)
         last_full_run.write_text(f"{int(time.time())}\n", encoding="ascii")
-        time.sleep(wake_delay())
+        wait_for_next_check()

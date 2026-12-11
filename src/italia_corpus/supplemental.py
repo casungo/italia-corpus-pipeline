@@ -5,6 +5,7 @@ from __future__ import annotations
 import html
 import re
 import xml.etree.ElementTree as ET
+from datetime import date, datetime, timezone
 from concurrent.futures import ThreadPoolExecutor
 from html.parser import HTMLParser
 from pathlib import Path
@@ -18,6 +19,7 @@ NORMATTIVA = "https://www.normattiva.it"
 GAZZETTA_PDF = "https://www.gazzettaufficiale.it/eli/gu/2018/02/20/42/so/8/sg/pdf"
 
 SOURCES = (
+    {"code": "047U0001", "date": "1947-12-27", "publication_date": "1947-12-27", "number": "Costituzione", "min_articles": "139", "type": "COSTITUZIONE", "title": "Costituzione della Repubblica italiana", "urn": "urn:nir:stato:costituzione"},
     {"code": "030U1398", "date": "1930-10-19", "publication_date": "1930-10-26", "number": "1398", "min_articles": "100", "type": "REGIO DECRETO", "title": "Codice penale", "urn": "urn:nir:stato:regio.decreto:1930-10-19;1398"},
     {"code": "031U0889", "date": "1931-06-15", "publication_date": "1931-07-17", "number": "889", "min_articles": "25", "type": "LEGGE", "title": "Riordinamento dell'istruzione media tecnica", "urn": "urn:nir:stato:legge:1931-06-15;889"},
     {"code": "035U1071", "date": "1935-06-20", "publication_date": "1935-07-02", "number": "1071", "min_articles": "10", "type": "REGIO DECRETO LEGGE", "title": "Modifiche ed aggiornamenti al testo unico delle leggi sull'istruzione", "urn": "urn:nir:stato:regio.decreto.legge:1935-06-20;1071"},
@@ -73,6 +75,14 @@ def _akn_document(source: dict[str, str], articles: list[tuple[str, str]]) -> ET
     ET.SubElement(work, f"{{{AKN_NS}}}FRBRalias", {"name": "urn:nir", "value": source["urn"]})
     proprietary = ET.SubElement(meta, f"{{{AKN_NS}}}proprietary")
     ET.SubElement(proprietary, f"{{{ELI_NS}}}id_local").text = source["code"]
+    for name, value in {
+        "date_publication": source.get("publication_date"),
+        "publisher": source.get("publisher", "Normattiva"),
+        "source_url": source.get("url"),
+        "date_acquired": source.get("acquired_at"),
+    }.items():
+        if value:
+            ET.SubElement(proprietary, f"{{{ELI_NS}}}{name}").text = value
     preface = ET.SubElement(act, f"{{{AKN_NS}}}preface")
     ET.SubElement(preface, f"{{{AKN_NS}}}docType").text = source["type"]
     ET.SubElement(preface, f"{{{AKN_NS}}}docNumber").text = source["number"]
@@ -95,6 +105,25 @@ def _akn_document(source: dict[str, str], articles: list[tuple[str, str]]) -> ET
 
 
 def _fetch_normattiva(source: dict[str, str]) -> ET.Element:
+    if source["code"] == "047U0001":
+        from .pipeline import _fetch_direct_akn
+        from .converter import _source_xml_text
+        from .akn import count_akn_articles, extract_frontmatter
+
+        raw = _fetch_direct_akn(requests.Session(),
+                                f"{source['publication_date']}_{source['code']}_V.xml",
+                                date.today().isoformat())
+        root = ET.fromstring(_source_xml_text(raw))
+        fm = extract_frontmatter(root, "V")
+        if fm.urn != source["urn"] or fm.codice_redazionale != source["code"] or count_akn_articles(root) < 139:
+            raise ValueError("Constitution export has the wrong identity or incomplete articles")
+        proprietary = root.find(f".//{{{AKN_NS}}}meta/{{{AKN_NS}}}proprietary")
+        if proprietary is not None:
+            ET.SubElement(proprietary, f"{{{ELI_NS}}}source_url").text = (
+                f"{NORMATTIVA}/uri-res/N2Ls?{source['urn']}"
+            )
+            ET.SubElement(proprietary, f"{{{ELI_NS}}}date_acquired").text = datetime.now(timezone.utc).isoformat()
+        return root
     session = requests.Session()
     detail = session.get(
         f"{NORMATTIVA}/atto/caricaDettaglioAtto",
@@ -130,7 +159,8 @@ def _fetch_normattiva(source: dict[str, str]) -> ET.Element:
 
     with ThreadPoolExecutor(max_workers=6) as executor:
         articles = list(executor.map(fetch, unique))
-    return _akn_document(source, articles)
+    return _akn_document({**source, "url": detail.url,
+                          "acquired_at": datetime.now(timezone.utc).isoformat()}, articles)
 
 
 def _fetch_ntc() -> ET.Element:
@@ -148,16 +178,20 @@ def _fetch_ntc() -> ET.Element:
         "code": "18A00716", "date": "2018-01-17", "number": "NTC 2018",
         "type": "DECRETO MINISTERIALE", "title": "Aggiornamento delle Norme tecniche per le costruzioni",
         "urn": "urn:nir:ministero.infrastrutture.trasporti:decreto:2018-01-17;ntc",
+        "publisher": "Gazzetta Ufficiale", "publication_date": "2018-02-20",
+        "url": GAZZETTA_PDF, "acquired_at": datetime.now(timezone.utc).isoformat(),
     }
     return _akn_document(source, [("allegato", text[text.index(marker):])])
 
 
 def fetch_missing_sources(
-    article_counts: dict[str, int], destination: Path
+    article_counts: dict[str, int], destination: Path, known_urns: set[str] | None = None,
 ) -> list[tuple[str, str, Path]]:
     missing = [
         source for source in SOURCES
-        if article_counts.get(source["code"], 0) < int(source["min_articles"])
+        if (source["code"] == "047U0001" and source["urn"] not in (known_urns or set()))
+        or (source["code"] != "047U0001"
+            and article_counts.get(source["code"], 0) < int(source["min_articles"]))
     ]
     if article_counts.get("18A00716", 0) < 1:
         missing.append({"code": "18A00716"})

@@ -13,6 +13,7 @@ from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from zipfile import ZipFile
 
+from .config import WORKER_PROCESSES
 from .akn import (
     AKN_NS, AknFrontmatter, akn_xml_to_markdown, count_akn_articles, extract_frontmatter,
     parse_akn_xml,
@@ -84,6 +85,8 @@ class ConversionReport:
     unsupported_tags: set[str] = field(default_factory=set)
     hashes: dict[str, str] = field(default_factory=dict)
     document_articles: dict[str, int] = field(default_factory=dict)
+    document_urns: dict[str, str] = field(default_factory=dict)
+    document_links: dict[str, tuple[int, int, int]] = field(default_factory=dict)
     document_anchors: dict[str, list[str]] = field(default_factory=dict)
     article_intervals: dict[str, list[dict[str, str | None]]] = field(default_factory=dict)
     collections: dict[str, dict[str, int]] = field(default_factory=dict)
@@ -180,7 +183,8 @@ def discover_candidates(
     return candidates
 
 
-def select_canonical(candidates: list[Candidate], report: ConversionReport) -> list[Candidate]:
+def select_canonical(candidates: list[Candidate], report: ConversionReport,
+                     existing_paths: dict[str, str] | None = None) -> list[Candidate]:
     by_urn: dict[str, list[Candidate]] = {}
     for candidate in candidates:
         urn = candidate.metadata.urn or ""
@@ -192,7 +196,7 @@ def select_canonical(candidates: list[Candidate], report: ConversionReport) -> l
     for candidate in chosen:
         by_code.setdefault(candidate.metadata.codice_redazionale or "", []).append(candidate)
     collisions = {code for code, group in by_code.items() if len(group) > 1}
-    return [
+    selected = [
         replace(
             candidate,
             path_suffix=f"-{hashlib.sha256((candidate.metadata.urn or '').encode()).hexdigest()[:12]}",
@@ -200,6 +204,20 @@ def select_canonical(candidates: list[Candidate], report: ConversionReport) -> l
         if (candidate.metadata.codice_redazionale or "") in collisions else candidate
         for candidate in chosen
     ]
+    if existing_paths:
+        occupied = set(existing_paths.values())
+        selected = [
+            replace(c, path_suffix=Path(existing_paths[c.metadata.urn or ""]).stem[
+                len(c.metadata.codice_redazionale or ""):
+            ]) if c.metadata.urn in existing_paths else c
+            for c in selected
+        ]
+        if len({c.repo_path for c in selected}) != len(selected):
+            raise ValueError("canonical paths collide with published paths")
+        if any(c.repo_path in occupied and existing_paths.get(c.metadata.urn or "") != c.repo_path
+               for c in selected):
+            raise ValueError("canonical path already belongs to another act")
+    return selected
 
 
 @dataclass
@@ -218,6 +236,7 @@ class _RenderOutcome:
     article_intervals: list[dict[str, str | None]] = field(default_factory=list)
     has_urn: bool = False
     has_editorial_code: bool = False
+    urn: str = ""
     error: ConversionError | None = None
 
 
@@ -249,6 +268,7 @@ def _render_to_outcome(
         outcome.article_intervals = stats.article_intervals
         outcome.has_urn = bool(fm.urn)
         outcome.has_editorial_code = bool(fm.codice_redazionale)
+        outcome.urn = fm.urn or ""
     except Exception as exc:
         outcome.error = ConversionError(
             str(candidate.xml_path), str(exc), candidate.collection, "render_error"
@@ -272,6 +292,10 @@ def _apply_outcome(report: ConversionReport, outcome: _RenderOutcome) -> None:
     report.unsupported_tags.update(outcome.unsupported_tags)
     report.hashes[outcome.repo_path] = outcome.sha256
     report.document_articles[outcome.repo_path] = outcome.articles
+    report.document_urns[outcome.repo_path] = outcome.urn
+    report.document_links[outcome.repo_path] = (
+        outcome.internal_links, outcome.external_links, outcome.unresolved_links
+    )
     report.document_anchors[outcome.repo_path] = list(outcome.anchors)
     report.article_intervals[outcome.repo_path] = outcome.article_intervals
     report.urns += outcome.has_urn
@@ -303,6 +327,10 @@ RENDER_POOL_MIN_MEMBERS = 512
 def _add_date_number_aliases(urn_index: dict[str, str]) -> None:
     """Register the invariant date;number tail of every act so alias URN forms resolve."""
     from .refs import URN_ALIAS_PREFIX
+
+    if constitution := urn_index.get("urn:nir:stato:costituzione"):
+        for suffix in ("const", "costituzione", ""):
+            urn_index.setdefault(f"urn:nir:stato:costituzione:1947-12-27;{suffix}", constitution)
 
     tails: dict[str, set[str]] = {}
     for urn, path in urn_index.items():
@@ -357,9 +385,8 @@ def render_candidates(
         else:
             render(candidate, _read_xml(candidate.xml_path))
 
-    # ogni worker riceve in initializer l'urn_index completo: oltre cpu_count e' solo
-    # memoria in piu' (su host piccoli il pool arriva a BrokenProcessPool)
-    render_workers = min(8, max(1, os.cpu_count() or 1))
+    # Each worker receives the full index; keep the pool within the service CPU budget.
+    render_workers = WORKER_PROCESSES
     for archive_name, grouped in sorted(archive_candidates.items()):
         if archive_root is None:
             raise RuntimeError(f"archive root is required for {archive_name}")

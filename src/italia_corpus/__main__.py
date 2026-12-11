@@ -49,7 +49,7 @@ def main() -> None:
         "--loop",
         action="store_true",
         help=(
-            "Modalità container: controlla le edizioni ogni CHECK_INTERVAL_SECONDS ed esegue "
+            "Modalità container: controlla le edizioni secondo RUN_DAYS e RUN_AT ed esegue "
             "snapshot finché il processo viene terminato."
         ),
     )

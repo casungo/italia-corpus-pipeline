@@ -1,5 +1,6 @@
 {
   "required": [
+    {"codice_redazionale": "047U0001", "urn": "urn:nir:stato:costituzione", "min_articles": 139, "source": "Costituzione, esportazione AKN ufficiale distinta dalla legge cost. 1/1947"},
     {"codice_redazionale": "030U1398", "min_articles": 100, "required_anchors": ["art-575", "art-594"], "source": "issue #3, Codice penale"},
     {"codice_redazionale": "042U0262", "min_articles": 100, "required_anchors": ["art-1"], "source": "issue #3, Codice civile"},
     {"codice_redazionale": "031U0889", "min_articles": 25, "source": "link esterni ricorrenti, legge 889/1931"},

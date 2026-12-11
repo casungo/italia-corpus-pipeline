@@ -5,7 +5,7 @@ if [ "${1:-}" = "--help" ]; then
     cat <<'EOF'
 Usage: docker run IMAGE [--once | COMMAND ARGS...]
 
-With no argument the container checks Normattiva every CHECK_INTERVAL_SECONDS,
+With no argument the container waits for RUN_DAYS at RUN_AT to check Normattiva,
 runs a full snapshot when an edition changes, and forces one every
 FULL_RUN_INTERVAL_SECONDS. Pass --once to run one snapshot and exit.
 EOF

@@ -14,6 +14,7 @@ from datetime import date, datetime, timezone
 from pathlib import Path, PurePosixPath
 from zipfile import ZipFile, ZipInfo
 
+from .config import WORKER_PROCESSES
 from .converter import Candidate, ConversionReport
 
 SCHEMA_VERSION = 4
@@ -21,6 +22,11 @@ SCHEMA_VERSION = 4
 
 class QualityGateError(RuntimeError):
     pass
+
+
+def sha256_file(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def safe_zip_members(zf: ZipFile) -> list[ZipInfo]:
@@ -102,8 +108,7 @@ def _allowed_error_indexes(rows: list[dict], errors: list) -> set[int]:
 
 
 def validate_report(report: ConversionReport, previous: dict | None = None,
-                    exceptions_path: Path | None = None,
-                    fallback_active: bool = False) -> None:
+                    exceptions_path: Path | None = None) -> None:
     allowed = _allowed_regressions(exceptions_path)
     failures: list[str] = []
     allowed_error_indexes = _allowed_error_indexes(allowed, report.errors)
@@ -125,15 +130,13 @@ def validate_report(report: ConversionReport, previous: dict | None = None,
         failures.append("empty corpus")
     if previous:
         old = previous.get("counts", {})
-        # con fallback attivi i totali riflettono i contenuti congelati, non una perdita:
-        # i controlli di regressione totale restano attivi solo nei run senza fallback
         checks = {
             "acts": (report.converted, int(old.get("acts", 0))),
             "articles": (report.articles, int(old.get("articles", 0))),
             "internal_links": (report.internal_links, int(old.get("internal_links", 0))),
         }
         for metric, (new, prior) in checks.items():
-            if new < prior and not fallback_active and not _is_allowed(
+            if new < prior and not _is_allowed(
                 allowed, metric, "*", new
             ):
                 failures.append(f"{metric} regressed from {prior} to {new}")
@@ -143,7 +146,6 @@ def validate_report(report: ConversionReport, previous: dict | None = None,
         if (
             external_growth > 0
             and internal_growth < external_growth
-            and not fallback_active
             and not _is_allowed(allowed, "external_links", "*", report.external_links)
         ):
             failures.append(
@@ -187,6 +189,8 @@ def validate_required_coverage(report: ConversionReport, requirements_path: Path
     failures = []
     for requirement in config.get("required", []):
         path = f"atti/{requirement['codice_redazionale']}.md"
+        if urn := requirement.get("urn"):
+            path = next((p for p, value in report.document_urns.items() if value == urn), path)
         actual = report.document_articles.get(path)
         minimum = int(requirement.get("min_articles", 1))
         if actual is None:
@@ -229,7 +233,14 @@ def write_indexes(output: Path, candidates: list[Candidate], report: ConversionR
         })
     # gli atti carried (collezioni in fallback) sono cittadini di primo livello dell'indice:
     # senza questo merge sparirebbero dall'urn-index e il run successivo non li porterebbe mai piu'
+    from .frontmatter import read_frontmatter
     for urn, entry in carried_index.items():
+        if urn in urn_index:
+            continue
+        metadata = read_frontmatter(output / entry["path"])
+        type_counts[metadata.get("tipo") or "ignoto"] += 1
+        year = metadata.get("data")
+        year_counts[(year if year and year != "null" else "ignoto")[:4]] += 1
         codice = re.sub(r"-[0-9a-f]{12}$", "", Path(entry["path"]).stem)
         urn_index.setdefault(urn, {"path": entry["path"], "codice_redazionale": codice})
         code_index.setdefault(codice, []).append({"path": entry["path"], "urn": urn})
@@ -238,7 +249,7 @@ def write_indexes(output: Path, candidates: list[Candidate], report: ConversionR
     for name, urns in sorted(memberships.items()):
         slug = "-".join(name.casefold().split())
         (collections_dir / f"{slug}.json").write_text(
-            json.dumps({"schema_version": SCHEMA_VERSION, "name": name, "urns": sorted(urns)},
+            json.dumps({"schema_version": SCHEMA_VERSION, "name": name, "urns": sorted(urns & urn_index.keys())},
                        ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
         )
     (output / "urn-index.json").write_text(
@@ -267,6 +278,7 @@ def write_indexes(output: Path, candidates: list[Candidate], report: ConversionR
         "unsupported_tags": sorted(report.unsupported_tags),
         "known_gaps": known_gaps or [],
         "files": dict(sorted(report.hashes.items())),
+        "document_articles": dict(sorted(report.document_articles.items())),
     }
     (output / "manifest.json").write_text(
         json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
@@ -357,10 +369,12 @@ def _write_jsonl(snapshot: Path, destination: Path) -> None:
 
 def build_artifacts(snapshot: Path, artifacts: Path) -> list[Path]:
     """Build release files. zstandard and pyarrow are required distribution dependencies."""
+    import pyarrow
     import pyarrow.json as pajson
     import pyarrow.parquet as parquet
     import zstandard
 
+    pyarrow.set_cpu_count(WORKER_PROCESSES)
     artifacts.mkdir(parents=True, exist_ok=True)
     tar_path = artifacts / "markdown.tar"
     with tarfile.open(tar_path, "w") as archive:
@@ -372,7 +386,7 @@ def build_artifacts(snapshot: Path, artifacts: Path) -> list[Path]:
                 info.uname = info.gname = ""
                 with path.open("rb") as source:
                     archive.addfile(info, source)
-    compressor = zstandard.ZstdCompressor(level=10, threads=-1)
+    compressor = zstandard.ZstdCompressor(level=10, threads=WORKER_PROCESSES)
     outputs: list[Path] = []
     for archive_source, name in ((tar_path, "markdown.tar.zst"),):
         target = artifacts / name
@@ -405,7 +419,7 @@ def build_artifacts(snapshot: Path, artifacts: Path) -> list[Path]:
         outputs.append(target)
     sums = artifacts / "SHA256SUMS"
     sums.write_text("".join(
-        f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}\n" for path in outputs
+        f"{sha256_file(path)}  {path.name}\n" for path in outputs
     ), encoding="ascii")
     return outputs + [sums]
 
@@ -431,9 +445,9 @@ def build_legacy_archive(repository: Path, legacy_dirs: list[str], artifacts: Pa
                         archive.addfile(info, stream)
     destination = artifacts / "legacy-corpus.tar.zst"
     with tar_path.open("rb") as input_stream, destination.open("wb") as output_stream:
-        zstandard.ZstdCompressor(level=10, threads=-1).copy_stream(input_stream, output_stream)
+        zstandard.ZstdCompressor(level=10, threads=WORKER_PROCESSES).copy_stream(input_stream, output_stream)
     tar_path.unlink()
     sums = artifacts / "SHA256SUMS"
     with sums.open("a", encoding="ascii") as stream:
-        stream.write(f"{hashlib.sha256(destination.read_bytes()).hexdigest()}  {destination.name}\n")
+        stream.write(f"{sha256_file(destination)}  {destination.name}\n")
     return destination

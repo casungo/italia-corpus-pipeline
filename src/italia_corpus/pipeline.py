@@ -22,7 +22,7 @@ from github import Github
 from .config import (
     DOWNLOAD_MAX_ATTEMPTS, DOWNLOAD_RETRY_SLEEP_SEC, DOWNLOAD_TIMEOUT, ENDPOINT_URL,
     GIT_AUTHOR_EMAIL, GIT_AUTHOR_NAME, GITHUB_USERNAME, GIT_TARGET_BRANCH, GIT_TARGET_TOKEN,
-    GIT_TARGET_URL, GIT_TARGET_USERNAME, PUBLISH_TARGET, TARGET_REPO_NAME, logger,
+    GIT_TARGET_URL, GIT_TARGET_USERNAME, PUBLISH_TARGET, TARGET_REPO_NAME, WORKER_PROCESSES, logger,
 )
 from .akn import AknFrontmatter
 from .converter import (
@@ -35,7 +35,7 @@ from .github_client import get_or_create_repo
 from .normattiva import collection_download_params, fetch_predefined_collections, merge_collections_by_name
 from .snapshot import (
     QualityGateError, build_artifacts, build_legacy_archive, safe_zip_members, validate_report,
-    validate_required_coverage, write_delta, write_indexes,
+    validate_required_coverage, write_delta, write_indexes, sha256_file,
 )
 from .supplemental import fetch_missing_sources
 
@@ -53,18 +53,10 @@ _MEMBER_ID = re.compile(r"^(\d{4}-\d{2}-\d{2})_([0-9A-Z]+)_")
 SMOKE_XML_PER_COLLECTION = 1_000
 CACHE_INVENTORY = "inventory.json"
 FINGERPRINTS_FILE = "fingerprints.json"
-DISCOVERY_CACHE_VERSION = 2
+DISCOVERY_CACHE_VERSION = 3
 MAX_RELEASE_ASSET_BYTES = 2 * 1024 * 1024 * 1024 - 1
-DISCOVERY_WORKERS = min(8, max(1, (os.cpu_count() or 1) * 2))
+DISCOVERY_WORKERS = WORKER_PROCESSES
 _DISCOVERY_ARCHIVE: ZipFile | None = None
-
-
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(8 * 1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def _verify_zip(path: Path) -> tuple[str, int]:
@@ -77,7 +69,7 @@ def _verify_zip(path: Path) -> tuple[str, int]:
         members = list(safe_zip_members(archive))
         if not members:
             raise ValueError("ZIP archive has no files")
-    return _sha256(path), len(members)
+    return sha256_file(path), len(members)
 
 
 def _load_cache_inventory(cache_root: Path) -> dict:
@@ -142,7 +134,7 @@ def _prune_download_cache(
     for partial in cache_root.glob("*.zip.partial*"):
         partial.unlink()
     discovery_root = cache_root / "discovery"
-    for discovery in discovery_root.glob(f"*-v{DISCOVERY_CACHE_VERSION}.json.gz"):
+    for discovery in discovery_root.glob("*-v*.json.gz"):
         if discovery.name not in discovery_names:
             discovery.unlink()
             removed += 1
@@ -265,9 +257,57 @@ def _download(params: dict, destination: Path, cache: Path | None = None) -> boo
     )
 
 
+def _markdown_stats(markdown: str) -> tuple[list[str], int, int, int]:
+    anchors = re.findall(r'<a id="([^"]+)"', markdown)
+    articles = len(re.findall(r'<a id="[^"]+" data-akn-name="article"', markdown))
+    internal = len(re.findall(r"\]\((?!https://www\.normattiva\.it)[^)]+\)", markdown))
+    external = len(re.findall(r"\]\(https://www\.normattiva\.it[^)]*\)", markdown))
+    return anchors, articles, internal, external
+
+
+def _update_collection_counts(
+    report: ConversionReport, memberships: dict[str, set[str]], urn_index: dict[str, str]
+) -> None:
+    # Collection coverage includes shared acts regardless of their canonical source.
+    for name, urns in memberships.items():
+        paths = {urn_index[urn] for urn in urns if urn in urn_index}
+        counts = report.collections.setdefault(name, {})
+        counts["converted"] = len(paths)
+        counts["articles"] = sum(report.document_articles.get(path, 0) for path in paths)
+
+
 def _load_previous_manifest(clone: Path) -> dict | None:
     path = clone / "manifest.json"
-    return json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
+    if not path.exists():
+        return None
+    previous = json.loads(path.read_text(encoding="utf-8"))
+    files = previous.get("files", {})
+    if previous.get("counts", {}).get("acts") == len(files):
+        return previous
+    # Older fallback runs counted shared carried documents more than once.
+    report = ConversionReport(collections=previous["by_collection"])
+    for name in files:
+        _, articles, internal, external = _markdown_stats(
+            (clone / name).read_text(encoding="utf-8")
+        )
+        report.document_articles[name] = articles
+        report.articles += articles
+        report.internal_links += internal
+        report.external_links += external
+    documents = json.loads((clone / "urn-index.json").read_text(encoding="utf-8"))["documents"]
+    memberships = {
+        data["name"]: set(data["urns"])
+        for file in (clone / "collections").glob("*.json")
+        for data in [json.loads(file.read_text(encoding="utf-8"))]
+    }
+    _update_collection_counts(report, memberships, {u: d["path"] for u, d in documents.items()})
+    previous["document_articles"] = report.document_articles
+    previous["counts"].update(
+        acts=len(files), articles=report.articles,
+        internal_links=report.internal_links, external_links=report.external_links,
+    )
+    logger.warning("Recomputed duplicated legacy snapshot counts from %d published files", len(files))
+    return previous
 
 
 def _discovery_cache_path(cache_root: Path, collection: dict) -> Path:
@@ -307,12 +347,15 @@ def _collection_fingerprint(collection: dict) -> dict:
     }
 
 
-def store_upstream_fingerprints(cache_root: Path, collections: list[dict]) -> None:
+def store_upstream_fingerprints(
+    cache_root: Path, collections: list[dict], fingerprints_by_name: dict | None = None,
+) -> None:
     """Record the upstream packages a successful snapshot was built from."""
-    fingerprints_by_name: dict[str, dict] = {}
-    for collection in collections:
-        params = collection_download_params(collection)
-        fingerprints_by_name[params["nome"]] = _collection_fingerprint(collection)
+    if fingerprints_by_name is None:
+        fingerprints_by_name = {
+            collection_download_params(c)["nome"]: _collection_fingerprint(c)
+            for c in collections
+        }
     fingerprints = {"schema_version": 1, "collections": fingerprints_by_name}
     path = cache_root / FINGERPRINTS_FILE
     temporary = path.with_suffix(".tmp")
@@ -327,19 +370,18 @@ def store_upstream_fingerprints(cache_root: Path, collections: list[dict]) -> No
 def upstream_collections_are_cached(cache_root: Path) -> bool:
     """Return false when upstream metadata needs a full, validated snapshot."""
     collections = merge_collections_by_name(fetch_predefined_collections())
-    missing = [
-        collection_download_params(collection)["nome"]
-        for collection in collections
-        if not _discovery_cache_path(cache_root, collection).is_file()
-    ]
-    if missing:
-        logger.info("Upstream check requires a full snapshot: %s", ", ".join(missing))
-        return False
     stored = _load_fingerprints(cache_root)["collections"]
+    names = {collection_download_params(c)["nome"] for c in collections}
+    if not names or names != stored.keys():
+        logger.info("Upstream check requires a full snapshot: collection fingerprints missing or changed")
+        return False
     for collection in collections:
         params = collection_download_params(collection)
         fingerprint = _collection_fingerprint(collection)
-        if stored.get(params["nome"]) != fingerprint:
+        if (
+            not fingerprint.get("etag") or not fingerprint.get("length")
+            or stored.get(params["nome"]) != fingerprint
+        ):
             logger.info(
                 "Upstream check: %s changed (stored %s, current %s)",
                 params["nome"], stored.get(params["nome"]), fingerprint,
@@ -604,33 +646,112 @@ def _stage_release(repo, tag: str, artifacts: list[Path]):
 
 
 def _detect_collection_fallbacks(
-    candidates_by_urn: dict[str, Candidate],
-    previous: dict,
-    source_dir: Path,
+    memberships: dict[str, set[str]], previous: dict, source_dir: Path,
 ) -> tuple[list[str], dict[str, int]]:
-    """Collections whose coverage regressed vs the published snapshot.
-
-    Two regression shapes: fewer distinct URNs than published (collapse), or acts
-    missing from the new edition (upstream switched package contents, es. V -> O).
-    """
-    current_urns: dict[str, set[str]] = {}
-    per_collection: dict[str, int] = {}
-    for candidate in candidates_by_urn.values():
-        current_urns.setdefault(candidate.collection, set()).add(candidate.metadata.urn or "")
-        per_collection[candidate.collection] = per_collection.get(candidate.collection, 0) + 1
+    """Compare complete source memberships, before canonical deduplication."""
+    per_collection = {name: len(urns) for name, urns in memberships.items()}
+    index = source_dir / "urn-index.json"
+    published = json.loads(index.read_text(encoding="utf-8"))["documents"] if index.exists() else None
     fallbacks = []
     for collection, counts in previous.get("by_collection", {}).items():
         prior = int(counts.get("converted", 0))
-        collapsed = per_collection.get(collection, 0) < prior
         slug = "-".join(collection.casefold().split())
         membership = source_dir / "collections" / f"{slug}.json"
-        lost_acts = False
         if membership.is_file():
             published_urns = set(json.loads(membership.read_text(encoding="utf-8"))["urns"])
-            lost_acts = bool(published_urns - current_urns.get(collection, set()))
-        if prior > 0 and (collapsed or lost_acts):
+            # Legacy lists included candidates that were never published.
+            if published is not None:
+                published_urns.intersection_update(published)
+            regressed = bool(published_urns - memberships.get(collection, set()))
+        else:
+            regressed = per_collection.get(collection, 0) < prior
+        if prior > 0 and regressed:
             fallbacks.append(collection)
     return sorted(fallbacks), per_collection
+
+
+def _carry_document(
+    source_dir: Path, snapshot: Path, urn: str, path: str,
+    report: ConversionReport, carried_index: dict[str, str],
+) -> tuple[int, int, int]:
+    markdown = (source_dir / path).read_text(encoding="utf-8")
+    target = snapshot / path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(markdown, encoding="utf-8", newline="\n")
+    anchors, articles, internal, external = _markdown_stats(markdown)
+    report.hashes[path] = hashlib.sha256(markdown.encode()).hexdigest()
+    report.document_anchors[path] = anchors
+    report.document_articles[path] = articles
+    report.document_urns[path] = urn
+    report.document_links[path] = (internal, external, 0)
+    report.articles += articles
+    report.internal_links += internal
+    report.external_links += external
+    report.converted += 1
+    report.urns += 1
+    report.editorial_codes += 1
+    carried_index[urn] = path
+    return articles, internal, external
+
+
+def _preserve_regressed_documents(
+    source_dir: Path, snapshot: Path, candidates: list[Candidate], report: ConversionReport,
+    carried_index: dict[str, str], *, rendered: bool, previous: dict | None = None,
+) -> tuple[list[Candidate], list[dict]]:
+    index = source_dir / "urn-index.json"
+    if not index.is_file():
+        return candidates, []
+    published = json.loads(index.read_text(encoding="utf-8"))["documents"]
+    paths = {candidate.repo_path: candidate.metadata.urn for candidate in candidates}
+    cached_counts = (previous or {}).get("document_articles")
+    article_counts = cached_counts if isinstance(cached_counts, dict) else {}
+    fresh = []
+    fallbacks = []
+    for candidate in candidates:
+        urn = candidate.metadata.urn or ""
+        entry = published.get(urn)
+        path = candidate.repo_path
+        if not entry or (rendered and path not in report.hashes):
+            fresh.append(candidate)
+            continue
+        old_path = entry["path"]
+        old_articles = article_counts.get(old_path)
+        if rendered and (type(old_articles) is not int or old_articles < 0):
+            old_articles = _markdown_stats((source_dir / old_path).read_text(encoding="utf-8"))[1]
+        reason = ""
+        if path != old_path:
+            reason = "published path changed"
+        elif rendered and isinstance(old_articles, int) and report.document_articles[path] < old_articles:
+            reason = "article coverage decreased"
+        if not reason:
+            fresh.append(candidate)
+            continue
+        if old_path in paths and paths[old_path] != urn:
+            raise QualityGateError(f"Cannot preserve {urn}: published path {old_path} now collides")
+        if rendered:
+            internal, external, unresolved = report.document_links.pop(path)
+            report.internal_links -= internal
+            report.external_links -= external
+            report.unresolved_links -= unresolved
+            report.articles -= report.document_articles.pop(path)
+            report.document_anchors.pop(path, None)
+            report.document_urns.pop(path, None)
+            report.article_intervals.pop(path, None)
+            del report.hashes[path]
+            report.converted -= 1
+            report.urns -= 1
+            report.editorial_codes -= 1
+            (snapshot / path).unlink()
+        _carry_document(source_dir, snapshot, urn, old_path, report, carried_index)
+        fallbacks.append({
+            "collection": candidate.collection, "urn": urn, "reason": reason, "acts": 1,
+        })
+    if fallbacks:
+        logger.warning(
+            "Preserved %d individual documents with regressed coverage or changed paths",
+            len(fallbacks),
+        )
+    return fresh, fallbacks
 
 
 def _carry_previous_collection(
@@ -638,7 +759,6 @@ def _carry_previous_collection(
     collection: str,
     snapshot: Path,
     report: ConversionReport,
-    previous: dict,
     carried_index: dict[str, str],
     memberships: dict[str, set[str]],
     skip_urns: set[str],
@@ -655,10 +775,11 @@ def _carry_previous_collection(
     carried_internal = 0
     carried_external = 0
     carried_acts = 0
-    missing_index_entries = 0
+    carried_articles = 0
     frontmatter_map: dict[str, str] | None = None
     for urn in membership:
         if urn in skip_urns:
+            memberships.setdefault(collection, set()).add(urn)
             # l'atto esiste gia' nel render corrente (e' cambiato di collezione a monte):
             # vince la versione fresca, il carry non deve duplicarlo in sqlite
             continue
@@ -675,47 +796,23 @@ def _carry_previous_collection(
                         frontmatter_map[m.group(1)] = md.relative_to(source_dir).as_posix()
             path = frontmatter_map.get(urn)
             if not path:
-                missing_index_entries += 1
-                continue
+                raise QualityGateError(f"Cannot carry published URN {urn} from {collection}")
         else:
             path = entry["path"]
         source = source_dir / path
         if not source.is_file():
-            continue
-        markdown = source.read_text(encoding="utf-8")
-        target = snapshot / path
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(markdown, encoding="utf-8", newline="\n")
-        anchors = re.findall(r'<a id="([^"]+)"', markdown)
-        internal = len(re.findall(r"\]\((?!https://www\.normattiva\.it)[^)]+\)", markdown))
-        external = len(re.findall(r"\]\(https://www\.normattiva\.it[^)]*\)", markdown))
-        report.hashes[path] = hashlib.sha256(markdown.encode()).hexdigest()
-        report.document_anchors[path] = anchors
-        report.document_articles[path] = len([a for a in anchors if a.startswith("art-")])
-        report.internal_links += internal
-        report.external_links += external
+            raise QualityGateError(f"Cannot carry missing published file {path}")
+        articles, internal, external = _carry_document(
+            source_dir, snapshot, urn, path, report, carried_index
+        )
         carried_internal += internal
         carried_external += external
-        report.converted += 1
-        report.urns += 1
-        report.editorial_codes += 1
-        carried_index[urn] = path
         memberships.setdefault(collection, set()).add(urn)
         carried_acts += 1
+        carried_articles += articles
     carried.update(acts=carried_acts, internal_links=carried_internal, external_links=carried_external)
-    if missing_index_entries:
-        logger.warning(
-            "FALLBACK %s: %d previous urns have no urn-index entry and were skipped",
-            collection, missing_index_entries,
-        )
-    previous_counts = previous.get("by_collection", {}).get(collection, {})
-    current_counts = dict(report.collections.get(collection, {}))
-    current_counts["converted"] = int(previous_counts.get("converted", carried_acts))
-    current_counts["articles"] = int(previous_counts.get("articles", 0))
-    report.collections[collection] = current_counts
-    # il contenuto carried e' identico a quello pubblicato: il totale articoli della
-    # collezione si ripristina verbatim dal manifest precedente
-    report.articles += int(previous_counts.get("articles", 0))
+    report.increment(collection, "converted", carried_acts)
+    report.increment(collection, "articles", carried_articles)
     return carried
 
 
@@ -743,6 +840,11 @@ def extract_and_push(
         raise RuntimeError("GITHUB_TARGET_REPO and GITHUB_USERNAME are required")
     if not dry_run and not using_github and not GIT_TARGET_URL:
         raise RuntimeError("GIT_TARGET_URL is required when PUBLISH_TARGET=git")
+    # A package changed during the run must still trigger the next check.
+    run_fingerprints = None if dry_run else {
+        collection_download_params(c)["nome"]: _collection_fingerprint(c)
+        for c in collections
+    }
     repo = get_or_create_repo(gh, TARGET_REPO_NAME) if using_github and gh else None
     branch = (repo.default_branch or "main") if repo else GIT_TARGET_BRANCH
     clone_url = f"https://github.com/{repo.full_name}.git" if repo else GIT_TARGET_URL
@@ -965,7 +1067,7 @@ def extract_and_push(
         supplemental = (
             []
             if smoke_test
-            else fetch_missing_sources(article_counts, cache_root / "supplemental")
+            else fetch_missing_sources(article_counts, cache_root / "supplemental", set(candidates_by_urn))
         )
         retain(discover_candidates(supplemental, report))
         carried_index: dict[str, str] = {}
@@ -974,14 +1076,17 @@ def extract_and_push(
         per_collection_urns: dict[str, int] = {}
         if previous is not None:
             fallback_collections, per_collection_urns = _detect_collection_fallbacks(
-                candidates_by_urn, previous, baseline or clone
+                memberships, previous, baseline or clone
             )
+            candidates_by_urn = {
+                urn: candidate for urn, candidate in candidates_by_urn.items()
+                if candidate.collection not in fallback_collections
+            }
             for name in fallback_collections:
-                for urn in [u for u, c in candidates_by_urn.items() if c.collection == name]:
-                    del candidates_by_urn[urn]
+                memberships[name] = set()
                 info = _carry_previous_collection(
-                    baseline or clone, name, root / "snapshot", report, previous,
-                    carried_index, memberships, set(candidates_by_urn),
+                    baseline or clone, name, root / "snapshot", report,
+                    carried_index, memberships, set(candidates_by_urn) | set(carried_index),
                 )
                 fallbacks.append(info)
                 logger.error(
@@ -991,15 +1096,34 @@ def extract_and_push(
                     int(previous.get("by_collection", {}).get(name, {}).get("converted", 0)),
                 )
         duplicates = report.duplicates
-        canonical = select_canonical(list(candidates_by_urn.values()), report)
+        published_index = (baseline or clone) / "urn-index.json"
+        existing_paths = {
+            urn: value["path"] for urn, value in
+            json.loads(published_index.read_text(encoding="utf-8")).get("documents", {}).items()
+        } if published_index.is_file() else {}
+        canonical = select_canonical(list(candidates_by_urn.values()), report, existing_paths)
         report.duplicates = duplicates
         snapshot = root / "snapshot"
-        render_candidates(canonical, snapshot, report, cache_root, carried_index=carried_index)
+        if previous is not None:
+            canonical, path_fallbacks = _preserve_regressed_documents(
+                baseline or clone, snapshot, canonical, report, carried_index, rendered=False, previous=previous
+            )
+            fallbacks.extend(path_fallbacks)
+        render_candidates(
+            canonical, snapshot, report, cache_root, carried_index=carried_index
+        )
+        if previous is not None:
+            canonical, document_fallbacks = _preserve_regressed_documents(
+                baseline or clone, snapshot, canonical, report, carried_index, rendered=True, previous=previous
+            )
+            fallbacks.extend(document_fallbacks)
+        _update_collection_counts(
+            report, memberships,
+            {**{c.metadata.urn or "": c.repo_path for c in canonical}, **carried_index},
+        )
         requirements = Path(__file__).parents[2] / "coverage-requirements.json"
         # prima la coerenza del report: un render error reale non deve essere sepolto dal gate di copertura.
-        # con fallback attivi i totali riflettono i contenuti congelati, non una perdita
-        validate_report(report, previous, Path(__file__).parents[2] / "quality-exceptions.json",
-                        fallback_active=bool(fallbacks))
+        validate_report(report, previous, Path(__file__).parents[2] / "quality-exceptions.json")
         known_gaps = [] if smoke_test else validate_required_coverage(report, requirements)
         manifest = write_indexes(
             snapshot,
@@ -1047,6 +1171,6 @@ def extract_and_push(
             active_archives,
             {_discovery_cache_path(cache_root, collection).name for collection in collections},
         )
-        store_upstream_fingerprints(cache_root, collections)
+        store_upstream_fingerprints(cache_root, collections, run_fingerprints)
         logger.info("Published %s acts from %s XML files", report.converted, report.xml_received)
         return root

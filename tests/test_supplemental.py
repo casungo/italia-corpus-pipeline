@@ -35,7 +35,4 @@ def test_recurring_external_targets_are_supplemental_sources() -> None:
         "009G0201": "urn:nir:stato:legge:2009-12-31;196",
     }.items():
         assert by_code[code]["urn"] == urn
-    # la Costituzione NON e' copribile: il suo codice Normattiva (047U0001) collide con la
-    # legge cost. 1/1947 gia' in collezione, e la collisione sposterebbe entrambi gli atti
-    # su path suffissati (gate: previous document disappeared). Reste esterna per design.
-    assert "047U0001" not in by_code
+    assert by_code["047U0001"]["urn"] == "urn:nir:stato:costituzione"

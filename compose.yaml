@@ -14,8 +14,8 @@ services:
     # Resti su disco; per esperimenti su dati piccoli puoi montare tmpfs a mano:
     # tmpfs:
     #   - /data/work:size=4g
-    # Il loop tocca /data/.heartbeat a ogni iterazione. La soglia copre anche uno
-    # snapshot completo di più giorni; non impostare CHECK_INTERVAL_SECONDS sopra i 3 giorni.
+    # Il loop aggiorna /data/.heartbeat anche durante le attese del calendario.
+    # La soglia copre anche uno snapshot completo di più giorni.
     healthcheck:
       test: ["CMD", "python", "-c", "import os, sys, time; p = '/data/.heartbeat'; sys.exit(0 if os.path.isfile(p) and time.time() - os.path.getmtime(p) < 3 * 86400 else 1)"]
       interval: 1h

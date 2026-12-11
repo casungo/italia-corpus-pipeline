@@ -701,7 +701,7 @@ def test_successful_run_prunes_stale_download_cache(tmp_path: Path) -> None:
     assert json.loads((cache / "inventory.json").read_text())["archives"] == {"current.zip": {}}
 
 
-def test_upstream_check_requires_a_checkpoint_for_each_current_collection(
+def test_upstream_check_requires_fingerprints_from_a_successful_run(
     tmp_path: Path, monkeypatch
 ) -> None:
     collection = {
@@ -1116,6 +1116,7 @@ def _previous_snapshot_fixture(tmp_path: Path) -> tuple[Path, dict]:
         {"schema_version": SCHEMA_VERSION, "documents": documents}), encoding="utf-8")
     for urn, name in (("urn:a", "a"), ("urn:b", "b")):
         (source_dir / "atti" / f"{name}.md").write_text(
+            f"---\nurn: {urn}\ntipo: LEGGE\ndata: 2000-01-01\n---\n"
             '<a id="art-1" data-akn-name="article"></a>\n## Art. 1.\n'
             "[rif](042U0262.md#art-1) e [fuori](https://www.normattiva.it/uri-res/N2Ls?urn:x)\n",
             encoding="utf-8",
@@ -1144,7 +1145,7 @@ def test_fallback_detection_and_carry(tmp_path: Path, monkeypatch) -> None:
     candidates_by_urn = {"urn:a": candidate_a}
 
     fallbacks, per_collection = pipeline._detect_collection_fallbacks(
-        candidates_by_urn, previous, source_dir
+        {"Bench": set(candidates_by_urn)}, previous, source_dir
     )
     assert fallbacks == ["Bench"] and per_collection == {"Bench": 1}
 
@@ -1153,7 +1154,7 @@ def test_fallback_detection_and_carry(tmp_path: Path, monkeypatch) -> None:
     carried_index: dict[str, str] = {}
     memberships: dict[str, set[str]] = {}
     info = pipeline._carry_previous_collection(
-        source_dir, "Bench", snapshot, report, previous, carried_index, memberships,
+        source_dir, "Bench", snapshot, report, carried_index, memberships,
         skip_urns=set(),
     )
     assert info["acts"] == 2
@@ -1207,18 +1208,22 @@ def test_fallback_detection_keeps_collections_that_only_grow(tmp_path: Path) -> 
         ),
     }
     fallbacks, per_collection = pipeline._detect_collection_fallbacks(
-        candidates_by_urn, previous, source_dir
+        {"Bench": set(candidates_by_urn)}, previous, source_dir
     )
     assert fallbacks == [] and per_collection == {"Bench": 2}
 
 
 def test_write_indexes_merges_carried_acts(tmp_path: Path) -> None:
+    (tmp_path / "atti").mkdir()
+    (tmp_path / "atti" / "098G0401.md").write_text("---\ntipo: LEGGE\ndata: 1998-01-01\n---\n")
     report = ConversionReport()
     manifest = write_indexes(
         tmp_path, [], report, 1, 1,
         carried_index={"urn:carried": {"path": "atti/098G0401.md"}},
     )
     assert manifest["fallbacks"] == []
+    assert manifest["by_type"] == {"LEGGE": 1}
+    assert manifest["by_year"] == {"1998": 1}
     urn_index = json.loads((tmp_path / "urn-index.json").read_text(encoding="utf-8"))
     assert urn_index["documents"]["urn:carried"]["path"] == "atti/098G0401.md"
     assert urn_index["documents"]["urn:carried"]["codice_redazionale"] == "098G0401"
@@ -1232,7 +1237,7 @@ def test_carry_skips_urns_the_current_render_already_covers(tmp_path: Path, monk
     carried_index: dict[str, str] = {}
     memberships: dict[str, set[str]] = {}
     info = pipeline._carry_previous_collection(
-        source_dir, "Bench", snapshot, report, previous, carried_index, memberships,
+        source_dir, "Bench", snapshot, report, carried_index, memberships,
         skip_urns={"urn:a"},
     )
     assert info["acts"] == 1
@@ -1241,7 +1246,7 @@ def test_carry_skips_urns_the_current_render_already_covers(tmp_path: Path, monk
     assert not (snapshot / "atti" / "a.md").exists()
 
 
-def test_fallback_publish_tolerates_total_regressions_on_carried_content() -> None:
+def test_fallback_publish_refuses_total_regressions_on_carried_content() -> None:
     def report(external: int, internal: int, converted: int) -> ConversionReport:
         return ConversionReport(
             xml_received=1, converted=converted, urns=converted, editorial_codes=converted,
@@ -1249,8 +1254,409 @@ def test_fallback_publish_tolerates_total_regressions_on_carried_content() -> No
         )
 
     previous = {"counts": {"acts": 1000, "articles": 5000, "internal_links": 7000, "external_links": 4000}}
-    # senza fallback: la perdita di atti e' fail-closed
+    # Carrying old documents must never disable the global loss checks.
     with pytest.raises(QualityGateError):
         validate_report(report(3800, 6800, 990), previous)
-    # con fallback attivi: i totali riflettono i contenuti congelati, non una perdita
-    validate_report(report(3800, 6800, 990), previous, fallback_active=True)
+
+
+
+def test_fallback_uses_all_memberships_instead_of_canonical_owners(tmp_path: Path) -> None:
+    source, previous = _previous_snapshot_fixture(tmp_path)
+    # Both acts are still in Bench even when another collection owns their canonical XML.
+    fallbacks, counts = pipeline._detect_collection_fallbacks(
+        {"Bench": {"urn:a", "urn:b"}, "Other": {"urn:a"}}, previous, source
+    )
+    assert fallbacks == []
+    assert counts == {"Bench": 2, "Other": 1}
+    # Growth must not conceal replacement of a genuinely published act.
+    fallbacks, _ = pipeline._detect_collection_fallbacks(
+        {"Bench": {"urn:a", "urn:new", "urn:newer"}}, previous, source
+    )
+    assert fallbacks == ["Bench"]
+
+
+def test_fallback_ignores_legacy_memberships_that_were_never_published(tmp_path: Path) -> None:
+    source, previous = _previous_snapshot_fixture(tmp_path)
+    path = source / "collections" / "bench.json"
+    data = json.loads(path.read_text())
+    data["urns"].append("urn:never-published")
+    path.write_text(json.dumps(data))
+    assert pipeline._detect_collection_fallbacks(
+        {"Bench": {"urn:a", "urn:b"}}, previous, source
+    )[0] == []
+
+
+def test_indexes_only_list_urns_with_published_documents(tmp_path: Path) -> None:
+    (tmp_path / "atti").mkdir()
+    (tmp_path / "atti" / "a.md").write_text("---\nurn: urn:carried\n---\n")
+    write_indexes(
+        tmp_path, [], ConversionReport(), 1, 1,
+        memberships={"Bench": {"urn:carried", "urn:discarded"}},
+        carried_index={"urn:carried": {"path": "atti/a.md"}},
+    )
+    assert json.loads((tmp_path / "collections" / "bench.json").read_text())["urns"] == [
+        "urn:carried"
+    ]
+
+
+def test_carry_counts_shared_documents_once_and_keeps_both_memberships(tmp_path: Path) -> None:
+    source, previous = _previous_snapshot_fixture(tmp_path)
+    (source / "collections" / "other.json").write_text(json.dumps(
+        {"name": "Other", "urns": ["urn:a", "urn:b"]}
+    ))
+    report = ConversionReport()
+    index: dict[str, str] = {}
+    memberships: dict[str, set[str]] = {}
+    for name in ("Bench", "Other"):
+        pipeline._carry_previous_collection(
+            source, name, tmp_path / "output", report, index, memberships,
+            skip_urns=set(index),
+        )
+    pipeline._update_collection_counts(report, memberships, index)
+    assert report.converted == report.urns == report.editorial_codes == len(report.hashes) == 2
+    assert report.articles == 2
+    assert report.internal_links == report.external_links == 2
+    assert memberships == {"Bench": {"urn:a", "urn:b"}, "Other": {"urn:a", "urn:b"}}
+    assert report.collections["Bench"]["converted"] == report.collections["Other"]["converted"] == 2
+    assert report.collections["Bench"]["articles"] == report.collections["Other"]["articles"] == 2
+
+
+@pytest.mark.parametrize("missing_index", [False, True])
+def test_carry_refuses_missing_published_content(tmp_path: Path, missing_index: bool) -> None:
+    source, previous = _previous_snapshot_fixture(tmp_path)
+    if missing_index:
+        (source / "urn-index.json").write_text(json.dumps({"documents": {}}))
+        (source / "atti" / "a.md").unlink()
+    else:
+        (source / "atti" / "b.md").unlink()
+    with pytest.raises(QualityGateError, match="Cannot carry"):
+        pipeline._carry_previous_collection(
+            source, "Bench", tmp_path / "output", ConversionReport(), {}, {}, set()
+        )
+
+
+def test_legacy_counts_are_rebuilt_from_actual_published_content(tmp_path: Path) -> None:
+    source, previous = _previous_snapshot_fixture(tmp_path)
+    previous["counts"] = {"acts": 4, "articles": 4, "internal_links": 4, "external_links": 4}
+    (source / "manifest.json").write_text(json.dumps(previous))
+    repaired = pipeline._load_previous_manifest(source)
+    assert repaired["counts"] == {
+        "acts": 2, "articles": 2, "internal_links": 2, "external_links": 2
+    }
+    assert repaired["by_collection"]["Bench"]["converted"] == 2
+    # Loading a baseline must never rewrite a published manifest.
+    assert json.loads((source / "manifest.json").read_text())["counts"]["acts"] == 4
+
+
+def test_collection_counts_follow_membership_not_canonical_owner() -> None:
+    report = ConversionReport(
+        converted=1, articles=3, document_articles={"atti/a.md": 3},
+        collections={"Owner": {"converted": 1, "articles": 3}, "Other": {"xml_received": 1}},
+    )
+    pipeline._update_collection_counts(
+        report, {"Owner": {"urn:a"}, "Other": {"urn:a"}}, {"urn:a": "atti/a.md"}
+    )
+    assert report.collections["Other"] == {"xml_received": 1, "converted": 1, "articles": 3}
+    assert report.converted == 1 and report.articles == 3
+
+
+def test_pipeline_carries_overlapping_fallbacks_without_order_loss(tmp_path: Path, monkeypatch) -> None:
+    source, previous = _previous_snapshot_fixture(tmp_path)
+    previous["by_collection"]["Bench"]["xml_received"] = 1
+    previous["by_collection"]["Other"] = dict(previous["by_collection"]["Bench"])
+    previous["counts"] = {"acts": 2, "articles": 2, "internal_links": 2, "external_links": 2}
+    (source / "manifest.json").write_text(json.dumps(previous))
+    (source / "collections" / "other.json").write_text(json.dumps(
+        {"name": "Other", "urns": ["urn:a", "urn:b"]}
+    ))
+    original = discover_candidate(
+        "Bench", "V", "a.xml", (FIXTURES / "codice_penale.xml").read_bytes(), ConversionReport()
+    )
+    assert original is not None
+    cached = {}
+    for name, urn in [("Bench", "urn:a"), ("Other", "urn:b")]:
+        candidate = replace(original, collection=name, metadata=replace(original.metadata, urn=urn))
+        cached[name.lower()] = ([candidate], ConversionReport(
+            xml_received=1, collections={name: {"xml_received": 1}}
+        ))
+    monkeypatch.setattr(pipeline, "fetch_predefined_collections", lambda: [
+        {"nomeCollezione": name, "formatoCollezione": "V"} for name in ("Bench", "Other")
+    ])
+    monkeypatch.setattr(pipeline, "_restore_discovery", lambda path: cached[path.name.split("-")[0]])
+    monkeypatch.setattr(pipeline, "_restore_discovery_sources", lambda *args: set())
+    monkeypatch.setattr(pipeline, "fetch_missing_sources", lambda *args: [])
+    monkeypatch.setattr(pipeline, "validate_required_coverage", lambda *args: [])
+    monkeypatch.setattr(pipeline, "build_artifacts", lambda *args: [])
+    monkeypatch.setattr(pipeline, "push_snapshot", lambda *args: pytest.fail("Unexpected publication"))
+    result = pipeline.extract_and_push(str(tmp_path / "work"), None, dry_run=True, baseline=source)
+    snapshot = result / "snapshot"
+    manifest = json.loads((snapshot / "manifest.json").read_text())
+    index = json.loads((snapshot / "urn-index.json").read_text())["documents"]
+    assert manifest["counts"]["acts"] == len(index) == len(manifest["files"]) == 2
+    assert manifest["counts"]["articles"] == 2
+    assert {entry["collection"] for entry in manifest["fallbacks"]} == {"Bench", "Other"}
+    for name in ("bench", "other"):
+        assert json.loads((snapshot / "collections" / f"{name}.json").read_text())["urns"] == [
+            "urn:a", "urn:b"
+        ]
+
+
+def test_changed_editorial_code_keeps_published_paths_and_incoming_links(tmp_path: Path) -> None:
+    source, _ = _previous_snapshot_fixture(tmp_path)
+    original = discover_candidate(
+        "Bench", "V", "a.xml", (FIXTURES / "codice_penale.xml").read_bytes(), ConversionReport()
+    )
+    assert original is not None
+    renamed = replace(original, metadata=replace(original.metadata, urn="urn:a", codice_redazionale="NEW"))
+    xml = (FIXTURES / "codice_civile.xml").read_text().replace(
+        "La capacità giuridica si acquista dal momento della nascita.",
+        '<ref href="urn:a#art-1">Riferimento</ref>',
+    )
+    reference = discover_candidate("Other", "V", "ref.xml", xml.encode(), ConversionReport())
+    assert reference is not None
+    report = ConversionReport()
+    carried: dict[str, str] = {}
+    snapshot = tmp_path / "output"
+    fresh, fallbacks = pipeline._preserve_regressed_documents(
+        source, snapshot, [renamed, reference], report, carried, rendered=False
+    )
+    assert fresh == [reference]
+    assert fallbacks[0]["reason"] == "published path changed"
+    render_candidates(fresh, snapshot, report, carried_index=carried)
+    assert "(a.md#art-1)" in (snapshot / reference.repo_path).read_text()
+    assert not (snapshot / renamed.repo_path).exists()
+    assert report.converted == len(report.hashes) == 2
+
+
+@pytest.mark.parametrize("articles", [0, 1, 2])
+def test_document_fallback_only_preserves_real_article_regressions(tmp_path: Path, articles: int) -> None:
+    source, _ = _previous_snapshot_fixture(tmp_path)
+    original = discover_candidate(
+        "Bench", "V", "a.xml", (FIXTURES / "codice_penale.xml").read_bytes(), ConversionReport()
+    )
+    assert original is not None
+    candidate = replace(original, metadata=replace(original.metadata, urn="urn:a", codice_redazionale="a"))
+    snapshot = tmp_path / "output"
+    (snapshot / "atti").mkdir(parents=True)
+    (snapshot / candidate.repo_path).write_text("fresh")
+    report = ConversionReport(
+        converted=1, urns=1, editorial_codes=1, articles=articles,
+        hashes={candidate.repo_path: "fresh"}, document_articles={candidate.repo_path: articles},
+        document_links={candidate.repo_path: (0, 0, 0)},
+    )
+    carried: dict[str, str] = {}
+    fresh, fallbacks = pipeline._preserve_regressed_documents(
+        source, snapshot, [candidate], report, carried, rendered=True
+    )
+    assert report.converted == report.urns == len(report.hashes) == 1
+    if articles == 0:
+        assert not fresh and fallbacks[0]["reason"] == "article coverage decreased"
+        assert report.articles == 1
+        assert (snapshot / candidate.repo_path).read_text() == (source / candidate.repo_path).read_text()
+        assert report.internal_links == report.external_links == 1
+    else:
+        assert fresh == [candidate] and not fallbacks and not carried
+        assert report.articles == articles
+
+
+def test_document_fallback_refuses_to_overwrite_another_urn(tmp_path: Path) -> None:
+    source, _ = _previous_snapshot_fixture(tmp_path)
+    original = discover_candidate(
+        "Bench", "V", "a.xml", (FIXTURES / "codice_penale.xml").read_bytes(), ConversionReport()
+    )
+    assert original is not None
+    renamed = replace(original, metadata=replace(original.metadata, urn="urn:a", codice_redazionale="NEW"))
+    conflicting = replace(original, metadata=replace(original.metadata, urn="urn:other", codice_redazionale="a"))
+    with pytest.raises(QualityGateError, match="now collides"):
+        pipeline._preserve_regressed_documents(
+            source, tmp_path / "output", [renamed, conflicting], ConversionReport(), {}, rendered=False
+        )
+
+
+
+def test_carry_recovers_a_missing_index_from_published_frontmatter(tmp_path: Path) -> None:
+    source, _ = _previous_snapshot_fixture(tmp_path)
+    (source / "urn-index.json").write_text(json.dumps({"documents": {}}))
+    report = ConversionReport()
+    carried: dict[str, str] = {}
+    pipeline._carry_previous_collection(source, "Bench", tmp_path / "output", report, carried, {}, set())
+    assert carried == {"urn:a": "atti/a.md", "urn:b": "atti/b.md"}
+    assert report.converted == 2
+
+
+def test_index_totals_include_fresh_and_preserved_documents(tmp_path: Path) -> None:
+    source, _ = _previous_snapshot_fixture(tmp_path)
+    report = ConversionReport()
+    candidates = discover_candidates([("Codici", "V", FIXTURES)], report)
+    chosen = select_canonical(candidates, report)
+    snapshot = tmp_path / "snapshot"
+    render_candidates(chosen, snapshot, report)
+    carried: dict[str, str] = {}
+    pipeline._carry_document(source, snapshot, "urn:a", "atti/a.md", report, carried)
+    manifest = write_indexes(
+        snapshot, chosen, report, 1, 1,
+        carried_index={urn: {"path": path} for urn, path in carried.items()},
+    )
+    assert sum(manifest["by_type"].values()) == sum(manifest["by_year"].values()) == report.converted
+
+
+def test_hashing_and_artifacts_never_read_entire_files(tmp_path: Path, monkeypatch) -> None:
+    from italia_corpus import snapshot as snapshots
+    from italia_corpus.frontmatter import read_frontmatter
+    import zstandard
+
+    report = ConversionReport()
+    chosen = select_canonical(discover_candidates([("Bench", "V", FIXTURES)], report), report)
+    snapshot = tmp_path / "snapshot"
+    render_candidates(chosen, snapshot, report)
+    write_indexes(snapshot, chosen, report, 1, 1)
+    snapshots.write_delta(None, json.loads((snapshot / "manifest.json").read_text()), snapshot)
+    expected_hash = hashlib.sha256(b"streamed data").hexdigest()
+    small = tmp_path / "small"
+    small.write_bytes(b"streamed data")
+    monkeypatch.setattr(Path, "read_bytes", lambda *args: pytest.fail("Unbounded file read"))
+    assert snapshots.sha256_file(small) == expected_hash
+    artifacts = snapshots.build_artifacts(snapshot, tmp_path / "artifacts")
+    for line in (tmp_path / "artifacts" / "SHA256SUMS").read_text().splitlines():
+        digest, name = line.split("  ", 1)
+        assert snapshots.sha256_file(tmp_path / "artifacts" / name) == digest
+    with (tmp_path / "artifacts" / "corpus.jsonl.zst").open("rb") as f:
+        with zstandard.ZstdDecompressor().stream_reader(f) as stream:
+            records = [json.loads(line) for line in io.TextIOWrapper(stream)]
+    assert len(records) == len(chosen)
+    assert {r["urn"] for r in records} == {
+        read_frontmatter(snapshot / c.repo_path)["urn"] for c in chosen
+    }
+    assert len(artifacts) == 8
+
+
+def test_upstream_check_ignores_date_changes_and_missing_local_cache(tmp_path: Path, monkeypatch) -> None:
+    collection = {"nomeCollezione": "Bench", "formatoCollezione": "V", "dataCreazione": "2026-10-22"}
+    monkeypatch.setattr(pipeline, "fetch_predefined_collections", lambda: [collection])
+    monkeypatch.setattr(pipeline, "_collection_fingerprint", _fake_probe("content-etag", 123))
+    pipeline.store_upstream_fingerprints(tmp_path, [collection])
+    collection["dataCreazione"] = "2026-10-23"
+    assert not pipeline._discovery_cache_path(tmp_path, collection).exists()
+    assert pipeline.upstream_collections_are_cached(tmp_path)
+
+
+@pytest.mark.parametrize("etag,length", [("", 123), ("etag", 0), ("", 0)])
+def test_upstream_check_does_not_trust_incomplete_fingerprints(
+    tmp_path: Path, monkeypatch, etag: str, length: int
+) -> None:
+    collection = {"nomeCollezione": "Bench", "formatoCollezione": "V"}
+    monkeypatch.setattr(pipeline, "fetch_predefined_collections", lambda: [collection])
+    monkeypatch.setattr(pipeline, "_collection_fingerprint", _fake_probe(etag, length))
+    pipeline.store_upstream_fingerprints(tmp_path, [collection])
+    assert not pipeline.upstream_collections_are_cached(tmp_path)
+
+
+def test_upstream_check_detects_collection_removal(tmp_path: Path, monkeypatch) -> None:
+    collections = [
+        {"nomeCollezione": "Bench", "formatoCollezione": "V"},
+        {"nomeCollezione": "Other", "formatoCollezione": "V"},
+    ]
+    monkeypatch.setattr(pipeline, "_collection_fingerprint", _fake_probe("etag", 123))
+    pipeline.store_upstream_fingerprints(tmp_path, collections)
+    monkeypatch.setattr(pipeline, "fetch_predefined_collections", lambda: collections[:1])
+    assert not pipeline.upstream_collections_are_cached(tmp_path)
+    monkeypatch.setattr(pipeline, "fetch_predefined_collections", lambda: [])
+    assert not pipeline.upstream_collections_are_cached(tmp_path)
+
+
+@pytest.mark.parametrize("raw", ["0", "-1", "1.5", "many", "", "２"])
+def test_worker_limit_rejects_invalid_values(monkeypatch, raw: str) -> None:
+    from italia_corpus.config import _worker_processes
+    monkeypatch.setenv("WORKER_PROCESSES", raw)
+    with pytest.raises(ValueError, match="WORKER_PROCESSES"):
+        _worker_processes()
+
+
+def test_worker_limit_defaults_to_two_and_accepts_three(monkeypatch) -> None:
+    from italia_corpus.config import _worker_processes
+    monkeypatch.delenv("WORKER_PROCESSES", raising=False)
+    assert _worker_processes() == 2
+    monkeypatch.setenv("WORKER_PROCESSES", "3")
+    assert _worker_processes() == 3
+
+
+def test_document_article_counts_round_trip_without_rereading_markdown(tmp_path: Path, monkeypatch) -> None:
+    original = discover_candidate(
+        "Bench", "V", "a.xml", (FIXTURES / "codice_civile.xml").read_bytes(), ConversionReport()
+    )
+    assert original is not None
+    baseline = tmp_path / "baseline"
+    report = ConversionReport()
+    render_candidates([original], baseline, report)
+    previous = write_indexes(baseline, [original], report, 1, 1)
+    assert previous["document_articles"] == report.document_articles
+    assert pipeline._load_previous_manifest(baseline)["document_articles"] == report.document_articles
+    current = tmp_path / "current"
+    fresh_report = ConversionReport()
+    render_candidates([original], current, fresh_report)
+    original_read = Path.read_text
+
+    def read(path, *args, **kwargs):
+        assert path != baseline / original.repo_path, "Cached article count was ignored"
+        return original_read(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read)
+    candidates, fallbacks = pipeline._preserve_regressed_documents(
+        baseline, current, [original], fresh_report, {}, rendered=True, previous=previous,
+    )
+    assert candidates == [original] and fallbacks == []
+
+
+@pytest.mark.parametrize("cached", [None, {"atti/a.md": -1}, {"atti/a.md": True}, {"atti/a.md": "9"}, []])
+def test_missing_or_invalid_article_cache_uses_the_published_file(tmp_path: Path, cached) -> None:
+    source, _ = _previous_snapshot_fixture(tmp_path)
+    original = discover_candidate(
+        "Bench", "V", "a.xml", (FIXTURES / "codice_civile.xml").read_bytes(), ConversionReport()
+    )
+    assert original is not None
+    candidate = replace(original, metadata=replace(original.metadata, urn="urn:a", codice_redazionale="a"))
+    current = tmp_path / "current"
+    (current / "atti").mkdir(parents=True)
+    (current / "atti/a.md").write_text("no articles")
+    report = ConversionReport(
+        converted=1, urns=1, editorial_codes=1, hashes={"atti/a.md": "hash"},
+        document_articles={"atti/a.md": 0}, document_links={"atti/a.md": (0, 0, 0)},
+    )
+    candidates, fallbacks = pipeline._preserve_regressed_documents(
+        source, current, [candidate], report, {}, rendered=True,
+        previous={"document_articles": cached},
+    )
+    assert candidates == [] and fallbacks[0]["reason"] == "article coverage decreased"
+    assert report.articles == 1
+
+
+
+def test_large_checksum_has_bounded_memory(tmp_path: Path) -> None:
+    import tracemalloc
+    from italia_corpus.snapshot import sha256_file
+    path = tmp_path / "large"
+    with path.open("wb") as f:
+        f.truncate(64 * 1024 * 1024)
+    expected = hashlib.sha256()
+    block = bytes(1024 * 1024)
+    for _ in range(64):
+        expected.update(block)
+    tracemalloc.start()
+    try:
+        actual = sha256_file(path)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert actual == expected.hexdigest()
+    assert peak < 2 * 1024 * 1024
+
+
+def test_success_records_pre_run_fingerprints_instead_of_new_upstream_content(tmp_path: Path, monkeypatch) -> None:
+    collection = {"nomeCollezione": "Bench", "formatoCollezione": "V", "numeroAtti": 2}
+    captured = {"Bench": _fake_probe("built-content", 123)(collection)}
+    monkeypatch.setattr(pipeline, "_collection_fingerprint", lambda c: pytest.fail("Post-run probe"))
+    pipeline.store_upstream_fingerprints(tmp_path, [collection], captured)
+    assert pipeline._load_fingerprints(tmp_path)["collections"] == captured
+    monkeypatch.setattr(pipeline, "fetch_predefined_collections", lambda: [collection])
+    monkeypatch.setattr(pipeline, "_collection_fingerprint", _fake_probe("new-content", 123))
+    assert not pipeline.upstream_collections_are_cached(tmp_path)

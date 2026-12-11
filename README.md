@@ -23,10 +23,9 @@ Gli atti fondamentali segnalati nelle issue #2 e #3 hanno gate dedicati. Se DPR 
 o D.Lgs. 152/2006 non arrivano dalle collezioni, vengono acquisiti dal testo vigente Normattiva.
 Stesso trattamento per i target di riferimento più ricorrenti fuori collezione (censimento sui
 render): legge 889/1931, r.d.l. 1071/1935, legge 1643/1962 (ENEL), legge 689/1981, legge 400/1988,
-legge 241/1990 e legge 196/2009. Limitazione nota: la Costituzione non è acquisibile — Normattiva
-la cataloga con lo stesso codice redazionale (`047U0001`) della legge cost. 1/1947 già presente in
-collezione, e la collisione sposterebbe entrambi gli atti su path suffissati; i riferimenti alla
-Costituzione restano quindi link esterni. Le NTC 2018 (`18A00716`) vengono estratte dal PDF
+legge 241/1990 e legge 196/2009. La Costituzione viene acquisita dall'esportazione AKN
+ufficiale con controllo di identità e copertura; il codice redazionale condiviso con la legge
+cost. 1/1947 viene distinto tramite URN, conservando i percorsi già pubblicati. Le NTC 2018 (`18A00716`) vengono estratte dal PDF
 ufficiale della Gazzetta e marcate come testo originario, non consolidato con il decreto
 modificativo del 2023.
 
@@ -91,21 +90,60 @@ GITHUB_TARGET_REPO=italia-corpus
 ITALIA_CORPUS_DATA_DIR=/mnt/storage/DATA/italia-corpus-runner
 CHECK_INTERVAL_SECONDS=86400
 FULL_RUN_INTERVAL_SECONDS=2592000
-RUN_AT=11:00
+TZ=Europe/Rome
+RUN_DAYS=mon,wed,thu
+RUN_AT=09:00
 RETRY_DELAY_SECONDS=3600
+WORKER_PROCESSES=2
 ```
 
 Il token sta nel file `github_token`, montato come Docker secret. Deve poter scrivere nel repository
-target. Il container controlla le edizioni Normattiva ogni giorno e fa il run completo solo quando
-trova una variazione; `FULL_RUN_INTERVAL_SECONDS` forza comunque un controllo completo mensile.
-`RUN_AT` (facoltativo, `HH:MM` sull'ora del container, `TZ=Europe/Rome` nell'immagine) ancora le
-sveglie a un orario fisso invece di farle slittare di `CHECK_INTERVAL_SECONDS` a ogni ciclo; vuoto
-ripristina il comportamento a intervallo.
-Il container riprova gli errori dopo `RETRY_DELAY_SECONDS`, conservando la cache nel volume. Per una prova manuale:
+target. Per default il container attende lunedì, mercoledì o giovedì alle 09:00, ora italiana,
+anche al primo avvio e dopo un errore. `RUN_DAYS` accetta giorni separati da virgole
+(`mon,tue,wed,thu,fri,sat,sun`); `RUN_AT` imposta l'orario `HH:MM` nel fuso `TZ`.
+Il controllo avvia uno snapshot completo solo se trova variazioni o se è scaduto
+`FULL_RUN_INTERVAL_SECONDS` (30 giorni). Uno snapshot già avviato continua fino al termine,
+anche fuori orario; non vengono avviati run sovrapposti né recuperati gli slot persi.
+Per cambiare calendario, modifica `.env` e ricrea il servizio con `docker compose up -d`.
+
+Impostando sia `RUN_DAYS=` sia `RUN_AT=` si ripristina il controllo immediato all'avvio,
+poi ogni `CHECK_INTERVAL_SECONDS`, con retry dopo `RETRY_DELAY_SECONDS`.
+Cache e download parziali rimangono nel volume. Per una prova manuale immediata,
+che ignora il calendario:
 
 ```bash
 docker compose run --rm italia-corpus --once
 ```
+
+`WORKER_PROCESSES` limita i processi di discovery e rendering, i thread di compressione
+Zstandard e il pool CPU di Arrow. Il valore predefinito è 2, adatto al limite di 2,5 CPU
+del servizio. Deve essere un intero positivo. I checksum degli artifact vengono calcolati
+a blocchi, senza caricare l'intero file in memoria.
+
+Il controllo leggero confronta formato, numero di atti, ETag e dimensione dei pacchetti:
+il solo cambio di `dataCreazione`, o l'assenza della cache locale, non forza un nuovo run.
+Impronte mancanti o incomplete restano motivo di elaborazione completa; il controllo
+completo periodico rimane attivo.
+
+### Copertura e fallback
+
+Il confronto fra edizioni usa tutti gli URN presenti in ciascuna collezione, prima di
+scegliere la copia canonica degli atti condivisi. Le statistiche per collezione includono
+gli atti condivisi; il totale del corpus conta ogni documento una sola volta.
+Se scompare davvero un atto da una collezione, il fallback conserva i contenuti pubblicati.
+I controlli sulle perdite complessive restano attivi anche con fallback.
+Se cambia il percorso di un URN già pubblicato o diminuisce il numero di articoli di un
+documento, viene conservato solo quel documento: `fallbacks` lo identifica con `urn` e
+`reason`. I vecchi percorsi restano disponibili anche per i riferimenti degli altri atti.
+
+Il manifest conserva anche `document_articles`, con il numero di articoli per percorso,
+per confrontare le versioni senza rileggere tutti i Markdown. I vecchi snapshot e le
+voci mancanti o non valide vengono controllati leggendo il documento pubblicato.
+
+I vecchi snapshot potevano dichiarare più atti dei file effettivi a causa del doppio
+conteggio dei documenti conservati. Al primo confronto questi conteggi vengono ricostruiti
+dai file pubblicati, senza riscrivere le vecchie release. Una diminuzione di quel totale
+non indica quindi, da sola, una perdita di documenti.
 
 ### Destinazioni di pubblicazione
 
