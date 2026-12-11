@@ -8,13 +8,13 @@ version = "2.0.1"
 description = "Verified Italian legislation snapshots from Normattiva"
 requires-python = ">=3.13"
 dependencies = [
-  "PyGithub==2.9.1",
-  "python-dotenv==1.2.2",
-  "requests==2.33.1",
-  "urllib3==2.7.0",
-  "zstandard==0.23.0",
-  "pyarrow==23.0.1",
-  "pypdf==6.16.1",
+  "PyGithub==2.11.0",
+  "python-dotenv==1.2.4",
+  "requests==2.34.2",
+  "urllib3==2.8.0",
+  "zstandard==0.26.0",
+  "pyarrow==26.0.1",
+  "pypdf==7.3.1",
 ]
 
 [project.scripts]
@@ -22,9 +22,9 @@ italia-corpus = "italia_corpus.cli:main"
 italia-corpus-pipeline = "italia_corpus.__main__:main"
 
 [project.optional-dependencies]
-hf = ["huggingface_hub==2.2.0"]
-retrieval = ["sentence-transformers==6.2.0", "transformers==5.20.2", "numpy==2.5.4", "pillow==13.0.0", "torchvision==0.29.1"]
-dev = ["pytest==9.0.3", "ruff==0.12.12", "mypy==1.17.1", "pip-audit==2.9.0", "types-requests==2.32.4.20250913", "numpy==2.5.4"]
+hf = ["huggingface_hub==2.7.0"]
+retrieval = ["sentence-transformers==6.3.0", "transformers==5.27.0", "numpy==2.5.5", "pillow==13.0.0", "torchvision==0.29.2"]
+dev = ["pytest==9.2.0", "ruff==0.17.7", "mypy==2.4.1", "pip-audit==2.10.1", "types-requests==2.33.0.20261030", "numpy==2.5.5"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
@@ -38,6 +38,9 @@ testpaths = ["tests"]
 [tool.ruff]
 line-length = 100
 target-version = "py313"
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F"]
 
 [tool.mypy]
 python_version = "3.13"

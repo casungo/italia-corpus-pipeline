@@ -218,7 +218,7 @@ python -m ruff check .
 python -m mypy
 ```
 
-La CI esegue parser, golden multi-collezione, sicurezza ZIP, riproducibilità, manifest, SQLite e controlli statici su Linux e Windows, oltre ad audit delle dipendenze e secret scanning. Le pubblicazioni complete sono affidate al container persistente; il rollout v4 e la transizione dal layout legacy sono descritti in `docs/rollout.md`.
+La CI esegue parser, golden multi-collezione, sicurezza ZIP, riproducibilità, manifest, SQLite e controlli statici su Linux, oltre ad audit delle dipendenze e secret scanning. Le pubblicazioni complete sono affidate al container persistente; il rollout v4 e la transizione dal layout legacy sono descritti in `docs/rollout.md`.
 
 ## Dataset e ricerca semantica
 
