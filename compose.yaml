@@ -15,12 +15,13 @@ services:
     # tmpfs:
     #   - /data/work:size=4g
     # Il loop aggiorna /data/.heartbeat anche durante le attese del calendario.
-    # La soglia copre anche uno snapshot completo di più giorni.
+    # La soglia del heartbeat copre anche uno snapshot completo di più giorni.
     healthcheck:
-      test: ["CMD", "python", "-c", "import os, sys, time; p = '/data/.heartbeat'; sys.exit(0 if os.path.isfile(p) and time.time() - os.path.getmtime(p) < 3 * 86400 else 1)"]
+      test: ["CMD", "python", "-m", "italia_corpus.healthcheck"]
       interval: 1h
       timeout: 10s
       start_period: 5m
+      retries: 1
     secrets:
       - github_token
 

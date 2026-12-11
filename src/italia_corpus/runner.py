@@ -7,18 +7,22 @@ import os
 import signal
 import sys
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 
+from .alerts import send_alert
 from .config import GIT_TARGET_TOKEN, PUBLISH_TARGET, logger
 from .github_client import github_client, primary_token, verify_github_session
+from .healthcheck import heartbeat_path, read_failures, state_path, write_failures
 from .pipeline import extract_and_push, upstream_collections_are_cached
+from .snapshot import QualityGateError
 
 DEFAULT_CHECK_INTERVAL_SECONDS = 86400
 DEFAULT_FULL_RUN_INTERVAL_SECONDS = 2592000
 DEFAULT_RETRY_DELAY_SECONDS = 3600
 DEFAULT_LAST_FULL_RUN_FILE = "/data/last-full-run"
-DEFAULT_HEARTBEAT_FILE = "/data/.heartbeat"
 
 
 def _run_days(raw: str) -> set[int]:
@@ -79,6 +83,19 @@ def _install_sigterm_handler() -> None:
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
 
 
+@contextmanager
+def _report_abnormal_stop() -> Iterator[None]:
+    try:
+        yield
+    except SystemExit as exc:
+        if exc.code not in (0, None, 143):
+            send_alert("runner_abnormal_stop", "error", "Italia Corpus stopped", str(exc))
+        raise
+    except Exception as exc:
+        send_alert("runner_abnormal_stop", "error", "Italia Corpus stopped", type(exc).__name__)
+        raise
+
+
 def validate_publish_environment() -> None:
     """Fail before the first snapshot when the publish configuration is incomplete."""
     if PUBLISH_TARGET == "github":
@@ -105,6 +122,35 @@ def run_full_snapshot(root_path: str, download_cache: Path) -> None:
     extract_and_push(root_path, gh, download_cache=download_cache)
 
 
+def _snapshot_attempt(root_path: str, download_cache: Path, heartbeat: Path) -> None:
+    state = state_path(heartbeat)
+    _touch_heartbeat(heartbeat)
+    try:
+        run_full_snapshot(root_path, download_cache)
+    except Exception as exc:
+        details: dict[str, object] = {"exception": type(exc).__name__}
+        try:
+            count = read_failures(state) + 1
+            write_failures(state, count)
+            details["consecutive_failures"] = count
+        except (OSError, ValueError) as state_error:
+            logger.warning("Cannot update runner state %s: %s", state, state_error)
+        if isinstance(exc, QualityGateError):
+            send_alert("snapshot_gate_failed", "error", "Italia Corpus quality gate failed",
+                       str(exc), details=details)
+        else:
+            send_alert("snapshot_failed", "error", "Italia Corpus snapshot failed",
+                       type(exc).__name__, details=details)
+        raise
+    else:
+        try:
+            write_failures(state, 0)
+        except OSError as exc:
+            logger.warning("Cannot reset runner state %s: %s", state, exc)
+    finally:
+        _touch_heartbeat(heartbeat)
+
+
 def _upstream_fresh(download_cache: Path) -> bool:
     """Treat a failed upstream check as needing a full snapshot, like the shell did."""
     try:
@@ -116,13 +162,15 @@ def _upstream_fresh(download_cache: Path) -> bool:
 
 def run_once(root_path: str, download_cache: Path) -> None:
     """Validate configuration, run one full snapshot, and return."""
-    _install_sigterm_handler()
-    validate_publish_environment()
-    Path(root_path).mkdir(parents=True, exist_ok=True)
-    download_cache.mkdir(parents=True, exist_ok=True)
-    run_full_snapshot(root_path, download_cache)
+    with _report_abnormal_stop():
+        _install_sigterm_handler()
+        validate_publish_environment()
+        Path(root_path).mkdir(parents=True, exist_ok=True)
+        download_cache.mkdir(parents=True, exist_ok=True)
+    _snapshot_attempt(root_path, download_cache, heartbeat_path())
 
 
+@_report_abnormal_stop()
 def run_loop(root_path: str, download_cache: Path) -> None:
     """Check Normattiva on the configured schedule and run a snapshot when needed."""
     _install_sigterm_handler()
@@ -142,7 +190,7 @@ def run_loop(root_path: str, download_cache: Path) -> None:
         # Fail fast on a malformed anchor before the first cycle starts.
         _seconds_until(run_at, days=days)
     last_full_run = Path(os.getenv("LAST_FULL_RUN_FILE", DEFAULT_LAST_FULL_RUN_FILE))
-    heartbeat = Path(os.getenv("HEARTBEAT_FILE", DEFAULT_HEARTBEAT_FILE))
+    heartbeat = heartbeat_path()
     Path(root_path).mkdir(parents=True, exist_ok=True)
     download_cache.mkdir(parents=True, exist_ok=True)
 
@@ -177,7 +225,7 @@ def run_loop(root_path: str, download_cache: Path) -> None:
             wait_for_next_check()
             continue
         try:
-            run_full_snapshot(root_path, download_cache)
+            _snapshot_attempt(root_path, download_cache, heartbeat)
         except Exception as exc:
             logger.error("Snapshot failed: %s", exc)
             if run_at:

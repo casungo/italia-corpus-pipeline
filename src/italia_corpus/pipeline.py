@@ -19,6 +19,7 @@ from zipfile import BadZipFile, ZipFile, ZipInfo
 import requests
 from github import Github
 
+from .alerts import send_alert
 from .config import (
     DOWNLOAD_MAX_ATTEMPTS, DOWNLOAD_RETRY_SLEEP_SEC, DOWNLOAD_TIMEOUT, ENDPOINT_URL,
     GIT_AUTHOR_EMAIL, GIT_AUTHOR_NAME, GITHUB_USERNAME, GIT_TARGET_BRANCH, GIT_TARGET_TOKEN,
@@ -930,6 +931,15 @@ def extract_and_push(
             if download is None:
                 continue
             params, cache_hit = download
+            preferred = collection_download_params(collection)["formatoRichiesta"]
+            if not dry_run and params["formatoRichiesta"] != preferred:
+                selected = params["formatoRichiesta"]
+                send_alert(
+                    "collection_format_fallback", "warning", f"Italia Corpus fallback: {name}",
+                    f"Using source format {selected} because {preferred} was unavailable.",
+                    details={"collection": name, "preferred_format": preferred,
+                             "selected_format": selected},
+                )
             archive_name = _archive_cache_name(collection, params)
             active_archives.add(archive_name)
             collections_downloaded += 1
@@ -1095,6 +1105,12 @@ def extract_and_push(
                     name, per_collection_urns.get(name, 0),
                     int(previous.get("by_collection", {}).get(name, {}).get("converted", 0)),
                 )
+                if not dry_run:
+                    send_alert(
+                        "collection_fallback", "warning", f"Italia Corpus fallback: {name}",
+                        "The new collection lost coverage. Previously published acts were kept.",
+                        details=info | {"upstream_acts": per_collection_urns.get(name, 0)},
+                    )
         duplicates = report.duplicates
         published_index = (baseline or clone) / "urn-index.json"
         existing_paths = {

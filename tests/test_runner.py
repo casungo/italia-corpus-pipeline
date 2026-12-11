@@ -7,7 +7,8 @@ from pathlib import Path
 
 import pytest
 
-from italia_corpus import runner
+from italia_corpus import healthcheck, runner
+from italia_corpus.snapshot import QualityGateError
 
 
 def test_sigterm_exits_instead_of_being_ignored_as_pid1() -> None:
@@ -23,6 +24,9 @@ def _configure_git_target(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> No
     monkeypatch.setenv("GIT_TARGET_URL", "https://git.example.test/owner/repo.git")
     monkeypatch.setenv("LAST_FULL_RUN_FILE", str(tmp_path / "state" / "last-full-run"))
     monkeypatch.setenv("HEARTBEAT_FILE", str(tmp_path / "state" / "heartbeat"))
+    monkeypatch.delenv("RUNNER_STATE_FILE", raising=False)
+    monkeypatch.delenv("MAX_CONSECUTIVE_FAILURES", raising=False)
+    monkeypatch.delenv("ALERT_WEBHOOK_URL", raising=False)
     monkeypatch.delenv("RUN_INTERVAL_SECONDS", raising=False)
     monkeypatch.delenv("FULL_RUN_INTERVAL_SECONDS", raising=False)
     monkeypatch.setenv("RUN_AT", "")
@@ -192,6 +196,55 @@ def test_run_loop_retries_after_failure(
         runner.run_loop(str(tmp_path / "work"), tmp_path / "cache")
     assert sleeps == [3600]
     assert heartbeat.is_file()
+    assert healthcheck.read_failures(healthcheck.state_path(heartbeat)) == 1
+
+
+def test_snapshot_failures_survive_restarts_and_reset_on_success(monkeypatch, tmp_path):
+    _configure_git_target(monkeypatch, tmp_path)
+    events = []
+    monkeypatch.setattr(runner, "send_alert", lambda *args, **kw: events.append((args, kw)))
+
+    def failing_snapshot(root, cache):
+        raise QualityGateError("coverage decreased")
+
+    monkeypatch.setattr(runner, "run_full_snapshot", failing_snapshot)
+    for expected in [1, 2]:
+        with pytest.raises(QualityGateError):
+            runner.run_once(str(tmp_path / "work"), tmp_path / "cache")
+        path = healthcheck.state_path(healthcheck.heartbeat_path())
+        assert healthcheck.read_failures(path) == expected
+        assert healthcheck.is_healthy() is (expected == 1)
+    assert [call[0][0] for call in events] == ["snapshot_gate_failed"] * 2
+    assert events[-1][1]["details"]["consecutive_failures"] == 2
+
+    monkeypatch.setattr(runner, "run_full_snapshot", lambda root, cache: None)
+    runner.run_once(str(tmp_path / "work"), tmp_path / "cache")
+    assert healthcheck.read_failures(path) == 0
+    assert healthcheck.is_healthy()
+
+
+def test_abnormal_stop_alert_preserves_exit_code(monkeypatch, tmp_path):
+    _configure_git_target(monkeypatch, tmp_path)
+    monkeypatch.setenv("RUN_AT", "broken")
+    events = []
+    monkeypatch.setattr(runner, "send_alert", lambda *args: events.append(args))
+    with pytest.raises(SystemExit, match="RUN_AT"):
+        runner.run_loop(str(tmp_path / "work"), tmp_path / "cache")
+    assert [call[0] for call in events] == ["runner_abnormal_stop"]
+
+
+def test_orderly_shutdown_does_not_alert(monkeypatch, tmp_path):
+    _configure_git_target(monkeypatch, tmp_path)
+
+    def stop(*args):
+        raise SystemExit(143)
+
+    monkeypatch.setattr(runner, "run_full_snapshot", stop)
+    monkeypatch.setattr(runner, "send_alert", lambda *args: pytest.fail("Unexpected alert"))
+    with pytest.raises(SystemExit) as exc:
+        runner.run_loop(str(tmp_path / "work"), tmp_path / "cache")
+    assert exc.value.code == 143
+    assert healthcheck.is_healthy()
 
 
 def test_run_loop_rejects_non_numeric_legacy_interval(
