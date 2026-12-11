@@ -1,8 +1,11 @@
+import hashlib
 import json
 import sqlite3
+import sys
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -12,7 +15,7 @@ from italia_corpus.converter import (
     ConversionReport, discover_candidate, discover_candidates, render_candidates, select_canonical,
 )
 from italia_corpus.dataset import chunk_records, prepare_dataset
-from italia_corpus.retrieval import build_embeddings, evaluate, search
+from italia_corpus.retrieval import E5, GEMMA, Encoder, build_embeddings, evaluate, search
 from italia_corpus.snapshot import build_sqlite, write_indexes
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -190,6 +193,51 @@ def test_embedding_resume_filters_and_hybrid_retrieval(tmp_path):
         search(database, "capacità", encoder=model)
 
 
+def test_embedding_fetch_batches_preserve_encoding_groups_and_resume(tmp_path, monkeypatch):
+    database = tmp_path / "search.sqlite"
+    with dataset.open_index(database) as db:
+        db.executemany(
+            "INSERT INTO chunks (id,document_urn,anchor,title,text,sha256,record,temporal_known) "
+            "VALUES (?,'urn:test','art-1','Titolo',?,'original','{}',0)",
+            [(str(index), f"testo {index}") for index in range(9)],
+        )
+
+    encoder = FakeEncoder()
+    encode = encoder.encode
+    batches = []
+
+    def record_batch(rows):
+        batches.append([row["id"] for row in rows])
+        if len(batches) == 4:
+            raise RuntimeError("interrupted")
+        return encode(rows)
+
+    monkeypatch.setattr(encoder, "encode", record_batch)
+    with pytest.raises(RuntimeError, match="interrupted"):
+        build_embeddings(database, encoder, 2, fetch_batch_size=5)
+    assert batches == [["0", "1"], ["2", "3"], ["4", "5"], ["6", "7"]]
+    with sqlite3.connect(database) as db:
+        checkpoint = db.execute("SELECT chunk_id,vector FROM embeddings ORDER BY chunk_id").fetchall()
+        assert [row[0] for row in checkpoint] == ["0", "1", "2", "3"]
+        assert db.execute("SELECT 1 FROM index_meta WHERE key='active_model'").fetchone() is None
+
+    resumed = build_embeddings(database, encoder, batch_size=2, fetch_batch_size=3)
+    assert resumed["complete"] and resumed["encoded"] == 5
+    assert batches[4:] == [["4", "5"], ["6", "7"], ["8"]]
+    with sqlite3.connect(database) as db:
+        assert db.execute(
+            "SELECT chunk_id,vector FROM embeddings ORDER BY chunk_id LIMIT 4",
+        ).fetchall() == checkpoint
+        db.execute("UPDATE chunks SET text='omicidio', sha256='changed' WHERE id='4'")
+        db.execute("DELETE FROM chunks WHERE id='8'")
+    updated = build_embeddings(database, encoder, batch_size=3, fetch_batch_size=1)
+    assert updated["complete"] and updated["encoded"] == 1 and updated["vectors"] == 8
+    assert updated["model_key"] == resumed["model_key"] and batches[-1] == ["4"]
+    assert build_embeddings(database, encoder)["encoded"] == 0
+    with pytest.raises(ValueError, match="fetch_batch_size must be positive"):
+        build_embeddings(database, encoder, fetch_batch_size=0)
+
+
 def test_benchmark_rejects_missing_qrels_and_scores_real_targets(tmp_path):
     source = snapshot(tmp_path / "source")
     prepare_dataset(source, tmp_path / "dataset")
@@ -230,32 +278,99 @@ def test_reproducible_sample_keeps_known_validity_and_refuses_overwrite(tmp_path
         prepare_benchmark_sample(source, questions, destination)
 
 
-def test_e5_windows_cover_the_entire_input_without_truncation():
-    from italia_corpus.retrieval import Encoder, E5
+@pytest.mark.parametrize(("model", "dimensions", "key"), [
+    (E5, 384, "2aff4bec2488a0c28cebc24397bbd94c8fe058b909ebc5ee61dc0a69bf27f9eb"),
+    (GEMMA, 256, "db902cf6cf04d7fc9610cff24cbb149765abe183db43d768401cc17b9aa56fd0"),
+])
+def test_embedding_config_and_model_key_are_stable(monkeypatch, tmp_path, model, dimensions, key):
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(
+        cuda=SimpleNamespace(is_available=lambda: False), float32="float32",
+        set_num_threads=lambda count: None,
+    ))
+    monkeypatch.setitem(sys.modules, "huggingface_hub", SimpleNamespace(HfApi=None))
+    monkeypatch.setitem(sys.modules, "sentence_transformers", SimpleNamespace(
+        SentenceTransformer=lambda *args, **kwargs: None,
+    ))
+    encoder = Encoder(model, "a" * 40, dimensions)
+    expected = {"model": model, "revision": "a" * 40, "dimensions": dimensions,
+                "dtype": "float32", "normalize": True, "prompt_version": 1}
+    if model == E5:
+        expected["long_passages"] = "character_weighted_windows_v1"
+    assert encoder.config == expected
+    database = tmp_path / "search.sqlite"
+    assert build_embeddings(database, encoder)["model_key"] == key
+    with sqlite3.connect(database) as db:
+        assert db.execute("SELECT * FROM embedding_models").fetchall() == [
+            (key, json.dumps(expected, sort_keys=True)),
+        ]
+
+
+def test_batched_window_lengths_preserve_scalar_splitting_and_vectors():
     np = pytest.importorskip("numpy")
 
     class Model:
         max_seq_length = 40
-        received = []
 
-        def tokenizer(self, text, **kwargs):
-            return {"length": len(text)}
+        def __init__(self):
+            self.received = []
+            self.tokenized = []
 
-        def encode(self, texts, **kwargs):
-            self.received.extend(texts)
-            assert all(len(text) <= self.max_seq_length for text in texts)
-            return np.array([[1., 2., 3.]] * len(texts), dtype=np.float32)
+        def tokenizer(self, texts, *, truncation, return_length, add_special_tokens=True):
+            assert not truncation and return_length and add_special_tokens
+            if isinstance(texts, str):
+                return {"length": [len(texts) + 2]}
+            self.tokenized.append(texts)
+            return {"length": [len(text) + 2 for text in texts]}
+
+        def encode(self, texts, *, batch_size, **kwargs):
+            assert batch_size == 16
+            self.received = texts
+            assert all(len(text) + 2 <= self.max_seq_length for text in texts)
+            return np.array([list(hashlib.sha256(text.encode()).digest()[:3])
+                             for text in texts], dtype=np.float32)
 
     encoder = Encoder.__new__(Encoder)
     encoder.config = {"model": E5, "dimensions": 3}
     encoder.model = Model()
-    text = "parola lunga " * 30
-    vectors = encoder.encode([{"title": "Titolo", "text": text}])
-    reconstructed = "".join(value.removeprefix("passage: ") for value in encoder.model.received)
-    assert reconstructed == "Titolo\n" + text
-    assert vectors.shape == (1, 3) and np.isclose(np.linalg.norm(vectors[0]), 1.)
+    inputs = ["Titolo\n" + "parola lunga " * 30, "none\nbreve", "none\n" + "à" * 71]
+    rows = [{"title": "Titolo", "text": inputs[0].removeprefix("Titolo\n")}, "breve",
+            {"title": "", "text": "à" * 71}]
+    expected_windows = []
+    expected = np.zeros((len(rows), 3), dtype=np.float32)
+    for owner, content in enumerate(inputs):
+        pending = ["passage: " + content]
+        windows = []
+        while pending:
+            value = pending.pop()
+            length = encoder.model.tokenizer(value, truncation=False, return_length=True)["length"][0]
+            if length <= encoder.model.max_seq_length:
+                windows.append(value)
+                continue
+            content = value.removeprefix("passage: ")
+            midpoint = content.rfind(" ", 0, len(content) // 2)
+            if midpoint <= 0:
+                midpoint = len(content) // 2
+            pending.extend(["passage: " + content[midpoint:], "passage: " + content[:midpoint]])
+        expected_windows.extend(windows)
+        for value, vector in zip(windows, encoder.model.encode(windows, batch_size=16), strict=True):
+            expected[owner] += len(value) * vector
+    expected /= np.linalg.norm(expected, axis=1, keepdims=True)
+
+    vectors = encoder.encode(rows)
+    assert encoder.model.received == expected_windows
+    assert encoder.model.tokenized[0] == ["passage: " + content for content in inputs]
+    assert len(encoder.model.tokenized) < len(expected_windows)
+    assert vectors.dtype == np.float32
+    assert vectors.tobytes() == expected.tobytes()
+    assert np.allclose(np.linalg.norm(vectors, axis=1), 1.)
+
     with pytest.raises(ValueError, match="input exceeds"):
-        encoder.encode([text], query=True)
+        encoder.encode(["parola " * 30], query=True)
+    encoder.config["model"] = GEMMA
+    with pytest.raises(ValueError, match="input exceeds"):
+        encoder.encode(["parola " * 30])
+    with pytest.raises(ValueError, match="input exceeds"):
+        encoder.encode(["parola " * 30], query=True)
 
 
 def test_duplicate_original_is_deduplicated_and_conflicting_text_is_rejected(tmp_path):

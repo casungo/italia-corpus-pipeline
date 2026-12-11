@@ -48,7 +48,7 @@ class Encoder:
     def encode(self, rows: Sequence[dict | str], *, query: bool = False):
         import numpy as np
 
-        texts, owners, weights = [], [], []
+        pending: list[tuple[int, int, str]] = []
         for owner, row in enumerate(rows):
             text = row if isinstance(row, str) else row["text"]
             title = "none" if isinstance(row, str) else row.get("title") or "none"
@@ -56,31 +56,41 @@ class Encoder:
                 value = f"task: search result | query: {text}" if query else f"title: {title} | text: {text}"
             else:
                 value = f"query: {text}" if query else f"passage: {title}\n{text}"
-            pending = [value]
-            while pending:
-                value = pending.pop()
-                lengths = self.model.tokenizer(value, truncation=False, return_length=True)["length"]
-                length = lengths[0] if isinstance(lengths, list) else lengths
-                if length > self.model.max_seq_length:
-                    if query or self.config["model"] != E5:
-                        raise ValueError(f"input exceeds {self.model.max_seq_length} tokens; use smaller passages")
-                    content = value.removeprefix("passage: ")
-                    midpoint = content.rfind(" ", 0, len(content) // 2)
-                    if midpoint <= 0:
-                        midpoint = len(content) // 2
-                    if midpoint == 0:
-                        raise ValueError("model token limit cannot accommodate this passage")
-                    pending.extend(["passage: " + content[midpoint:], "passage: " + content[:midpoint]])
+            pending.append((owner, 0, value))
+        windows: list[tuple[int, int, str]] = []
+        max_length = self.model.max_seq_length
+        while pending:
+            lengths = self.model.tokenizer(
+                [value for _, _, value in pending], truncation=False, return_length=True,
+            )["length"]
+            next_pending = []
+            for (owner, start, value), length in zip(pending, lengths, strict=True):
+                if length <= max_length:
+                    windows.append((owner, start, value))
                     continue
-                texts.append(value)
-                owners.append(owner)
-                weights.append(len(value))
+                if query or self.config["model"] != E5:
+                    raise ValueError(f"input exceeds {max_length} tokens; use smaller passages")
+                content = value.removeprefix("passage: ")
+                midpoint = content.rfind(" ", 0, len(content) // 2)
+                if midpoint <= 0:
+                    midpoint = len(content) // 2
+                if midpoint == 0:
+                    raise ValueError("model token limit cannot accommodate this passage")
+                next_pending.extend([
+                    (owner, start, "passage: " + content[:midpoint]),
+                    (owner, start + midpoint, "passage: " + content[midpoint:]),
+                ])
+            pending = next_pending
+        # Restore the original left-to-right order before inference and float32 pooling.
+        windows.sort()
+        texts = [value for _, _, value in windows]
+        # Changing the inference batch size can change the stored float32 values.
         vectors = self.model.encode(texts, batch_size=16, show_progress_bar=False,
                                     convert_to_numpy=True, normalize_embeddings=False, prompt="")
         vectors = np.asarray(vectors[:, :self.config["dimensions"]], dtype=np.float32)
         pooled = np.zeros((len(rows), self.config["dimensions"]), dtype=np.float32)
-        for owner, weight, vector in zip(owners, weights, vectors, strict=True):
-            pooled[owner] += weight * vector
+        for (owner, _, value), vector in zip(windows, vectors, strict=True):
+            pooled[owner] += len(value) * vector
         vectors = pooled
         norms = np.linalg.norm(vectors, axis=1, keepdims=True)
         if not np.isfinite(vectors).all() or (norms == 0).any():
@@ -88,9 +98,16 @@ class Encoder:
         return vectors / norms
 
 
-def build_embeddings(database: Path, encoder: Encoder, batch_size: int = 32) -> dict:
+def build_embeddings(
+    database: Path, encoder: Encoder, batch_size: int = 32, *, fetch_batch_size: int = 512,
+) -> dict:
+    """Encode missing and changed passages, committing each page of whole encoding batches."""
     if batch_size < 1:
         raise ValueError("batch_size must be positive")
+    if fetch_batch_size < 1:
+        raise ValueError("fetch_batch_size must be positive")
+    # Keep the same rows together in Encoder.encode regardless of the SQLite page size.
+    page_size = max(batch_size, fetch_batch_size - fetch_batch_size % batch_size)
     configuration = json.dumps(encoder.config, sort_keys=True)
     model_key = hashlib.sha256(configuration.encode()).hexdigest()
     started = time.perf_counter()
@@ -109,21 +126,34 @@ def build_embeddings(database: Path, encoder: Encoder, batch_size: int = 32) -> 
         """)
         db.execute("INSERT OR IGNORE INTO embedding_models VALUES (?,?)", (model_key, configuration))
         db.commit()
-        cursor = db.execute("""
-            SELECT c.id,c.sha256,c.title,c.text FROM chunks c LEFT JOIN embeddings e
-            ON e.chunk_id=c.id AND e.model_key=?
-            WHERE e.sha256 IS NULL OR e.sha256<>c.sha256 ORDER BY c.id
-        """, (model_key,))
-        while rows := cursor.fetchmany(batch_size):
-            vectors = encoder.encode([dict(row) for row in rows])
-            db.executemany("INSERT OR REPLACE INTO embeddings VALUES (?,?,?,?)", [
-                (model_key, row["id"], row["sha256"], vector.astype("<f4").tobytes())
-                for row, vector in zip(rows, vectors, strict=True)
-            ])
+        last_chunk_id: str | None = None
+        while True:
+            after = "AND c.id>?" if last_chunk_id is not None else ""
+            params = (model_key, page_size) if last_chunk_id is None else (
+                model_key, last_chunk_id, page_size,
+            )
+            rows = db.execute(f"""
+                SELECT c.id,c.sha256,c.title,c.text FROM chunks c LEFT JOIN embeddings e
+                ON e.chunk_id=c.id AND e.model_key=?
+                WHERE (e.sha256 IS NULL OR e.sha256<>c.sha256) {after}
+                ORDER BY c.id LIMIT ?
+            """, params).fetchall()
+            if not rows:
+                break
+            embeddings: list[tuple[str, str, str, bytes]] = []
+            for offset in range(0, len(rows), batch_size):
+                batch = rows[offset:offset + batch_size]
+                vectors = encoder.encode([dict(row) for row in batch])
+                embeddings.extend(
+                    (model_key, row["id"], row["sha256"], vector.astype("<f4").tobytes())
+                    for row, vector in zip(batch, vectors, strict=True)
+                )
+                encoded += len(batch)
+                if encoded % (batch_size * 10) == 0:
+                    print(f"embedded {encoded} passages in {time.perf_counter() - started:.1f}s", flush=True)
+            db.executemany("INSERT OR REPLACE INTO embeddings VALUES (?,?,?,?)", embeddings)
             db.commit()
-            encoded += len(rows)
-            if encoded % (batch_size * 10) == 0:
-                print(f"embedded {encoded} passages in {time.perf_counter() - started:.1f}s", flush=True)
+            last_chunk_id = rows[-1]["id"]
         db.execute("DELETE FROM embeddings WHERE chunk_id NOT IN (SELECT id FROM chunks)")
         count = db.execute("SELECT count(*) FROM embeddings WHERE model_key=?", (model_key,)).fetchone()[0]
         total = db.execute("SELECT count(*) FROM chunks").fetchone()[0]
