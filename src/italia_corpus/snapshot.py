@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import re
 import shutil
@@ -10,8 +11,11 @@ import sqlite3
 import stat
 import tarfile
 from collections import Counter
+from collections.abc import Callable, Iterator
+from contextlib import closing, contextmanager
 from datetime import date, datetime, timezone
 from pathlib import Path, PurePosixPath
+from typing import BinaryIO
 from zipfile import ZipFile, ZipInfo
 
 from .config import WORKER_PROCESSES
@@ -184,7 +188,9 @@ def validate_report(report: ConversionReport, previous: dict | None = None,
         raise QualityGateError("quality gate failed:\n- " + "\n- ".join(failures))
 
 
-def validate_required_coverage(report: ConversionReport, requirements_path: Path) -> list[str]:
+def validate_required_coverage(
+    report: ConversionReport, requirements_path: Path, snapshot: Path | None = None,
+) -> list[str]:
     config = json.loads(requirements_path.read_text(encoding="utf-8"))
     failures = []
     for requirement in config.get("required", []):
@@ -197,8 +203,18 @@ def validate_required_coverage(report: ConversionReport, requirements_path: Path
             failures.append(f"required act missing: {requirement['codice_redazionale']}")
         elif actual < minimum:
             failures.append(f"{path} has {actual} articles, expected at least {minimum}")
-        anchors = set(report.document_anchors.get(path, []))
-        for anchor in requirement.get("required_anchors", []):
+        required_anchors = requirement.get("required_anchors", [])
+        if not required_anchors:
+            continue
+        if snapshot is None:
+            anchors = set(report.document_anchors.get(path, []))
+        else:
+            markdown = snapshot / path
+            anchors = (
+                set(re.findall(r'<a id="([^"]+)"', markdown.read_text(encoding="utf-8")))
+                if markdown.is_file() else set()
+            )
+        for anchor in required_anchors:
             if anchor not in anchors:
                 failures.append(f"{path} is missing required anchor {anchor}")
     if failures:
@@ -334,9 +350,9 @@ def write_delta(previous: dict | None, current: dict, output: Path) -> Path:
     return path
 
 
-def build_sqlite(snapshot: Path, destination: Path) -> None:
-    connection = sqlite3.connect(destination)
-    try:
+@contextmanager
+def _snapshot_database(destination: Path) -> Iterator[sqlite3.Connection]:
+    with closing(sqlite3.connect(destination)) as connection, connection:
         connection.executescript("""
             CREATE TABLE documents (
               urn TEXT PRIMARY KEY, codice_redazionale TEXT NOT NULL,
@@ -355,114 +371,188 @@ def build_sqlite(snapshot: Path, destination: Path) -> None:
                 document_urn UNINDEXED, anchor UNINDEXED, version UNINDEXED, text
             );
         """)
-        from .frontmatter import read_frontmatter
+        yield connection
+
+
+def _write_sqlite_document(
+    connection: sqlite3.Connection, relative: str, raw: str, body: str,
+) -> None:
+    from .dataset import ARTICLE
+    from .frontmatter import parse_frontmatter
+
+    metadata = parse_frontmatter(raw, relative)
+
+    def nullable(key: str) -> str | None:
+        value = metadata.get(key)
+        return None if value == "null" else value
+
+    row = (
+        metadata.get("urn"), metadata.get("codice_redazionale"), metadata.get("tipo"),
+        metadata.get("data"), metadata.get("titolo"), metadata.get("stato_atto"),
+        nullable("entrata_in_vigore"), nullable("abrogazione_data"), relative, body,
+    )
+    connection.execute("INSERT INTO documents VALUES (?,?,?,?,?,?,?,?,?,?)", row)
+    connection.execute("INSERT INTO documents_fts VALUES (?,?,?)", (row[0], row[4], body))
+    matches = list(ARTICLE.finditer(body))
+    versions: Counter[str] = Counter()
+    for index, match in enumerate(matches):
+        end = matches[index + 1].start() if index + 1 < len(matches) else len(body)
+        article_text = body[match.end():end].strip()
+        versions[match[1]] += 1
+        connection.execute(
+            "INSERT INTO articles VALUES (?,?,?,?,?,?)",
+            (row[0], match[1], versions[match[1]], match[2], match[3], article_text),
+        )
+        connection.execute("INSERT INTO articles_fts VALUES (?,?,?,?)",
+                           (row[0], match[1], versions[match[1]], article_text))
+
+
+def build_sqlite(snapshot: Path, destination: Path) -> None:
+    with _snapshot_database(destination) as connection:
         for path in sorted((snapshot / "atti").glob("*.md")):
-            metadata = read_frontmatter(path)
             raw = path.read_text(encoding="utf-8")
-            body = raw.split("\n---\n", 1)[-1].strip()
-            def nullable(key: str):
-                value = metadata.get(key)
-                return None if value in {None, "null"} else value
-
-            row = (
-                metadata.get("urn"), metadata.get("codice_redazionale"), metadata.get("tipo"),
-                metadata.get("data"), metadata.get("titolo"), metadata.get("stato_atto"),
-                nullable("entrata_in_vigore"), nullable("abrogazione_data"),
-                path.relative_to(snapshot).as_posix(), body,
+            _write_sqlite_document(
+                connection, path.relative_to(snapshot).as_posix(), raw,
+                raw.split("\n---\n", 1)[-1].strip(),
             )
-            connection.execute("INSERT INTO documents VALUES (?,?,?,?,?,?,?,?,?,?)", row)
-            connection.execute("INSERT INTO documents_fts VALUES (?,?,?)", (row[0], row[4], body))
-            matches = list(re.finditer(
-                r'<a id="([^"]+)" data-akn-name="article"(?: data-valid-from="([^"]+)")?'
-                r'(?: data-valid-to="([^"]+)")?></a>\n(?=#+ )', body
-            ))
-            versions: Counter[str] = Counter()
-            for index, match in enumerate(matches):
-                end = matches[index + 1].start() if index + 1 < len(matches) else len(body)
-                article_text = body[match.end():end].strip()
-                versions[match[1]] += 1
-                connection.execute(
-                    "INSERT INTO articles VALUES (?,?,?,?,?,?)",
-                    (row[0], match[1], versions[match[1]], match[2], match[3], article_text),
-                )
-                connection.execute("INSERT INTO articles_fts VALUES (?,?,?,?)",
-                                   (row[0], match[1], versions[match[1]], article_text))
-        connection.commit()
-    finally:
-        connection.close()
 
 
-def _write_jsonl(snapshot: Path, destination: Path) -> None:
-    from .dataset import document_records
+def _add_tar_file(archive: tarfile.TarFile, path: Path, root: Path, stream: BinaryIO) -> None:
+    info = archive.gettarinfo(str(path), path.relative_to(root).as_posix())
+    info.mtime = 0
+    info.uid = info.gid = 0
+    info.uname = info.gname = ""
+    archive.addfile(info, stream)
 
-    with destination.open("w", encoding="utf-8", newline="\n") as stream:
-        for record in document_records(snapshot):
-            if not record["path"].startswith("atti/"):
+
+@contextmanager
+def _record_writer(
+    jsonl: BinaryIO, destination: Path, fields: tuple[str, ...], *, sort_keys: bool = False,
+) -> Iterator[Callable[[dict], None]]:
+    import pyarrow
+    import pyarrow.parquet as parquet
+
+    from .dataset import parquet_schema
+
+    schema = parquet_schema(fields)
+    rows: list[dict] = []
+    batch_bytes = 0
+    byte_limit = 16 * 1024 * 1024
+    with parquet.ParquetWriter(destination, schema, compression="zstd") as writer:
+        def flush() -> None:
+            nonlocal batch_bytes
+            if rows:
+                writer.write_table(pyarrow.Table.from_pylist(rows, schema=schema))
+                rows.clear()
+                batch_bytes = 0
+
+        def append(record: dict) -> None:
+            nonlocal batch_bytes
+            encoded = (json.dumps(record, ensure_ascii=False, sort_keys=sort_keys) + "\n").encode()
+            jsonl.write(encoded)
+            if batch_bytes + len(encoded) > byte_limit:
+                flush()
+            rows.append(record)
+            batch_bytes += len(encoded)
+            if len(rows) == 1_000 or batch_bytes >= byte_limit:
+                flush()
+
+        yield append
+        flush()
+
+
+def _archive_documents(
+    snapshot: Path, archive: tarfile.TarFile, sqlite: sqlite3.Connection,
+) -> Iterator[tuple[dict, bool]]:
+    """Share each Markdown read between the archive, database and record exports."""
+    from .dataset import document_record, load_json
+
+    manifest = load_json(snapshot / "manifest.json", {})
+    memberships: dict[str, list[str]] = {}
+    for path in sorted((snapshot / "collections").glob("*.json")):
+        collection = load_json(path)
+        for urn in collection["urns"]:
+            memberships.setdefault(urn, []).append(collection["name"])
+    fallbacks = manifest.get("fallbacks", [])
+    preserved = {row["urn"]: row.get("reason") for row in fallbacks if row.get("urn")}
+    frozen = {row["collection"] for row in fallbacks if not row.get("urn")}
+    aliases = load_json(snapshot / "source-aliases.json", {})
+    provenance = load_json(snapshot / "gazzetta-provenance.json", {}).get("acts", {})
+    text_complete = {row["urn"]: row.get("text_complete") for row in provenance.values()}
+    seen: dict[str, str] = {}
+
+    for path in sorted(snapshot.rglob("*")):
+        if not path.is_file():
+            continue
+        relative = path.relative_to(snapshot)
+        canonical = relative.parent == Path("atti") and path.suffix == ".md"
+        original = relative.parts[0] == "originals" and path.suffix == ".md"
+        with path.open("rb") as stream:
+            if not (canonical or original):
+                _add_tar_file(archive, path, snapshot, stream)
                 continue
-            stream.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
+            content = stream.read()
+        _add_tar_file(archive, path, snapshot, io.BytesIO(content))
+        raw = content.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+        document = document_record(relative.as_posix(), raw)
+        if canonical:
+            _write_sqlite_document(sqlite, relative.as_posix(), raw, document["text"])
+        urn = document["urn"]
+        body_hash = hashlib.sha256(document["text"].encode()).hexdigest()
+        if urn in seen:
+            if body_hash != seen[urn]:
+                raise ValueError(f"conflicting representations for the same document identity: {urn}")
+            continue
+        seen[urn] = body_hash
+        collections = memberships.get(urn, [])
+        reason = preserved.get(urn)
+        collection_fallback = urn not in preserved and not frozen.isdisjoint(collections)
+        yield document | {
+            "canonical_urn": aliases.get(urn, urn),
+            "text_complete": text_complete.get(urn),
+            "collections": collections,
+            "snapshot_date": manifest.get("coverage_date"),
+            "preserved": urn in preserved or collection_fallback,
+            "preservation_reason": "collection fallback" if collection_fallback else reason,
+        }, canonical
 
 
 def build_artifacts(snapshot: Path, artifacts: Path) -> list[Path]:
     """Build release files. zstandard and pyarrow are required distribution dependencies."""
     import pyarrow
-    import pyarrow.json as pajson
-    import pyarrow.parquet as parquet
     import zstandard
+
+    from .dataset import CHUNK_FIELDS, DOCUMENT_FIELDS, chunk_records
 
     pyarrow.set_cpu_count(WORKER_PROCESSES)
     artifacts.mkdir(parents=True, exist_ok=True)
-    tar_path = artifacts / "markdown.tar"
-    with tarfile.open(tar_path, "w") as archive:
-        for path in sorted(snapshot.rglob("*")):
-            if path.is_file():
-                info = archive.gettarinfo(str(path), path.relative_to(snapshot).as_posix())
-                info.mtime = 0
-                info.uid = info.gid = 0
-                info.uname = info.gname = ""
-                with path.open("rb") as source:
-                    archive.addfile(info, source)
-    compressor = zstandard.ZstdCompressor(level=10, threads=WORKER_PROCESSES)
-    outputs: list[Path] = []
-    for archive_source, name in ((tar_path, "markdown.tar.zst"),):
-        target = artifacts / name
-        with archive_source.open("rb") as source, target.open("wb") as destination:
-            compressor.copy_stream(source, destination)
-        outputs.append(target)
-        archive_source.unlink()
-    jsonl = artifacts / "corpus.jsonl"
-    _write_jsonl(snapshot, jsonl)
-    jsonl_zst = artifacts / "corpus.jsonl.zst"
-    with jsonl.open("rb") as source, jsonl_zst.open("wb") as destination:
-        compressor.copy_stream(source, destination)
-    outputs.append(jsonl_zst)
-    with jsonl.open("rb") as stream:
-        longest_record = max(map(len, stream), default=0)
-    table = pajson.read_json(
-        jsonl,
-        read_options=pajson.ReadOptions(block_size=max(1 << 20, longest_record + 1)),
-    )
+    tar_path = artifacts / "markdown.tar.zst"
+    jsonl_path = artifacts / "corpus.jsonl.zst"
     parquet_path = artifacts / "corpus.parquet"
-    parquet.write_table(table, parquet_path, compression="zstd")
-    outputs.append(parquet_path)
-    jsonl.unlink()
-    from .dataset import _parquet, chunk_records, document_records
-
-    chunks = artifacts / "chunks.jsonl"
-    with chunks.open("w", encoding="utf-8") as stream:
-        for document in document_records(snapshot):
-            for chunk in chunk_records(document, 1000):
-                stream.write(json.dumps(chunk, ensure_ascii=False) + "\n")
     chunks_parquet = artifacts / "chunks.parquet"
-    _parquet(chunks, chunks_parquet)
-    outputs.append(chunks_parquet)
-    chunks_compressed = artifacts / "chunks.jsonl.zst"
-    with chunks.open("rb") as source, chunks_compressed.open("wb") as destination:
-        compressor.copy_stream(source, destination)
-    chunks.unlink()
-    outputs.append(chunks_compressed)
+    chunks_jsonl = artifacts / "chunks.jsonl.zst"
     sqlite_path = artifacts / "corpus.sqlite"
-    build_sqlite(snapshot, sqlite_path)
-    outputs.append(sqlite_path)
+
+    def compress(path: Path):
+        compressor = zstandard.ZstdCompressor(level=10, threads=WORKER_PROCESSES)
+        return compressor.stream_writer(path.open("wb"))
+
+    with (
+        compress(tar_path) as tar_stream,
+        tarfile.open(fileobj=tar_stream, mode="w|") as archive,
+        compress(jsonl_path) as jsonl_stream,
+        _record_writer(jsonl_stream, parquet_path, tuple(sorted(DOCUMENT_FIELDS)),
+                       sort_keys=True) as write_document,
+        compress(chunks_jsonl) as chunk_stream,
+        _record_writer(chunk_stream, chunks_parquet, DOCUMENT_FIELDS + CHUNK_FIELDS) as write_chunk,
+        _snapshot_database(sqlite_path) as connection,
+    ):
+        for document, canonical in _archive_documents(snapshot, archive, connection):
+            if canonical:
+                write_document(document)
+            for chunk in chunk_records(document, 1_000):
+                write_chunk(chunk)
+    outputs = [tar_path, jsonl_path, parquet_path, chunks_parquet, chunks_jsonl, sqlite_path]
     for name in ("manifest.json", "urn-index.json", "delta.json", "SOURCE_CONDITIONS.md"):
         target = artifacts / name
         shutil.copy2(snapshot / name, target)
@@ -475,28 +565,23 @@ def build_artifacts(snapshot: Path, artifacts: Path) -> list[Path]:
 
 
 def build_legacy_archive(repository: Path, legacy_dirs: list[str], artifacts: Path) -> Path | None:
-    """Archive legacy collection directories once, before the atomic snapshot replaces them."""
+    """Archive legacy collection directories before the atomic snapshot is published."""
     sources = [repository / name for name in legacy_dirs if (repository / name).is_dir()]
     if not sources:
         return None
     import zstandard
 
-    tar_path = artifacts / "legacy-corpus.tar"
-    with tarfile.open(tar_path, "w") as archive:
+    destination = artifacts / "legacy-corpus.tar.zst"
+    compressor = zstandard.ZstdCompressor(level=10, threads=WORKER_PROCESSES)
+    with (
+        compressor.stream_writer(destination.open("wb")) as tar_stream,
+        tarfile.open(fileobj=tar_stream, mode="w|") as archive,
+    ):
         for source in sorted(sources):
             for path in sorted(source.rglob("*")):
                 if path.is_file():
-                    relative = path.relative_to(repository).as_posix()
-                    info = archive.gettarinfo(str(path), relative)
-                    info.mtime = 0
-                    info.uid = info.gid = 0
-                    info.uname = info.gname = ""
                     with path.open("rb") as stream:
-                        archive.addfile(info, stream)
-    destination = artifacts / "legacy-corpus.tar.zst"
-    with tar_path.open("rb") as input_stream, destination.open("wb") as output_stream:
-        zstandard.ZstdCompressor(level=10, threads=WORKER_PROCESSES).copy_stream(input_stream, output_stream)
-    tar_path.unlink()
+                        _add_tar_file(archive, path, repository, stream)
     sums = artifacts / "SHA256SUMS"
     with sums.open("a", encoding="ascii") as stream:
         stream.write(f"{sha256_file(destination)}  {destination.name}\n")

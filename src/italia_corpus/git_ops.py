@@ -3,16 +3,17 @@
 from __future__ import annotations
 
 import base64
+import json
 import os
+import re
 import shutil
 import subprocess
-import re
 from datetime import date
 from pathlib import Path
 
 from .config import logger
 from .github_client import primary_token
-from .snapshot import QualityGateError
+from .snapshot import QualityGateError, sha256_file
 
 
 def redact(text: str) -> str:
@@ -46,18 +47,109 @@ def git(
     return result
 
 
+def _manifest_hashes(root: Path) -> dict[str, str]:
+    try:
+        files = json.loads((root / "manifest.json").read_text(encoding="utf-8")).get("files")
+        return files if isinstance(files, dict) else {}
+    except (OSError, ValueError, AttributeError):
+        return {}
+
+
+def _sync_acts(snapshot: Path, clone: Path) -> None:
+    source = snapshot / "atti"
+    target = clone / "atti"
+    if target.is_symlink() or target.is_file():
+        target.unlink()
+    if not source.is_dir():
+        if target.is_dir():
+            shutil.rmtree(target)
+        return
+    target.mkdir(exist_ok=True)
+    before, after = _manifest_hashes(clone), _manifest_hashes(snapshot)
+    dirty: set[str] = set()
+    if before and after:
+        status = git(["diff", "HEAD", "--name-only", "-z", "--", "atti/"], str(clone))
+        dirty.update(status.stdout.split("\0"))
+
+    for directory, _, filenames in target.walk(top_down=False):
+        relative_dir = directory.relative_to(clone)
+        for name in filenames:
+            path = directory / name
+            if path.is_symlink() or not (snapshot / relative_dir / name).is_file():
+                path.unlink()
+        if directory != target and not (snapshot / relative_dir).is_dir():
+            directory.rmdir()
+
+    for path in sorted(source.rglob("*")):
+        relative = path.relative_to(snapshot)
+        destination = clone / relative
+        if path.is_dir():
+            destination.mkdir(exist_ok=True)
+            continue
+        if destination.is_file():
+            name = relative.as_posix()
+            if name in before and name in after and name not in dirty:
+                unchanged = before[name] == after[name]
+            else:
+                unchanged = sha256_file(path) == sha256_file(destination)
+            if unchanged:
+                continue
+        shutil.copy2(path, destination)
+
+
+def _only_markdown_link_changes(clone: Path) -> bool:
+    diff = git([
+        "diff", "--cached", "--diff-filter=M", "--raw", "--no-abbrev", "-z", "--", "*.md",
+    ], str(clone)).stdout
+    if not diff:
+        return False
+
+    link = re.compile(r"\]\([^)]+\)")
+    records = iter(diff.removesuffix("\0").split("\0"))
+    with subprocess.Popen(
+        ["git", "cat-file", "--batch"], cwd=clone,
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+    ) as process:
+        assert process.stdin is not None and process.stdout is not None
+        for metadata, relative in zip(records, records, strict=True):
+            old_hash = metadata.split()[2]
+            process.stdin.write(old_hash.encode("ascii") + b"\n")
+            process.stdin.flush()
+            header = process.stdout.readline().split()
+            if len(header) != 3 or header[1] != b"blob":
+                raise RuntimeError(f"cannot read the previous Markdown blob for {relative}")
+            size = int(header[2])
+            old_bytes = process.stdout.read(size)
+            if len(old_bytes) != size or process.stdout.read(1) != b"\n":
+                raise RuntimeError(f"incomplete Markdown blob for {relative}")
+            old = old_bytes.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+            new = (clone / relative).read_text(encoding="utf-8", errors="replace")
+            if link.sub("](LINK)", old) != link.sub("](LINK)", new):
+                return False
+    return True
+
+
 def stage_snapshot(snapshot: Path, clone_dir: Path, collection_dirs: list[str]) -> tuple[str, str] | None:
     """Replace generated paths and create one local commit and tag."""
     previous_sha = git(["rev-parse", "HEAD"], str(clone_dir)).stdout.strip()
-    source_paths = ["originals", "source-aliases.json", "gazzetta-provenance.json"]
-    for name in ["atti", "collections", "manifest.json", "urn-index.json", *collection_dirs,
-                 *(name for name in source_paths if (snapshot / name).exists())]:
+    source_paths = [
+        "delta.json", "SOURCE_CONDITIONS.md", "originals", "source-aliases.json",
+        "gazzetta-provenance.json",
+    ]
+    _sync_acts(snapshot, clone_dir)
+    for name in [
+        "collections", "manifest.json", "urn-index.json",
+        *(name for name in collection_dirs if name != "atti"),
+        *(name for name in source_paths if (snapshot / name).exists()),
+    ]:
         target = clone_dir / name
-        if target.is_dir():
-            shutil.rmtree(target)
-        elif target.exists():
+        if target.is_symlink() or target.is_file():
             target.unlink()
+        elif target.is_dir():
+            shutil.rmtree(target)
     for source in sorted(snapshot.iterdir()):
+        if source.name == "atti":
+            continue
         target = clone_dir / source.name
         if source.is_dir():
             shutil.copytree(source, target)
@@ -74,19 +166,8 @@ def stage_snapshot(snapshot: Path, clone_dir: Path, collection_dirs: list[str]) 
     status = git(["status", "--porcelain"], str(clone_dir), check=False)
     if not status.stdout.strip():
         return None
-    modified = git(["diff", "--cached", "--diff-filter=M", "--name-only", "--", "*.md"], str(clone_dir))
-    changed = [line for line in modified.stdout.splitlines() if line]
-    if changed:
-        link = re.compile(r"\]\([^)]+\)")
-        link_only = True
-        for relative in changed:
-            old = git(["show", f"HEAD:{relative}"], str(clone_dir), check=False).stdout
-            new = (clone_dir / relative).read_text(encoding="utf-8", errors="replace")
-            if link.sub("](LINK)", old) != link.sub("](LINK)", new):
-                link_only = False
-                break
-        if link_only:
-            raise QualityGateError("refusing a snapshot made only of Markdown link-target changes")
+    if _only_markdown_link_changes(clone_dir):
+        raise QualityGateError("refusing a snapshot made only of Markdown link-target changes")
     tag = f"snapshot-{date.today().isoformat()}"
     git(["commit", "-m", f"snapshot: {date.today().isoformat()}"], str(clone_dir))
     git(["tag", "-a", tag, "-m", tag], str(clone_dir))

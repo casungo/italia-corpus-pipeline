@@ -5,12 +5,16 @@ from __future__ import annotations
 import base64
 import binascii
 import hashlib
+import multiprocessing
 import os
 import re
 import xml.etree.ElementTree as ET
 from concurrent.futures import ProcessPoolExecutor
+from contextlib import ExitStack
 from dataclasses import asdict, dataclass, field, replace
+from functools import lru_cache
 from pathlib import Path
+from threading import Lock, active_count
 from zipfile import ZipFile
 
 from .config import WORKER_PROCESSES
@@ -23,6 +27,33 @@ _ILLEGAL_XML10 = re.compile(rb"[\x00-\x08\x0B\x0C\x0E-\x1F]")
 _FORMAT_RANK = {"V": 0, "M": 1, "O": 2}
 _UPSTREAM_TRUNCATION_SIZE = 1024 * 1024
 UPSTREAM_TRUNCATION_ERROR = "source payload is exactly 1 MiB and appears truncated"
+
+
+def _os_thread_count() -> int:
+    """Count OS-level threads, including native pools (Arrow, zstd) invisible to threading."""
+    try:
+        for line in Path("/proc/self/status").read_text(encoding="ascii").splitlines():
+            if line.startswith("Threads:"):
+                return int(line.split()[1])
+    except (OSError, ValueError, IndexError):
+        pass
+    return active_count()
+
+
+def worker_mp_context(*, allow_fork: bool = True) -> multiprocessing.context.BaseContext:
+    """Return fork only when safe (single-threaded process); otherwise forkserver or spawn."""
+    default = multiprocessing.get_context()
+    if allow_fork and default.get_start_method() == "fork" and _os_thread_count() <= 1:
+        return default
+    methods = multiprocessing.get_all_start_methods()
+    if "forkserver" in methods:
+        return multiprocessing.get_context("forkserver")
+    return multiprocessing.get_context("spawn")
+
+
+@lru_cache(maxsize=8)
+def _collection_priorities(value: str) -> tuple[str, ...]:
+    return tuple(name.strip().casefold() for name in value.split(",") if name.strip())
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,11 +74,7 @@ class Candidate:
         return f"atti/{self.metadata.codice_redazionale}{self.path_suffix}.md"
 
     def rank(self) -> tuple[int, int, str, str]:
-        priorities = [
-            value.strip().casefold()
-            for value in os.getenv("CANONICAL_COLLECTION_PRIORITY", "Codici").split(",")
-            if value.strip()
-        ]
+        priorities = _collection_priorities(os.getenv("CANONICAL_COLLECTION_PRIORITY", "Codici"))
         collection = self.collection.casefold()
         primary_rank = next(
             (index for index, name in enumerate(priorities) if name in collection),
@@ -56,7 +83,7 @@ class Candidate:
         return (
             _FORMAT_RANK.get(self.source_format, 9),
             primary_rank,
-            self.collection.casefold(),
+            collection,
             (self.source or self.xml_path.as_posix()).casefold(),
         )
 
@@ -232,8 +259,6 @@ class _RenderOutcome:
     unresolved_links: int = 0
     unsupported_tags: tuple[str, ...] = ()
     sha256: str = ""
-    anchors: tuple[str, ...] = ()
-    article_intervals: list[dict[str, str | None]] = field(default_factory=list)
     has_urn: bool = False
     has_editorial_code: bool = False
     urn: str = ""
@@ -252,6 +277,11 @@ def _render_to_outcome(
         fm, markdown, stats = akn_xml_to_markdown(
             content, urn_index, candidate.repo_path, candidate.source_format
         )
+        if (
+            fm.urn != candidate.metadata.urn
+            or fm.codice_redazionale != candidate.metadata.codice_redazionale
+        ):
+            raise ValueError(f"rendered identity differs from discovery for {candidate.source}")
         if not markdown.partition("---\n")[2].strip("-\n "):
             raise ValueError("empty rendered document")
         target = Path(output_dir) / candidate.repo_path
@@ -264,8 +294,6 @@ def _render_to_outcome(
         outcome.unresolved_links = stats.unresolved_links
         outcome.unsupported_tags = tuple(stats.unsupported_tags or ())
         outcome.sha256 = hashlib.sha256(markdown.encode()).hexdigest()
-        outcome.anchors = tuple(re.findall(r'<a id="([^"]+)"', markdown))
-        outcome.article_intervals = stats.article_intervals
         outcome.has_urn = bool(fm.urn)
         outcome.has_editorial_code = bool(fm.codice_redazionale)
         outcome.urn = fm.urn or ""
@@ -296,27 +324,35 @@ def _apply_outcome(report: ConversionReport, outcome: _RenderOutcome) -> None:
     report.document_links[outcome.repo_path] = (
         outcome.internal_links, outcome.external_links, outcome.unresolved_links
     )
-    report.document_anchors[outcome.repo_path] = list(outcome.anchors)
-    report.article_intervals[outcome.repo_path] = outcome.article_intervals
     report.urns += outcome.has_urn
     report.editorial_codes += outcome.has_editorial_code
 
 
 _RENDER_ARCHIVE: ZipFile | None = None
+_RENDER_ARCHIVE_NAME: str | None = None
+_RENDER_ARCHIVE_ROOT = Path()
 _RENDER_OUTPUT = ""
 _RENDER_URN_INDEX: dict[str, str] = {}
+_RENDER_POOL_LOCK = Lock()
 
 
-def _open_render_archive(path: str, output: str, urn_index: dict[str, str]) -> None:
-    global _RENDER_ARCHIVE, _RENDER_OUTPUT, _RENDER_URN_INDEX
-    _RENDER_ARCHIVE = ZipFile(path)
+def _init_render_worker(root: Path, output: str, urn_index: dict[str, str] | None) -> None:
+    global _RENDER_ARCHIVE_ROOT, _RENDER_OUTPUT, _RENDER_URN_INDEX
+    _RENDER_ARCHIVE_ROOT = root
     _RENDER_OUTPUT = output
-    _RENDER_URN_INDEX = urn_index
+    if urn_index is not None:
+        _RENDER_URN_INDEX = urn_index
 
 
 def _render_archive_member(candidate: Candidate) -> _RenderOutcome:
-    if _RENDER_ARCHIVE is None or candidate.member_name is None:
-        raise RuntimeError("render archive was not initialized")
+    global _RENDER_ARCHIVE, _RENDER_ARCHIVE_NAME
+    if candidate.archive_name is None or candidate.member_name is None:
+        raise RuntimeError(f"missing ZIP member reference for {candidate.source}")
+    if _RENDER_ARCHIVE is None or _RENDER_ARCHIVE_NAME != candidate.archive_name:
+        if _RENDER_ARCHIVE is not None:
+            _RENDER_ARCHIVE.close()
+        _RENDER_ARCHIVE = ZipFile(_RENDER_ARCHIVE_ROOT / candidate.archive_name)
+        _RENDER_ARCHIVE_NAME = candidate.archive_name
     content = _source_xml_text(_RENDER_ARCHIVE.read(candidate.member_name))
     return _render_to_outcome(candidate, content, _RENDER_URN_INDEX, _RENDER_OUTPUT)
 
@@ -385,27 +421,38 @@ def render_candidates(
         else:
             render(candidate, _read_xml(candidate.xml_path))
 
-    # Each worker receives the full index; keep the pool within the service CPU budget.
-    render_workers = WORKER_PROCESSES
-    for archive_name, grouped in sorted(archive_candidates.items()):
-        if archive_root is None:
-            raise RuntimeError(f"archive root is required for {archive_name}")
-        archive_path = archive_root / archive_name
-        if len(grouped) < RENDER_POOL_MIN_MEMBERS:
-            with ZipFile(archive_path) as archive:
-                for candidate in grouped:
-                    if candidate.member_name is None:
-                        raise RuntimeError(f"missing ZIP member reference for {candidate.source}")
-                    content = _source_xml_text(archive.read(candidate.member_name))
-                    render(candidate, content)
-            continue
-        with ProcessPoolExecutor(
-            max_workers=render_workers,
-            initializer=_open_render_archive,
-            initargs=(str(archive_path), str(output), urn_index),
-        ) as pool:
-            chunk = max(1, len(grouped) // (render_workers * 8))
-            for outcome in pool.map(_render_archive_member, grouped, chunksize=chunk):
+    global _RENDER_URN_INDEX
+    with ExitStack() as stack:
+        pool = None
+        for archive_name, grouped in sorted(archive_candidates.items()):
+            if archive_root is None:
+                raise RuntimeError(f"archive root is required for {archive_name}")
+            if len(grouped) < RENDER_POOL_MIN_MEMBERS:
+                with ZipFile(archive_root / archive_name) as archive:
+                    for candidate in grouped:
+                        if candidate.member_name is None:
+                            raise RuntimeError(f"missing ZIP member reference for {candidate.source}")
+                        render(candidate, _source_xml_text(archive.read(candidate.member_name)))
+                continue
+            if pool is None:
+                context = worker_mp_context(allow_fork=True)
+                fork = context.get_start_method() == "fork"
+                if fork:
+                    stack.enter_context(_RENDER_POOL_LOCK)
+                    _RENDER_URN_INDEX = urn_index
+
+                    def clear_inherited_index() -> None:
+                        global _RENDER_URN_INDEX
+                        _RENDER_URN_INDEX = {}
+
+                    stack.callback(clear_inherited_index)
+                pool = stack.enter_context(ProcessPoolExecutor(
+                    max_workers=WORKER_PROCESSES,
+                    mp_context=context,
+                    initializer=_init_render_worker,
+                    initargs=(archive_root, str(output), None if fork else urn_index),
+                ))
+            for outcome in pool.map(_render_archive_member, grouped, chunksize=64):
                 _apply_outcome(report, outcome)
     return urn_index
 

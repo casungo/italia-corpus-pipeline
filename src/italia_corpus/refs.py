@@ -46,7 +46,10 @@ def _camel_to_dots(value: str) -> str:
 
 def href_to_urn(href: str) -> str | None:
     """Map an href (urn:nir or /akn/...) to a urn:nir identifier for index lookup."""
-    path, _, _ = href.partition("#")
+    return _path_to_urn(href.partition("#")[0])
+
+
+def _path_to_urn(path: str) -> str | None:
     if path.startswith("urn:nir:"):
         return path
     if not path.startswith("/akn/"):
@@ -64,6 +67,9 @@ def href_to_urn(href: str) -> str | None:
 
 def _relative_link(source_repo_path: str, target_repo_path: str) -> str:
     source_dir = os.path.dirname(source_repo_path)
+    target_dir, basename = os.path.split(target_repo_path)
+    if source_dir == target_dir and basename not in {"", ".", ".."}:
+        return _encode_href(basename)
     start = source_dir or "."
     rel = os.path.relpath(target_repo_path, start=start).replace(os.sep, "/")
     return _encode_href(rel)
@@ -71,11 +77,11 @@ def _relative_link(source_repo_path: str, target_repo_path: str) -> str:
 
 def normattiva_url(href: str) -> str:
     """Build a Normattiva uri-res link for an unresolved reference."""
-    urn, _, fragment = href.partition("#")
-    if not urn.startswith("urn:nir:"):
-        derived = href_to_urn(href)
-        if derived:
-            urn = derived
+    path, _, fragment = href.partition("#")
+    return _normattiva_url(_path_to_urn(path) or path, fragment)
+
+
+def _normattiva_url(urn: str, fragment: str) -> str:
     url = f"{NORMATTIVA_URI_RES}?{urn}"
     if fragment:
         url = f"{url}#{fragment}"
@@ -102,20 +108,19 @@ def resolve_ref(
         return (label, "unresolved") if with_kind else label
 
     urn, _, fragment = href.partition("#")
-    lookup_urn = href_to_urn(href) or urn
+    lookup_urn = _path_to_urn(urn) or urn
     target = ctx.urn_index.get(lookup_urn)
     if not target:
         tail = lookup_urn.rsplit(":", 1)[-1]
         target = ctx.urn_index.get(f"{URN_ALIAS_PREFIX}{tail}")
     if target:
         link = _relative_link(ctx.source_repo_path, target)
-        _, marker, fragment = href.partition("#")
-        if marker and fragment:
+        if fragment:
             stable_fragment = re.sub(r"[^a-z0-9]+", "-", fragment.lower()).strip("-")
             link = f"{link}#{_encode_href(stable_fragment)}"
         rendered = f"[{label}]({link})"
         return (rendered, "internal") if with_kind else rendered
 
-    rendered = f"[{label}]({normattiva_url(href)})"
+    rendered = f"[{label}]({_normattiva_url(lookup_urn, fragment)})"
     kind = "external" if lookup_urn else "unresolved"
     return (rendered, kind) if with_kind else rendered

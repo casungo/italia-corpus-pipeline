@@ -36,3 +36,26 @@ def test_recurring_external_targets_are_supplemental_sources() -> None:
     }.items():
         assert by_code[code]["urn"] == urn
     assert by_code["047U0001"]["urn"] == "urn:nir:stato:costituzione"
+
+
+def test_supplemental_write_failure_keeps_previous_xml(tmp_path, monkeypatch) -> None:
+    import pytest
+    from italia_corpus import supplemental
+
+    source = next(source for source in supplemental.SOURCES if source["code"] == "001G0429")
+    monkeypatch.setattr(supplemental, "SOURCES", (source,))
+    monkeypatch.setattr(supplemental, "_fetch_normattiva", lambda item: ET.Element("new"))
+    previous = tmp_path / "vigente" / "001G0429.xml"
+    previous.parent.mkdir()
+    previous.write_bytes(b"<previous/>")
+
+    def fail_write(self, stream, **kwargs):
+        stream.write(b"<incomplete")
+        raise OSError("write failed")
+
+    monkeypatch.setattr(ET.ElementTree, "write", fail_write)
+    with pytest.raises(OSError, match="write failed"):
+        supplemental.fetch_missing_sources({"18A00716": 1, "23A01847": 1}, tmp_path)
+
+    assert previous.read_bytes() == b"<previous/>"
+    assert list(previous.parent.iterdir()) == [previous]

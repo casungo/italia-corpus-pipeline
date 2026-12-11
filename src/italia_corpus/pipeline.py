@@ -13,7 +13,7 @@ import time
 from collections.abc import Callable
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import nullcontext
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from zipfile import BadZipFile, ZipFile, ZipInfo
 
@@ -29,7 +29,7 @@ from .config import (
 from .akn import AknFrontmatter
 from .converter import (
     UPSTREAM_TRUNCATION_ERROR, Candidate, ConversionError, ConversionReport, discover_candidate,
-    discover_candidates, render_candidates, select_canonical,
+    discover_candidates, render_candidates, select_canonical, worker_mp_context,
 )
 from .filename import collection_subdir_name, safe_repo_name
 from .git_ops import git, push_snapshot, rollback_snapshot, stage_snapshot
@@ -55,7 +55,7 @@ _MEMBER_ID = re.compile(r"^(\d{4}-\d{2}-\d{2})_([0-9A-Z]+)_")
 SMOKE_XML_PER_COLLECTION = 1_000
 CACHE_INVENTORY = "inventory.json"
 FINGERPRINTS_FILE = "fingerprints.json"
-DISCOVERY_CACHE_VERSION = 3
+DISCOVERY_CACHE_VERSION = 4
 MAX_RELEASE_ASSET_BYTES = 2 * 1024 * 1024 * 1024 - 1
 DISCOVERY_WORKERS = WORKER_PROCESSES
 _DISCOVERY_ARCHIVE: ZipFile | None = None
@@ -68,7 +68,7 @@ def _verify_zip(path: Path) -> tuple[str, int]:
     so decompressing everything here would only double the cost of cache hits.
     """
     with ZipFile(path) as archive:
-        members = list(safe_zip_members(archive))
+        members = safe_zip_members(archive)
         if not members:
             raise ValueError("ZIP archive has no files")
     return sha256_file(path), len(members)
@@ -97,9 +97,7 @@ def _write_cache_inventory(cache_root: Path, inventory: dict) -> None:
 
 def _cache_zip(cache: Path, source: Path, params: dict, digest: str, members: int) -> None:
     cache.parent.mkdir(parents=True, exist_ok=True)
-    temporary = cache.with_suffix(".tmp")
-    shutil.copy2(source, temporary)
-    temporary.replace(cache)
+    source.replace(cache)
     cache.with_suffix(cache.suffix + ".sha256").write_text(
         f"{digest}  {cache.name}\n", encoding="ascii"
     )
@@ -162,8 +160,6 @@ def _restore_cached_zip(cache: Path, destination: Path) -> bool:
             or entry.get("members") != members
         ):
             raise ValueError("cache checksum or inventory mismatch")
-        shutil.copy2(cache, destination)
-        return True
     except (OSError, BadZipFile, QualityGateError, ValueError):
         logger.warning("Discarding invalid cached ZIP %s", cache)
         cache.unlink(missing_ok=True)
@@ -171,6 +167,9 @@ def _restore_cached_zip(cache: Path, destination: Path) -> bool:
         inventory["archives"].pop(cache.name, None)
         _write_cache_inventory(cache.parent, inventory)
         return False
+    if cache != destination:
+        shutil.copy2(cache, destination)
+    return True
 
 
 def _download(params: dict, destination: Path, cache: Path | None = None) -> bool:
@@ -187,7 +186,7 @@ def _download(params: dict, destination: Path, cache: Path | None = None) -> boo
             f"{safe_repo_name(str(params.get('nome')))}-"
             f"{params.get('formatoRichiesta')}.zip.partial"
         )
-        if cache else destination
+        if cache else destination.with_suffix(destination.suffix + ".partial")
     )
     partial_metadata = partial.with_suffix(partial.suffix + ".json")
     partial.parent.mkdir(parents=True, exist_ok=True)
@@ -211,9 +210,13 @@ def _download(params: dict, destination: Path, cache: Path | None = None) -> boo
                     except (OSError, ValueError):
                         previous = {}
                     current_etag = response_headers.get("X-ETag") or response_headers.get("ETag")
+                    previous_etag = previous.get("etag")
                     if (
-                        previous.get("edition") != cache.name
-                        and (not current_etag or current_etag != previous.get("etag"))
+                        (previous_etag and current_etag and current_etag != previous_etag)
+                        or (
+                            previous.get("edition") != cache.name
+                            and (not current_etag or current_etag != previous_etag)
+                        )
                     ):
                         raise ValueError("partial download belongs to a different archive")
                     partial_metadata.write_text(json.dumps({
@@ -231,10 +234,12 @@ def _download(params: dict, destination: Path, cache: Path | None = None) -> boo
             if partial.stat().st_size == 0:
                 raise ValueError("empty download")
             digest, members = _verify_zip(partial)
-            shutil.copy2(partial, destination)
             if cache:
-                _cache_zip(cache, destination, params, digest, members)
-            partial.unlink(missing_ok=True)
+                _cache_zip(cache, partial, params, digest, members)
+                if cache != destination:
+                    shutil.copy2(cache, destination)
+            else:
+                partial.replace(destination)
             partial_metadata.unlink(missing_ok=True)
             logger.info(
                 "Download collection=%r format=%s cache_hit=false resumed=%s "
@@ -259,12 +264,11 @@ def _download(params: dict, destination: Path, cache: Path | None = None) -> boo
     )
 
 
-def _markdown_stats(markdown: str) -> tuple[list[str], int, int, int]:
-    anchors = re.findall(r'<a id="([^"]+)"', markdown)
+def _markdown_stats(markdown: str) -> tuple[int, int, int]:
     articles = len(re.findall(r'<a id="[^"]+" data-akn-name="article"', markdown))
     internal = len(re.findall(r"\]\((?!https://www\.normattiva\.it)[^)]+\)", markdown))
     external = len(re.findall(r"\]\(https://www\.normattiva\.it[^)]*\)", markdown))
-    return anchors, articles, internal, external
+    return articles, internal, external
 
 
 def _update_collection_counts(
@@ -278,7 +282,12 @@ def _update_collection_counts(
         counts["articles"] = sum(report.document_articles.get(path, 0) for path in paths)
 
 
-def _load_previous_manifest(clone: Path) -> dict | None:
+def _load_published_documents(source: Path) -> dict | None:
+    index = source / "urn-index.json"
+    return json.loads(index.read_text(encoding="utf-8"))["documents"] if index.is_file() else None
+
+
+def _load_previous_manifest(clone: Path, published: dict | None = None) -> dict | None:
     path = clone / "manifest.json"
     if not path.exists():
         return None
@@ -289,14 +298,16 @@ def _load_previous_manifest(clone: Path) -> dict | None:
     # Older fallback runs counted shared carried documents more than once.
     report = ConversionReport(collections=previous["by_collection"])
     for name in files:
-        _, articles, internal, external = _markdown_stats(
+        articles, internal, external = _markdown_stats(
             (clone / name).read_text(encoding="utf-8")
         )
         report.document_articles[name] = articles
         report.articles += articles
         report.internal_links += internal
         report.external_links += external
-    documents = json.loads((clone / "urn-index.json").read_text(encoding="utf-8"))["documents"]
+    documents = published if published is not None else _load_published_documents(clone)
+    if documents is None:
+        raise QualityGateError("cannot repair legacy counts without the published URN index")
     memberships = {
         data["name"]: set(data["urns"])
         for file in (clone / "collections").glob("*.json")
@@ -312,12 +323,15 @@ def _load_previous_manifest(clone: Path) -> dict | None:
     return previous
 
 
-def _discovery_cache_path(cache_root: Path, collection: dict) -> Path:
+def _discovery_cache_path(
+    cache_root: Path, collection: dict, source_format: str | None = None,
+) -> Path:
     params = collection_download_params(collection)
+    source_format = source_format or params["formatoRichiesta"]
     edition = str(collection.get("dataCreazione") or "unknown")
     name = safe_repo_name(params["nome"])
     return cache_root / "discovery" / (
-        f"{name}-{params['formatoRichiesta']}-{edition}-v{DISCOVERY_CACHE_VERSION}.json.gz"
+        f"{name}-{source_format}-{edition}-v{DISCOVERY_CACHE_VERSION}.json.gz"
     )
 
 
@@ -332,32 +346,44 @@ def _load_fingerprints(cache_root: Path) -> dict:
     return {"schema_version": 1, "collections": {}}
 
 
-def _collection_fingerprint(collection: dict) -> dict:
+def _collection_fingerprint(collection: dict, session: requests.Session | None = None) -> dict:
     """Probe the download endpoint with a one-byte range instead of pulling the package."""
     params = collection_download_params(collection)
-    response = requests.get(
+    get = session.get if session is not None else requests.get
+    with get(
         ENDPOINT_URL, params=params, headers=HEADERS | {"Range": "bytes=0-0"},
-        timeout=DOWNLOAD_TIMEOUT,
-    )
-    response.raise_for_status()
-    total = response.headers.get("Content-Range", "").rpartition("/")[2]
-    return {
-        "format": params["formatoRichiesta"],
-        "numero_atti": int(collection.get("numeroAtti") or 0),
-        "etag": response.headers.get("ETag") or response.headers.get("X-ETag") or "",
-        "length": int(total) if total.isdigit() else 0,
-    }
+        timeout=DOWNLOAD_TIMEOUT, stream=True,
+    ) as response:
+        response.raise_for_status()
+        content_range = (
+            re.fullmatch(r"bytes 0-0/([0-9]+)", response.headers.get("Content-Range", ""))
+            if response.status_code == 206 else None
+        )
+        return {
+            "format": params["formatoRichiesta"],
+            "numero_atti": int(collection.get("numeroAtti") or 0),
+            "etag": response.headers.get("ETag") or response.headers.get("X-ETag") or "",
+            "length": int(content_range[1]) if content_range else 0,
+        }
+
+
+def _probe_upstream(
+    collections: list[dict], session: requests.Session | None = None,
+) -> dict:
+    with nullcontext(session) if session is not None else requests.Session() as client:
+        return {
+            collection_download_params(c)["nome"]: _collection_fingerprint(c, client)
+            for c in collections
+        }
 
 
 def store_upstream_fingerprints(
     cache_root: Path, collections: list[dict], fingerprints_by_name: dict | None = None,
+    *, session: requests.Session | None = None,
 ) -> None:
     """Record the upstream packages a successful snapshot was built from."""
     if fingerprints_by_name is None:
-        fingerprints_by_name = {
-            collection_download_params(c)["nome"]: _collection_fingerprint(c)
-            for c in collections
-        }
+        fingerprints_by_name = _probe_upstream(collections, session)
     fingerprints = {"schema_version": 1, "collections": fingerprints_by_name}
     path = cache_root / FINGERPRINTS_FILE
     temporary = path.with_suffix(".tmp")
@@ -369,7 +395,9 @@ def store_upstream_fingerprints(
     logger.info("Stored upstream fingerprints for %d collections", len(fingerprints_by_name))
 
 
-def upstream_collections_are_cached(cache_root: Path) -> bool:
+def upstream_collections_are_cached(
+    cache_root: Path, *, session: requests.Session | None = None,
+) -> bool:
     """Return false when upstream metadata needs a full, validated snapshot."""
     collections = merge_collections_by_name(fetch_predefined_collections())
     stored = _load_fingerprints(cache_root)["collections"]
@@ -377,25 +405,36 @@ def upstream_collections_are_cached(cache_root: Path) -> bool:
     if not names or names != stored.keys():
         logger.info("Upstream check requires a full snapshot: collection fingerprints missing or changed")
         return False
-    for collection in collections:
-        params = collection_download_params(collection)
-        fingerprint = _collection_fingerprint(collection)
-        if (
-            not fingerprint.get("etag") or not fingerprint.get("length")
-            or stored.get(params["nome"]) != fingerprint
-        ):
-            logger.info(
-                "Upstream check: %s changed (stored %s, current %s)",
-                params["nome"], stored.get(params["nome"]), fingerprint,
-            )
-            return False
+    with nullcontext(session) if session is not None else requests.Session() as client:
+        for collection in collections:
+            params = collection_download_params(collection)
+            fingerprint = _collection_fingerprint(collection, client)
+            if (
+                not fingerprint.get("etag") or not fingerprint.get("length")
+                or stored.get(params["nome"]) != fingerprint
+            ):
+                logger.info(
+                    "Upstream check: %s changed (stored %s, current %s)",
+                    params["nome"], stored.get(params["nome"]), fingerprint,
+                )
+                return False
     logger.info("Upstream check: %d collections unchanged", len(collections))
     return True
 
 
-def _cache_discovery(path: Path, candidates: list[Candidate], report: ConversionReport) -> None:
+@dataclass
+class _DiscoveryCheckpoint:
+    candidates: list[Candidate]
+    report: ConversionReport
+    archive_sha256: str
+    source_format: str
+
+
+def _cache_discovery(path: Path, checkpoint: _DiscoveryCheckpoint) -> None:
     payload = {
         "version": DISCOVERY_CACHE_VERSION,
+        "archive_sha256": checkpoint.archive_sha256,
+        "source_format": checkpoint.source_format,
         "candidates": [{
             "collection": candidate.collection,
             "source_format": candidate.source_format,
@@ -406,8 +445,8 @@ def _cache_discovery(path: Path, candidates: list[Candidate], report: Conversion
             "xml_path": candidate.xml_path.as_posix(),
             "archive_name": candidate.archive_name,
             "member_name": candidate.member_name,
-        } for candidate in candidates],
-        "report": report.to_dict(),
+        } for candidate in checkpoint.candidates],
+        "report": checkpoint.report.to_dict(),
     }
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(".tmp")
@@ -416,7 +455,7 @@ def _cache_discovery(path: Path, candidates: list[Candidate], report: Conversion
     temporary.replace(path)
 
 
-def _restore_discovery(path: Path) -> tuple[list[Candidate], ConversionReport] | None:
+def _restore_discovery(path: Path) -> _DiscoveryCheckpoint | None:
     if not path.is_file():
         return None
     try:
@@ -424,6 +463,10 @@ def _restore_discovery(path: Path) -> tuple[list[Candidate], ConversionReport] |
             payload = json.load(stream)
         if payload.get("version") != DISCOVERY_CACHE_VERSION:
             return None
+        archive_sha256 = payload["archive_sha256"]
+        source_format = payload["source_format"]
+        if not re.fullmatch(r"[a-f0-9]{64}", archive_sha256) or source_format not in {"V", "O", "M"}:
+            raise ValueError("invalid archive identity in discovery cache")
         report_data = payload["report"]
         report = ConversionReport(
             xml_received=int(report_data["xml_received"]),
@@ -438,41 +481,39 @@ def _restore_discovery(path: Path) -> tuple[list[Candidate], ConversionReport] |
             item["source"], item.get("path_suffix", ""), item.get("archive_name"),
             item.get("member_name"),
         ) for item in payload["candidates"]]
-        return candidates, report
-    except (OSError, ValueError, KeyError, TypeError):
+        return _DiscoveryCheckpoint(candidates, report, archive_sha256, source_format)
+    except (OSError, EOFError, ValueError, KeyError, TypeError, AttributeError):
         logger.warning("Discarding invalid discovery cache %s", path)
         path.unlink(missing_ok=True)
         return None
 
 
 def _restore_discovery_sources(
-    collection: dict,
-    candidates: list[Candidate],
-    destination: Path,
-    cache_root: Path,
-) -> set[str] | None:
-    """Restore and validate the ZIP archive referenced by a discovery checkpoint."""
-    archive_candidates = [candidate for candidate in candidates if candidate.archive_name is not None]
-    if not archive_candidates:
-        return set()
-    archive_names = {candidate.archive_name for candidate in archive_candidates}
-    formats = {candidate.source_format for candidate in archive_candidates}
-    if len(archive_names) != 1 or len(formats) != 1:
-        return None
-    params = collection_download_params(collection) | {"formatoRichiesta": formats.pop()}
-    archive_name = archive_names.pop()
-    if archive_name != _archive_cache_name(collection, params):
-        return None
-    _download(params, destination, cache_root / archive_name)
+    archive_path: Path, checkpoint: _DiscoveryCheckpoint, source_format: str,
+    archive_sha256: str | None = None,
+) -> bool:
+    """Check that the ZIP and recovered files still back discovery."""
+    if checkpoint.source_format != source_format:
+        return False
     try:
-        with ZipFile(destination) as archive:
-            for candidate in archive_candidates:
-                if candidate.member_name is None:
-                    return None
-                archive.getinfo(candidate.member_name)
-    except (BadZipFile, KeyError):
-        return None
-    return {archive_name}
+        if checkpoint.archive_sha256 != (archive_sha256 or sha256_file(archive_path)):
+            return False
+        with ZipFile(archive_path) as archive:
+            for candidate in checkpoint.candidates:
+                if candidate.archive_name is None:
+                    if not candidate.xml_path.is_file():
+                        return False
+                else:
+                    if (
+                        candidate.archive_name != archive_path.name
+                        or candidate.source_format != source_format
+                        or candidate.member_name is None
+                    ):
+                        return False
+                    archive.getinfo(candidate.member_name)
+    except (OSError, BadZipFile, KeyError):
+        return False
+    return True
 
 
 def _release_assets(artifacts: list[Path]) -> list[Path]:
@@ -503,7 +544,9 @@ def _release_assets(artifacts: list[Path]) -> list[Path]:
     return assets
 
 
-def _download_collection(collection: dict, destination: Path, cache_root: Path) -> tuple[dict, bool]:
+def _download_collection(
+    collection: dict, destination: Path | None, cache_root: Path,
+) -> tuple[dict, bool]:
     params = collection_download_params(collection)
     preferred = params["formatoRichiesta"]
     available = collection.get("formatiDisponibili") or [preferred]
@@ -516,7 +559,8 @@ def _download_collection(collection: dict, destination: Path, cache_root: Path) 
         attempt = params | {"formatoRichiesta": source_format}
         cache_name = _archive_cache_name(collection, attempt)
         try:
-            cache_hit = _download(attempt, destination, cache_root / cache_name)
+            cache = cache_root / cache_name
+            cache_hit = _download(attempt, destination if destination is not None else cache, cache)
             if source_format != preferred:
                 logger.warning(
                     "Using %s instead of unavailable preferred format %s for %r",
@@ -530,7 +574,7 @@ def _download_collection(collection: dict, destination: Path, cache_root: Path) 
 
 def _download_collection_for_run(
     collection: dict,
-    destination: Path,
+    destination: Path | None,
     cache_root: Path,
     *,
     smoke_test: bool,
@@ -649,11 +693,12 @@ def _stage_release(repo, tag: str, artifacts: list[Path]):
 
 def _detect_collection_fallbacks(
     memberships: dict[str, set[str]], previous: dict, source_dir: Path,
+    published: dict | None = None,
 ) -> tuple[list[str], dict[str, int]]:
     """Compare complete source memberships, before canonical deduplication."""
     per_collection = {name: len(urns) for name, urns in memberships.items()}
-    index = source_dir / "urn-index.json"
-    published = json.loads(index.read_text(encoding="utf-8"))["documents"] if index.exists() else None
+    if published is None:
+        published = _load_published_documents(source_dir)
     fallbacks = []
     for collection, counts in previous.get("by_collection", {}).items():
         prior = int(counts.get("converted", 0))
@@ -680,9 +725,8 @@ def _carry_document(
     target = snapshot / path
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(markdown, encoding="utf-8", newline="\n")
-    anchors, articles, internal, external = _markdown_stats(markdown)
+    articles, internal, external = _markdown_stats(markdown)
     report.hashes[path] = hashlib.sha256(markdown.encode()).hexdigest()
-    report.document_anchors[path] = anchors
     report.document_articles[path] = articles
     report.document_urns[path] = urn
     report.document_links[path] = (internal, external, 0)
@@ -699,11 +743,12 @@ def _carry_document(
 def _preserve_regressed_documents(
     source_dir: Path, snapshot: Path, candidates: list[Candidate], report: ConversionReport,
     carried_index: dict[str, str], *, rendered: bool, previous: dict | None = None,
+    published: dict | None = None,
 ) -> tuple[list[Candidate], list[dict]]:
-    index = source_dir / "urn-index.json"
-    if not index.is_file():
+    if published is None:
+        published = _load_published_documents(source_dir)
+    if not published:
         return candidates, []
-    published = json.loads(index.read_text(encoding="utf-8"))["documents"]
     paths = {candidate.repo_path: candidate.metadata.urn for candidate in candidates}
     cached_counts = (previous or {}).get("document_articles")
     article_counts = cached_counts if isinstance(cached_counts, dict) else {}
@@ -719,7 +764,7 @@ def _preserve_regressed_documents(
         old_path = entry["path"]
         old_articles = article_counts.get(old_path)
         if rendered and (type(old_articles) is not int or old_articles < 0):
-            old_articles = _markdown_stats((source_dir / old_path).read_text(encoding="utf-8"))[1]
+            old_articles = _markdown_stats((source_dir / old_path).read_text(encoding="utf-8"))[0]
         reason = ""
         if path != old_path:
             reason = "published path changed"
@@ -736,9 +781,7 @@ def _preserve_regressed_documents(
             report.external_links -= external
             report.unresolved_links -= unresolved
             report.articles -= report.document_articles.pop(path)
-            report.document_anchors.pop(path, None)
             report.document_urns.pop(path, None)
-            report.article_intervals.pop(path, None)
             del report.hashes[path]
             report.converted -= 1
             report.urns -= 1
@@ -764,15 +807,16 @@ def _carry_previous_collection(
     carried_index: dict[str, str],
     memberships: dict[str, set[str]],
     skip_urns: set[str],
+    published: dict | None = None,
 ) -> dict:
     """Freeze a regressed collection at its published content and account for it in the report."""
     slug = "-".join(collection.casefold().split())
     membership = json.loads(
         (source_dir / "collections" / f"{slug}.json").read_text(encoding="utf-8")
     )["urns"]
-    documents = json.loads(
-        (source_dir / "urn-index.json").read_text(encoding="utf-8")
-    )["documents"]
+    documents = published if published is not None else _load_published_documents(source_dir)
+    if documents is None:
+        raise QualityGateError(f"Cannot carry {collection} without the published URN index")
     carried = {"collection": collection, "acts": 0, "internal_links": 0, "external_links": 0}
     carried_internal = 0
     carried_external = 0
@@ -844,10 +888,7 @@ def extract_and_push(
     if not dry_run and not using_github and not GIT_TARGET_URL:
         raise RuntimeError("GIT_TARGET_URL is required when PUBLISH_TARGET=git")
     # A package changed during the run must still trigger the next check.
-    run_fingerprints = None if dry_run else {
-        collection_download_params(c)["nome"]: _collection_fingerprint(c)
-        for c in collections
-    }
+    run_fingerprints = None if dry_run else _probe_upstream(collections)
     repo = get_or_create_repo(gh, TARGET_REPO_NAME) if using_github and gh else None
     branch = (repo.default_branch or "main") if repo else GIT_TARGET_BRANCH
     clone_url = f"https://github.com/{repo.full_name}.git" if repo else GIT_TARGET_URL
@@ -860,6 +901,7 @@ def extract_and_push(
     with workspace as temporary:
         root = Path(temporary)
         active_archives: set[str] = set()
+        active_discovery: set[str] = set()
         clone = root / "repo"
         if not dry_run:
             git(
@@ -869,7 +911,9 @@ def extract_and_push(
             )
             git(["config", "user.email", str(GIT_AUTHOR_EMAIL)], str(clone))
             git(["config", "user.name", str(GIT_AUTHOR_NAME)], str(clone))
-        previous = _load_previous_manifest(baseline or clone)
+        source_dir = baseline or clone
+        published = _load_published_documents(source_dir)
+        previous = _load_previous_manifest(source_dir, published)
         spool = root / "spool"
         spool.mkdir()
         candidates_by_urn: dict[str, Candidate] = {}
@@ -906,45 +950,45 @@ def extract_and_push(
                 number, len(collections), name,
                 ",".join(collection.get("formatiDisponibili") or []),
             )
-            discovery_cache = _discovery_cache_path(cache_root, collection)
-            if cached_discovery := _restore_discovery(discovery_cache):
-                cached_candidates, cached_report = cached_discovery
-                archive = root / f"{safe_repo_name(name)}.zip"
-                active = _restore_discovery_sources(
-                    collection, cached_candidates, archive, cache_root
-                )
-                archive.unlink(missing_ok=True)
-                if active is not None:
-                    active_archives.update(active)
-                    _merge_discovery_report(report, cached_report)
-                    retain(cached_candidates)
-                    collections_downloaded += 1
-                    logger.info(
-                        "Collection %d/%d done name=%r discovery_cache_hit=true candidates=%d",
-                        number, len(collections), name, len(cached_candidates),
-                    )
-                    continue
-                logger.warning("Discarding incoherent discovery cache %s", discovery_cache)
-                discovery_cache.unlink(missing_ok=True)
-            archive = root / f"{safe_repo_name(name)}.zip"
             download = _download_collection_for_run(
-                collection, archive, cache_root, smoke_test=smoke_test
+                collection, None, cache_root, smoke_test=smoke_test
             )
             if download is None:
                 continue
             params, cache_hit = download
+            source_format = params["formatoRichiesta"]
             preferred = collection_download_params(collection)["formatoRichiesta"]
-            if not dry_run and params["formatoRichiesta"] != preferred:
-                selected = params["formatoRichiesta"]
+            if run_fingerprints is not None and source_format != preferred:
+                run_fingerprints.pop(name, None)
                 send_alert(
                     "collection_format_fallback", "warning", f"Italia Corpus fallback: {name}",
-                    f"Using source format {selected} because {preferred} was unavailable.",
+                    f"Using source format {source_format} because {preferred} was unavailable.",
                     details={"collection": name, "preferred_format": preferred,
-                             "selected_format": selected},
+                             "selected_format": source_format},
                 )
             archive_name = _archive_cache_name(collection, params)
+            archive = cache_root / archive_name
             active_archives.add(archive_name)
             collections_downloaded += 1
+            # _download validates the archive against the inventory on every cache hit.
+            archive_sha256 = _load_cache_inventory(cache_root)["archives"][archive_name]["sha256"]
+            discovery_cache = _discovery_cache_path(cache_root, collection, source_format)
+            if not smoke_test:
+                active_discovery.add(discovery_cache.name)
+                cached_discovery = _restore_discovery(discovery_cache)
+                if cached_discovery is not None:
+                    if _restore_discovery_sources(
+                        archive, cached_discovery, source_format, archive_sha256
+                    ):
+                        _merge_discovery_report(report, cached_discovery.report)
+                        retain(cached_discovery.candidates)
+                        logger.info(
+                            "Collection %d/%d done name=%r discovery_cache_hit=true candidates=%d",
+                            number, len(collections), name, len(cached_discovery.candidates),
+                        )
+                        continue
+                    logger.warning("Discarding incoherent discovery cache %s", discovery_cache)
+                    discovery_cache.unlink(missing_ok=True)
             pending_truncations: list[tuple[ZipInfo, ConversionReport]] = []
 
             def reject(
@@ -980,10 +1024,11 @@ def extract_and_push(
             next_progress = progress_step
             with ProcessPoolExecutor(
                 max_workers=DISCOVERY_WORKERS,
+                mp_context=worker_mp_context(allow_fork=True),
                 initializer=_open_discovery_archive,
                 initargs=(archive,),
             ) as discovery_pool:
-                batch_size = max(DISCOVERY_WORKERS * 4, 1)
+                batch_size = max(DISCOVERY_WORKERS * 32, 64)
                 for offset in range(0, xml_seen, batch_size):
                     batch = members[offset:offset + batch_size]
                     payloads = [
@@ -1027,9 +1072,9 @@ def extract_and_push(
                             name,
                             member.filename,
                             str(collection.get("dataCreazione") or ""),
-                            cache_root / "recovery" / (
+                            (root if smoke_test else cache_root) / "recovery" / (
                                 hashlib.sha256(
-                                    f"{name}\0{member.filename}\0{collection.get('dataCreazione') or ''}".encode()
+                                    f"{name}\0{archive_sha256}\0{member.filename}".encode()
                                 ).hexdigest()
                                 + ".xml"
                             ),
@@ -1063,8 +1108,10 @@ def extract_and_push(
                     "Recovered %d/%d truncated payloads from direct AKN export for %r",
                     recovered_count, len(pending_truncations), name,
                 )
-            _cache_discovery(discovery_cache, collection_candidates, collection_report)
-            archive.unlink()
+            if not smoke_test:
+                _cache_discovery(discovery_cache, _DiscoveryCheckpoint(
+                    collection_candidates, collection_report, archive_sha256, source_format
+                ))
             logger.info(
                 "Collection %d/%d done name=%r format=%s cache_hit=%s xml=%d elapsed=%.2fs",
                 number, len(collections), name, params["formatoRichiesta"],
@@ -1088,7 +1135,7 @@ def extract_and_push(
         per_collection_urns: dict[str, int] = {}
         if previous is not None:
             fallback_collections, per_collection_urns = _detect_collection_fallbacks(
-                memberships, previous, baseline or clone
+                memberships, previous, source_dir, published
             )
             candidates_by_urn = {
                 urn: candidate for urn, candidate in candidates_by_urn.items()
@@ -1097,8 +1144,9 @@ def extract_and_push(
             for name in fallback_collections:
                 memberships[name] = set()
                 info = _carry_previous_collection(
-                    baseline or clone, name, root / "snapshot", report,
+                    source_dir, name, root / "snapshot", report,
                     carried_index, memberships, set(candidates_by_urn) | set(carried_index),
+                    published,
                 )
                 fallbacks.append(info)
                 logger.error(
@@ -1114,17 +1162,14 @@ def extract_and_push(
                         details=info | {"upstream_acts": per_collection_urns.get(name, 0)},
                     )
         duplicates = report.duplicates
-        published_index = (baseline or clone) / "urn-index.json"
-        existing_paths = {
-            urn: value["path"] for urn, value in
-            json.loads(published_index.read_text(encoding="utf-8")).get("documents", {}).items()
-        } if published_index.is_file() else {}
+        existing_paths = {urn: entry["path"] for urn, entry in (published or {}).items()}
         canonical = select_canonical(list(candidates_by_urn.values()), report, existing_paths)
         report.duplicates = duplicates
         snapshot = root / "snapshot"
         if previous is not None:
             canonical, path_fallbacks = _preserve_regressed_documents(
-                baseline or clone, snapshot, canonical, report, carried_index, rendered=False, previous=previous
+                source_dir, snapshot, canonical, report, carried_index,
+                rendered=False, previous=previous, published=published,
             )
             fallbacks.extend(path_fallbacks)
         render_candidates(
@@ -1132,7 +1177,8 @@ def extract_and_push(
         )
         if previous is not None:
             canonical, document_fallbacks = _preserve_regressed_documents(
-                baseline or clone, snapshot, canonical, report, carried_index, rendered=True, previous=previous
+                source_dir, snapshot, canonical, report, carried_index,
+                rendered=True, previous=previous, published=published,
             )
             fallbacks.extend(document_fallbacks)
         _update_collection_counts(
@@ -1142,7 +1188,7 @@ def extract_and_push(
         requirements = Path(__file__).parents[2] / "coverage-requirements.json"
         # prima la coerenza del report: un render error reale non deve essere sepolto dal gate di copertura.
         validate_report(report, previous, Path(__file__).parents[2] / "quality-exceptions.json")
-        known_gaps = [] if smoke_test else validate_required_coverage(report, requirements)
+        known_gaps = [] if smoke_test else validate_required_coverage(report, requirements, snapshot)
         manifest = write_indexes(
             snapshot,
             canonical,
@@ -1179,29 +1225,40 @@ def extract_and_push(
             manifest["gazzetta"] = {**previous["gazzetta"], "refreshed": False}
             write_json(snapshot / "manifest.json", manifest)
         write_delta(previous, manifest, snapshot)
-        artifacts = build_artifacts(snapshot, root / "artifacts")
         if dry_run:
+            build_artifacts(snapshot, root / "artifacts")
             shutil.rmtree(root / "sources", ignore_errors=True)
             for archive in root.glob("*.zip"):
                 archive.unlink()
             logger.info("Dry-run output: %s", root)
             return root
-        legacy_dirs = [collection_subdir_name(c["nomeCollezione"]) for c in collections]
-        legacy_archive = build_legacy_archive(clone, legacy_dirs, root / "artifacts")
-        if legacy_archive:
-            artifacts.append(legacy_archive)
+        legacy_dirs = sorted({collection_subdir_name(c["nomeCollezione"]) for c in collections})
+        legacy_root = root / "legacy"
+        if using_github:
+            for name in legacy_dirs:
+                if (clone / name).is_dir():
+                    legacy_root.mkdir(exist_ok=True)
+                    (clone / name).replace(legacy_root / name)
         staged = stage_snapshot(snapshot, clone, legacy_dirs)
         if staged:
             tag, previous_sha = staged
             if using_github:
                 assert repo is not None
+                artifacts = build_artifacts(snapshot, root / "artifacts")
+                if legacy_archive := build_legacy_archive(legacy_root, legacy_dirs, root / "artifacts"):
+                    artifacts.append(legacy_archive)
                 release = _stage_release(repo, tag, _release_assets(artifacts))
+                pushed = False
                 try:
                     push_snapshot(clone, branch, tag)
+                    pushed = True
                     release.update_release(name=tag, message="Validated Italia Corpus snapshot", draft=False)
                 except Exception:
-                    rollback_snapshot(clone, branch, tag, previous_sha)
-                    release.delete_release()
+                    try:
+                        if pushed:
+                            rollback_snapshot(clone, branch, tag, previous_sha)
+                    finally:
+                        release.delete_release()
                     raise
             else:
                 push_snapshot(
@@ -1211,7 +1268,7 @@ def extract_and_push(
         _prune_download_cache(
             cache_root,
             active_archives,
-            {_discovery_cache_path(cache_root, collection).name for collection in collections},
+            active_discovery,
         )
         store_upstream_fingerprints(cache_root, collections, run_fingerprints)
         logger.info("Published %s acts from %s XML files", report.converted, report.xml_received)

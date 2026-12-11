@@ -12,6 +12,7 @@ from .refs import RefContext, resolve_ref
 AKN_NS = "http://docs.oasis-open.org/legaldocml/ns/akn/3.0"
 ELI_NS = "http://data.europa.eu/eli/ontology#"
 NS = {"akn": AKN_NS, "eli": ELI_NS}
+_DOCUMENT_TAGS = {f"{{{AKN_NS}}}act", f"{{{AKN_NS}}}doc"}
 _ATTACHED_ARTICLE = re.compile(r"^(?P<title>.+)-art\.\s*(?P<number>.+)$", re.IGNORECASE)
 
 
@@ -55,10 +56,10 @@ def _local(tag: str) -> str:
 
 def attached_article(el: ET.Element) -> tuple[str, str] | None:
     """Return the anchor and label for Normattiva's one-doc-per-article layout."""
-    if _local(el.tag) != "doc" or el.find(f".//{{{AKN_NS}}}article") is not None:
+    if _local(el.tag) != "doc":
         return None
     match = _ATTACHED_ARTICLE.match(el.get("name", ""))
-    if not match:
+    if not match or el.find(f".//{{{AKN_NS}}}article") is not None:
         return None
     title, number = match.group("title", "number")
     anchor = f"art-{_slug(number)}"
@@ -78,35 +79,44 @@ def _text(el: ET.Element | None) -> str | None:
     return " ".join(text.split()) if text else None
 
 
-def _find_one(root: ET.Element, path: str) -> ET.Element | None:
-    return root.find(path, NS)
+def _find_one(root: ET.Element | None, path: str) -> ET.Element | None:
+    return root.find(path, NS) if root is not None else None
 
 
-def _event_date(root: ET.Element, event_type: str) -> str | None:
-    event = _find_one(
-        root, f".//akn:meta/akn:lifecycle//akn:eventRef[@type='{event_type}']"
-    )
+def _event_date(meta: ET.Element | None, event_type: str) -> str | None:
+    event = _find_one(meta, f"akn:lifecycle//akn:eventRef[@type='{event_type}']")
     return event.get("date") if event is not None else None
 
 
 def extract_frontmatter(root: ET.Element, source_format: str = "V") -> AknFrontmatter:
-    tipo = _text(_find_one(root, ".//akn:preface//akn:docType"))
-    numero = _text(_find_one(root, ".//akn:preface//akn:docNumber"))
-    doc_date = _find_one(root, ".//akn:preface//akn:docDate")
+    document = root
+    if root.tag == f"{{{AKN_NS}}}akomaNtoso":
+        document = next(
+            (child for child in root if child.tag in _DOCUMENT_TAGS),
+            root,
+        )
+    meta = _find_one(document, "akn:meta")
+    if meta is None:
+        meta = _find_one(root, ".//akn:meta")
+    preface = _find_one(document, "akn:preface")
+    if preface is None:
+        preface = _find_one(root, ".//akn:preface")
+
+    tipo = _text(_find_one(preface, ".//akn:docType"))
+    numero = _text(_find_one(preface, ".//akn:docNumber"))
+    doc_date = _find_one(preface, ".//akn:docDate")
     data = _iso_date(doc_date.get("date")) if doc_date is not None else None
-    titolo = _text(_find_one(root, ".//akn:preface//akn:docTitle"))
-    urn_el = _find_one(
-        root, ".//akn:meta/akn:identification//akn:FRBRalias[@name='urn:nir']"
-    )
+    titolo = _text(_find_one(preface, ".//akn:docTitle"))
+    identification = _find_one(meta, "akn:identification")
+    proprietary = _find_one(meta, "akn:proprietary")
+    urn_el = _find_one(identification, ".//akn:FRBRalias[@name='urn:nir']")
     urn = urn_el.get("value") if urn_el is not None else None
-    codice_redazionale = _text(
-        _find_one(root, ".//akn:meta/akn:proprietary//eli:id_local")
-    )
-    entrata = _event_date(root, "entryIntoForce")
-    abrogazione = _event_date(root, "repeal")
-    versione_el = _find_one(root, ".//akn:meta/akn:identification/akn:FRBRExpression/akn:FRBRdate")
+    codice_redazionale = _text(_find_one(proprietary, ".//eli:id_local"))
+    entrata = _event_date(meta, "entryIntoForce")
+    abrogazione = _event_date(meta, "repeal")
+    versione_el = _find_one(identification, "akn:FRBRExpression/akn:FRBRdate")
     if versione_el is None:
-        versione_el = _find_one(root, ".//akn:meta/akn:identification/akn:FRBRexpression/akn:FRBRdate")
+        versione_el = _find_one(identification, "akn:FRBRexpression/akn:FRBRdate")
     versione = _iso_date(versione_el.get("date")) if versione_el is not None else None
     reference_date = versione
     if abrogazione and reference_date and abrogazione <= reference_date:
@@ -121,9 +131,9 @@ def extract_frontmatter(root: ET.Element, source_format: str = "V") -> AknFrontm
         source_format.upper(), "ignoto"
     )
     def eli_value(name: str) -> str | None:
-        return _text(_find_one(root, f".//akn:meta/akn:proprietary//eli:{name}"))
+        return _text(_find_one(proprietary, f".//eli:{name}"))
 
-    publication = _find_one(root, ".//akn:meta/akn:publication")
+    publication = _find_one(meta, "akn:publication")
     return AknFrontmatter(
         tipo, numero, data, titolo, urn, codice_redazionale, stato, versione,
         entrata, abrogazione, fonte,

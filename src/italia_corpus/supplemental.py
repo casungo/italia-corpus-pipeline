@@ -7,8 +7,11 @@ import re
 import xml.etree.ElementTree as ET
 from datetime import date, datetime, timezone
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from html.parser import HTMLParser
 from pathlib import Path
+from tempfile import NamedTemporaryFile
+from threading import Lock, local
 
 import requests
 
@@ -111,9 +114,11 @@ def _fetch_normattiva(source: dict[str, str]) -> ET.Element:
         from .converter import _source_xml_text
         from .akn import count_akn_articles, extract_frontmatter
 
-        raw = _fetch_direct_akn(requests.Session(),
-                                f"{source['publication_date']}_{source['code']}_V.xml",
-                                date.today().isoformat())
+        with requests.Session() as session:
+            raw = _fetch_direct_akn(
+                session, f"{source['publication_date']}_{source['code']}_V.xml",
+                date.today().isoformat(),
+            )
         root = ET.fromstring(_source_xml_text(raw))
         fm = extract_frontmatter(root, "V")
         if fm.urn != source["urn"] or fm.codice_redazionale != source["code"] or count_akn_articles(root) < 139:
@@ -125,16 +130,17 @@ def _fetch_normattiva(source: dict[str, str]) -> ET.Element:
             )
             ET.SubElement(proprietary, f"{{{ELI_NS}}}date_acquired").text = datetime.now(timezone.utc).isoformat()
         return root
-    session = requests.Session()
-    detail = session.get(
-        f"{NORMATTIVA}/atto/caricaDettaglioAtto",
-        params={
-            "atto.dataPubblicazioneGazzetta": source["publication_date"],
-            "atto.codiceRedazionale": source["code"],
-        },
-        timeout=(30, 120),
-    )
-    detail.raise_for_status()
+    with requests.Session() as session:
+        detail = session.get(
+            f"{NORMATTIVA}/atto/caricaDettaglioAtto",
+            params={
+                "atto.dataPubblicazioneGazzetta": source["publication_date"],
+                "atto.codiceRedazionale": source["code"],
+            },
+            timeout=(30, 120),
+        )
+        detail.raise_for_status()
+        cookies = session.cookies.get_dict()
     matches = re.findall(
         r"showArticle\('([^']+)'[^>]*class=\"numero_articolo\"[^>]*>([^<]+)", detail.text
     )
@@ -142,13 +148,18 @@ def _fetch_normattiva(source: dict[str, str]) -> ET.Element:
     if not unique:
         raise RuntimeError(f"no current articles found for {source['code']}")
 
-    cookies = session.cookies.get_dict()
+    worker = local()
+    session_lock = Lock()
+
+    def init_worker() -> None:
+        with session_lock:
+            worker.session = sessions.enter_context(requests.Session())
+        worker.session.cookies.update(cookies)
 
     def fetch(item: tuple[str, str]) -> tuple[str, str]:
         path, number = item
-        response = requests.get(
-            NORMATTIVA + path, headers={"X-Requested-With": "XMLHttpRequest"},
-            cookies=cookies, timeout=(30, 120)
+        response = worker.session.get(
+            NORMATTIVA + path, headers={"X-Requested-With": "XMLHttpRequest"}, timeout=(30, 120),
         )
         response.raise_for_status()
         parser = _BodyParser()
@@ -158,7 +169,10 @@ def _fetch_normattiva(source: dict[str, str]) -> ET.Element:
             raise RuntimeError(f"empty article {number} for {source['code']}")
         return number, text
 
-    with ThreadPoolExecutor(max_workers=6) as executor:
+    with (
+        ExitStack() as sessions,
+        ThreadPoolExecutor(max_workers=6, initializer=init_worker) as executor,
+    ):
         articles = list(executor.map(fetch, unique))
     return _akn_document({**source, "url": detail.url,
                           "acquired_at": datetime.now(timezone.utc).isoformat()}, articles)
@@ -225,7 +239,14 @@ def fetch_missing_sources(
         articles = sum(1 for _ in root.iter() if _.tag.endswith("}article"))
         logger.info("Supplemental %s: %d articles fetched", code, articles)
         target = originale if code in {"18A00716", "23A01847"} else vigente
-        ET.ElementTree(root).write(target / f"{code}.xml", encoding="utf-8", xml_declaration=True)
+        with NamedTemporaryFile(dir=target, suffix=".tmp", delete=False) as stream:
+            temporary = Path(stream.name)
+            try:
+                ET.ElementTree(root).write(stream, encoding="utf-8", xml_declaration=True)
+                stream.close()
+                temporary.replace(target / f"{code}.xml")
+            finally:
+                temporary.unlink(missing_ok=True)
     output = []
     if any(vigente.iterdir()):
         output.append(("Fonti supplementari Normattiva", "V", vigente))

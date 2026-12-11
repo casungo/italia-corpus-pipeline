@@ -570,17 +570,19 @@ def test_discovery_cache_stores_references_without_xml_bodies(tmp_path: Path) ->
     cache = pipeline._discovery_cache_path(tmp_path, {
         "nomeCollezione": "Codici", "formatoCollezione": "V", "dataCreazione": "2026-08-28",
     })
-    pipeline._cache_discovery(cache, [candidate], report)
+    pipeline._cache_discovery(cache, pipeline._DiscoveryCheckpoint([candidate], report, "a" * 64, "V"))
 
     restored = pipeline._restore_discovery(cache)
 
     assert restored is not None
-    candidates, restored_report = restored
-    assert candidates == [candidate]
-    assert restored_report.xml_received == 1
-    assert restored_report.collections == {"Codici": {"xml_received": 1}}
+    assert restored.candidates == [candidate]
+    assert restored.report.xml_received == 1
+    assert restored.report.collections == {"Codici": {"xml_received": 1}}
     with gzip.open(cache, "rt", encoding="utf-8") as stream:
-        assert (FIXTURES / "codice_civile.xml").read_text(encoding="utf-8") not in stream.read()
+        payload = json.load(stream)
+    assert payload["archive_sha256"] == "a" * 64
+    assert payload["source_format"] == "V"
+    assert "content" not in payload["candidates"][0]
 
 
 def test_renderer_reads_a_candidate_from_its_cached_zip(tmp_path: Path) -> None:
@@ -602,75 +604,153 @@ def test_renderer_reads_a_candidate_from_its_cached_zip(tmp_path: Path) -> None:
     assert report.errors == []
 
 
+@pytest.fixture
+def collection_download(tmp_path: Path, monkeypatch):
+    collection = {
+        "nomeCollezione": "Codici", "formatoCollezione": "V",
+        "formatiDisponibili": ["O", "V"], "dataCreazione": "2026-08-28",
+    }
+    names = ("codice_civile.xml", "codice_penale.xml")
+    payload = io.BytesIO()
+    with zipfile.ZipFile(payload, "w") as archive:
+        for name in names:
+            archive.writestr(name, (FIXTURES / name).read_bytes())
+    calls = []
+    unavailable = set()
+
+    class Response:
+        status_code = 200
+        headers = {}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def raise_for_status(self):
+            pass
+
+        def iter_content(self, size):
+            yield payload.getvalue()
+
+    def get(*args, params, **kwargs):
+        calls.append(params["formatoRichiesta"])
+        if calls[-1] in unavailable:
+            raise pipeline.requests.ConnectionError("unavailable")
+        return Response()
+
+    monkeypatch.setattr(pipeline.requests, "get", get)
+    monkeypatch.setattr(pipeline, "DOWNLOAD_MAX_ATTEMPTS", 1)
+    monkeypatch.setattr(pipeline, "fetch_predefined_collections", lambda: [
+        collection, dict(collection, formatoCollezione="O"),
+    ])
+    monkeypatch.setattr(pipeline, "fetch_missing_sources", lambda *args: [])
+    monkeypatch.setattr(pipeline, "validate_required_coverage", lambda *args: [])
+    monkeypatch.setattr(pipeline, "build_artifacts", lambda *args: [])
+    monkeypatch.delenv("GAZZETTA_SERIES", raising=False)
+    return collection, calls, unavailable
+
+
 def test_discovery_cache_hit_restores_missing_zip_without_rediscovery(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch, collection_download,
 ) -> None:
-    collection = {
-        "nomeCollezione": "Codici", "formatoCollezione": "V", "dataCreazione": "2026-08-28",
-    }
+    collection, calls, _ = collection_download
+    cache = tmp_path / "cache"
+    work = tmp_path / "work"
+    pipeline.extract_and_push(str(work), None, dry_run=True, download_cache=cache)
+    archive = cache / pipeline._archive_cache_name(
+        collection, pipeline.collection_download_params(collection)
+    )
+    archive.unlink()
+    monkeypatch.setattr(
+        pipeline, "ProcessPoolExecutor", lambda **kwargs: pytest.fail("rediscovered matching ZIP")
+    )
+
+    pipeline.extract_and_push(str(work), None, dry_run=True, download_cache=cache)
+
+    assert calls == ["V", "V"]
+    assert archive.is_file()
+
+
+@pytest.mark.parametrize("changed", ["checksum", "member", "recovery", "format"])
+def test_discovery_cache_requires_matching_sources(tmp_path: Path, changed: str) -> None:
+    archive = tmp_path / "codici-V-2026-08-28.zip"
     report = ConversionReport()
     candidate = discover_candidate(
         "Codici", "V", "cached.xml", (FIXTURES / "codice_civile.xml").read_bytes(), report
     )
     assert candidate is not None
-    candidate = replace(
-        candidate,
-        content=None,
-        archive_name="codici-V-2026-08-28.zip",
-        member_name="cached.xml",
-    )
-    discovery_cache = pipeline._discovery_cache_path(tmp_path, collection)
-    pipeline._cache_discovery(discovery_cache, [candidate], report)
-    restored = pipeline._restore_discovery(discovery_cache)
-    assert restored is not None
-    candidates, _ = restored
-    downloads = []
+    recovery = tmp_path / "recovered.xml"
+    recovery.write_text(candidate.content or "", encoding="utf-8")
+    with zipfile.ZipFile(archive, "w") as zipped:
+        zipped.writestr("cached.xml", candidate.content or "")
+    digest = pipeline.sha256_file(archive)
+    checkpoint = pipeline._DiscoveryCheckpoint([
+        replace(candidate, content=None, archive_name=archive.name, member_name="cached.xml"),
+        replace(candidate, content=None, xml_path=recovery),
+    ], report, digest, "V")
 
-    def download(params, destination, cache):
-        downloads.append((params, cache))
-        with zipfile.ZipFile(destination, "w") as archive:
-            archive.writestr("cached.xml", (FIXTURES / "codice_civile.xml").read_bytes())
-        return False
-
-    monkeypatch.setattr(pipeline, "_download", download)
-
-    assert pipeline._restore_discovery_sources(collection, candidates, tmp_path / "run.zip", tmp_path) == {
-        "codici-V-2026-08-28.zip"
-    }
-    assert downloads == [(
-        {"nome": "Codici", "formato": "AKN", "formatoRichiesta": "V"},
-        tmp_path / "codici-V-2026-08-28.zip",
-    )]
+    assert pipeline._restore_discovery_sources(archive, checkpoint, "V")
+    if changed == "checksum":
+        with zipfile.ZipFile(archive, "w") as zipped:
+            zipped.writestr("cached.xml", "same member, different payload")
+    elif changed == "member":
+        checkpoint.candidates[0] = replace(checkpoint.candidates[0], member_name="missing.xml")
+    elif changed == "recovery":
+        recovery.unlink()
+        recovery.mkdir()
+    else:
+        checkpoint.source_format = "O"
+    assert not pipeline._restore_discovery_sources(archive, checkpoint, "V")
 
 
-def test_discovery_cache_with_missing_zip_member_requires_fresh_discovery(
-    tmp_path: Path, monkeypatch
+def test_smoke_test_never_writes_or_reuses_discovery_checkpoint(
+    tmp_path: Path, monkeypatch, collection_download,
 ) -> None:
-    collection = {
-        "nomeCollezione": "Codici", "formatoCollezione": "V", "dataCreazione": "2026-08-28",
-    }
-    report = ConversionReport()
-    candidate = discover_candidate(
-        "Codici", "V", "cached.xml", (FIXTURES / "codice_civile.xml").read_bytes(), report
-    )
-    assert candidate is not None
-    candidate = replace(
-        candidate,
-        content=None,
-        archive_name="codici-V-2026-08-28.zip",
-        member_name="missing.xml",
-    )
+    collection, calls, _ = collection_download
+    cache = tmp_path / "cache"
+    work = tmp_path / "work"
+    checkpoint = pipeline._discovery_cache_path(cache, collection)
+    monkeypatch.setattr(pipeline, "SMOKE_XML_PER_COLLECTION", 1)
 
-    def download(params, destination, cache):
-        with zipfile.ZipFile(destination, "w") as archive:
-            archive.writestr("cached.xml", (FIXTURES / "codice_civile.xml").read_bytes())
-        return False
+    def run(*, smoke_test):
+        output = pipeline.extract_and_push(
+            str(work), None, dry_run=True, smoke_test=smoke_test, download_cache=cache
+        )
+        return json.loads((output / "snapshot" / "manifest.json").read_text())["counts"]["acts"]
 
-    monkeypatch.setattr(pipeline, "_download", download)
+    assert run(smoke_test=True) == 1
+    assert not checkpoint.exists()
+    assert run(smoke_test=False) == 2
+    original = checkpoint.read_bytes()
+    assert run(smoke_test=True) == 1
+    assert checkpoint.read_bytes() == original
+    assert calls == ["V"]
 
-    assert pipeline._restore_discovery_sources(
-        collection, [candidate], tmp_path / "run.zip", tmp_path
-    ) is None
+
+def test_format_fallback_checkpoint_leaves_preferred_format_eligible(
+    tmp_path: Path, collection_download,
+) -> None:
+    collection, calls, unavailable = collection_download
+    unavailable.add("V")
+    cache = tmp_path / "cache"
+    work = tmp_path / "work"
+    preferred = pipeline._discovery_cache_path(cache, collection)
+    fallback = pipeline._discovery_cache_path(cache, collection, "O")
+    for _ in range(2):
+        pipeline.extract_and_push(str(work), None, dry_run=True, download_cache=cache)
+
+    assert calls == ["V", "O", "V"]
+    assert not preferred.exists()
+    restored = pipeline._restore_discovery(fallback)
+    assert restored is not None and restored.source_format == "O"
+    unavailable.clear()
+    pipeline.extract_and_push(str(work), None, dry_run=True, download_cache=cache)
+
+    assert calls == ["V", "O", "V", "V"]
+    restored = pipeline._restore_discovery(preferred)
+    assert restored is not None and restored.source_format == "V"
 
 
 def test_successful_run_prunes_stale_download_cache(tmp_path: Path) -> None:
@@ -966,32 +1046,29 @@ def test_snapshot_fails_when_collection_download_fails(tmp_path: Path, monkeypat
 
 
 def test_parallel_render_matches_serial(tmp_path: Path, monkeypatch) -> None:
-    archive_path = tmp_path / "bench.zip"
     template = (FIXTURES / "codice_penale.xml").read_text(encoding="utf-8")
-    raws = []
-    with zipfile.ZipFile(archive_path, "w") as archive:
-        for number in range(converter.RENDER_POOL_MIN_MEMBERS + 32):
-            raw = template.replace("art-575", f"art-{575 + number}", 1)
-            member = f"2026-01-01_{number:04d}A00001.xml"
-            archive.writestr(member, raw)
-            raws.append((member, raw))
-
-    def candidates_from():
-        found = []
-        for member, raw in raws:
-            report = ConversionReport()
-            candidate = discover_candidate("Bench", "V", f"Bench/{member}", raw.encode(), report)
-            assert candidate is not None
-            found.append(replace(
-                candidate, content=None, archive_name="bench.zip", member_name=member
-            ))
-        return found
+    candidates = []
+    for archive_name, start in (("a.zip", 100), ("b.zip", 250)):
+        with zipfile.ZipFile(tmp_path / archive_name, "w") as archive:
+            for number in range(start, start + 130):
+                raw = template.replace(";1398", f";{number}").replace(
+                    "030U1398", f"030U{number:04d}"
+                )
+                member = f"2026-01-01_{number:04d}A00001.xml"
+                archive.writestr(member, raw)
+                candidate = discover_candidate(
+                    "Bench", "V", f"Bench/{member}", raw.encode(), ConversionReport()
+                )
+                assert candidate is not None
+                candidates.append(replace(
+                    candidate, content=None, archive_name=archive_name, member_name=member
+                ))
 
     serial_report, parallel_report = ConversionReport(), ConversionReport()
     monkeypatch.setattr(converter, "RENDER_POOL_MIN_MEMBERS", 10**9)
-    converter.render_candidates(candidates_from(), tmp_path / "serial", serial_report, tmp_path)
+    converter.render_candidates(candidates, tmp_path / "serial", serial_report, tmp_path)
     monkeypatch.setattr(converter, "RENDER_POOL_MIN_MEMBERS", 1)
-    converter.render_candidates(candidates_from(), tmp_path / "parallel", parallel_report, tmp_path)
+    converter.render_candidates(candidates, tmp_path / "parallel", parallel_report, tmp_path)
 
     for field_name in ("converted", "skipped", "articles", "internal_links", "external_links",
                        "urns", "editorial_codes", "hashes", "document_articles"):
@@ -1014,7 +1091,7 @@ def _prepare_upstream(tmp_path: Path, numero_atti: int) -> list[dict]:
 
 
 def _fake_probe(etag: str, length: int):
-    def probe(collection: dict) -> dict:
+    def probe(collection: dict, session=None) -> dict:
         return {
             "format": "V", "numero_atti": collection.get("numeroAtti", 0),
             "etag": etag, "length": length,
@@ -1379,22 +1456,31 @@ def test_pipeline_carries_overlapping_fallbacks_without_order_loss(
     cached = {}
     for name, urn in [("Bench", "urn:a"), ("Other", "urn:b")]:
         candidate = replace(original, collection=name, metadata=replace(original.metadata, urn=urn))
-        cached[name.lower()] = ([candidate], ConversionReport(
+        cached[name.lower()] = pipeline._DiscoveryCheckpoint([candidate], ConversionReport(
             xml_received=1, collections={name: {"xml_received": 1}}
-        ))
+        ), "a" * 64, "V")
     monkeypatch.setattr(pipeline, "fetch_predefined_collections", lambda: [
         {"nomeCollezione": name, "formatoCollezione": "V"} for name in ("Bench", "Other")
     ])
     monkeypatch.setattr(pipeline, "_restore_discovery", lambda path: cached[path.name.split("-")[0]])
-    monkeypatch.setattr(pipeline, "_restore_discovery_sources", lambda *args: set())
+    monkeypatch.setattr(pipeline, "_restore_discovery_sources", lambda *args: True)
+    monkeypatch.setattr(pipeline, "_download", lambda *args: True)
+    monkeypatch.setattr(pipeline, "_load_cache_inventory", lambda *args: {"archives": {
+        f"{name}-V-unknown.zip": {"sha256": "a" * 64} for name in cached
+    }})
     monkeypatch.setattr(pipeline, "fetch_missing_sources", lambda *args: [])
     monkeypatch.setattr(pipeline, "validate_required_coverage", lambda *args: [])
-    monkeypatch.setattr(pipeline, "build_artifacts", lambda *args: [])
+    def build_artifacts(*args):
+        assert mode == "dry_run", "Git publication must skip GitHub release artifacts"
+        return []
+    monkeypatch.setattr(pipeline, "build_artifacts", build_artifacts)
     monkeypatch.setattr(pipeline, "PUBLISH_TARGET", "git")
     monkeypatch.setattr(pipeline, "GIT_TARGET_URL", "https://git.example.test/owner/repo.git")
     monkeypatch.setattr(pipeline, "git", lambda *args, **kwargs: None)
-    monkeypatch.setattr(pipeline, "_collection_fingerprint", lambda collection: {})
-    monkeypatch.setattr(pipeline, "build_legacy_archive", lambda *args: None)
+    monkeypatch.setattr(pipeline, "_collection_fingerprint", lambda *args: {})
+    monkeypatch.setattr(pipeline, "build_legacy_archive", lambda *args: pytest.fail(
+        "Git publication must skip the legacy release archive"
+    ))
     monkeypatch.setattr(pipeline, "stage_snapshot", lambda *args: ("snapshot-tag", "previous"))
     events = []
     alerts = []
@@ -1546,7 +1632,12 @@ def test_index_totals_include_fresh_and_preserved_documents(tmp_path: Path) -> N
 
 def test_hashing_and_artifacts_never_read_entire_files(tmp_path: Path, monkeypatch) -> None:
     from italia_corpus import snapshot as snapshots
-    from italia_corpus.frontmatter import read_frontmatter
+    from italia_corpus.dataset import (
+        CHUNK_FIELDS, DOCUMENT_FIELDS, chunk_records, document_records, parquet_schema,
+    )
+    from collections import Counter
+
+    import pyarrow.parquet as parquet
     import zstandard
 
     report = ConversionReport()
@@ -1558,6 +1649,25 @@ def test_hashing_and_artifacts_never_read_entire_files(tmp_path: Path, monkeypat
     expected_hash = hashlib.sha256(b"streamed data").hexdigest()
     small = tmp_path / "small"
     small.write_bytes(b"streamed data")
+    original = snapshot / "originals" / "2026" / "act.md"
+    original.parent.mkdir(parents=True)
+    original.write_text((snapshot / chosen[0].repo_path).read_text().replace(
+        chosen[0].metadata.urn or "", "urn:original"
+    ))
+    documents = list(document_records(snapshot))
+    chunks = [chunk for document in documents for chunk in chunk_records(document, 1_000)]
+    reads = Counter()
+    open_path = Path.open
+
+    def track_open(path, *args, **kwargs):
+        if (
+            path.suffix == ".md"
+            and (path.is_relative_to(snapshot / "atti") or path.is_relative_to(snapshot / "originals"))
+        ):
+            reads[path.relative_to(snapshot).as_posix()] += 1
+        return open_path(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", track_open)
     monkeypatch.setattr(Path, "read_bytes", lambda *args: pytest.fail("Unbounded file read"))
     assert snapshots.sha256_file(small) == expected_hash
     artifacts = snapshots.build_artifacts(snapshot, tmp_path / "artifacts")
@@ -1567,10 +1677,20 @@ def test_hashing_and_artifacts_never_read_entire_files(tmp_path: Path, monkeypat
     with (tmp_path / "artifacts" / "corpus.jsonl.zst").open("rb") as f:
         with zstandard.ZstdDecompressor().stream_reader(f) as stream:
             records = [json.loads(line) for line in io.TextIOWrapper(stream)]
-    assert len(records) == len(chosen)
-    assert {r["urn"] for r in records} == {
-        read_frontmatter(snapshot / c.repo_path)["urn"] for c in chosen
-    }
+    assert reads == Counter({
+        original.relative_to(snapshot).as_posix(): 1,
+        **{candidate.repo_path: 1 for candidate in chosen},
+    })
+    assert records == [document for document in documents if document["path"].startswith("atti/")]
+    corpus_rows = parquet.read_table(tmp_path / "artifacts" / "corpus.parquet")
+    assert corpus_rows.schema == parquet_schema(sorted(DOCUMENT_FIELDS))
+    assert corpus_rows.to_pylist() == records
+    chunk_rows = parquet.read_table(tmp_path / "artifacts" / "chunks.parquet")
+    assert chunk_rows.schema == parquet_schema(DOCUMENT_FIELDS + CHUNK_FIELDS)
+    assert chunk_rows.to_pylist() == chunks
+    with sqlite3.connect(tmp_path / "artifacts" / "corpus.sqlite") as db:
+        assert db.execute("SELECT COUNT(*) FROM documents").fetchone()[0] == len(records)
+    assert not (tmp_path / "artifacts" / "markdown.tar").exists()
     assert len(artifacts) == 11
     assert {"chunks.jsonl.zst", "chunks.parquet"} <= {p.name for p in artifacts}
 
@@ -1705,3 +1825,205 @@ def test_success_records_pre_run_fingerprints_instead_of_new_upstream_content(tm
     monkeypatch.setattr(pipeline, "fetch_predefined_collections", lambda: [collection])
     monkeypatch.setattr(pipeline, "_collection_fingerprint", _fake_probe("new-content", 123))
     assert not pipeline.upstream_collections_are_cached(tmp_path)
+
+
+def test_download_rejects_changed_etag_in_the_same_edition(tmp_path: Path, monkeypatch) -> None:
+    cache = tmp_path / "edition.zip"
+    payload = io.BytesIO()
+    with zipfile.ZipFile(payload, "w") as archive:
+        archive.writestr("act.xml", "<xml/>")
+    raw = payload.getvalue()
+    offset = len(raw) // 2
+    partial = tmp_path / "resumable-V.zip.partial"
+    partial.write_bytes(raw[:offset])
+    partial.with_suffix(".partial.json").write_text(json.dumps({
+        "edition": cache.name, "etag": "old",
+    }))
+    ranges = []
+
+    class Response:
+        def __init__(self, resumed):
+            self.status_code = 206 if resumed else 200
+            self.headers = {"ETag": "new"}
+            if resumed:
+                self.headers["Content-Range"] = f"bytes {offset}-{len(raw)-1}/{len(raw)}"
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def raise_for_status(self):
+            pass
+
+        def iter_content(self, size):
+            assert self.status_code == 200, "changed ETag response must close without reading"
+            yield raw
+
+    def get(*args, headers, **kwargs):
+        ranges.append(headers.get("Range"))
+        return Response(ranges[-1] is not None)
+
+    monkeypatch.setattr(pipeline.requests, "get", get)
+    monkeypatch.setattr(pipeline, "DOWNLOAD_MAX_ATTEMPTS", 2)
+    monkeypatch.setattr(pipeline, "DOWNLOAD_RETRY_SLEEP_SEC", 0)
+    monkeypatch.setattr(pipeline.shutil, "copy2", lambda *args: pytest.fail("ZIP was copied"))
+    params = {"nome": "Resumable", "formatoRichiesta": "V"}
+    assert pipeline._download(params, cache, cache) is False
+    assert pipeline._download(params, cache, cache) is True
+    assert ranges == [f"bytes={offset}-", None]
+    assert cache.read_bytes() == raw
+
+
+@pytest.mark.parametrize(("status", "length"), [(200, 0), (206, 12_345)])
+def test_range_probe_uses_status_and_closes_without_reading(monkeypatch, status, length) -> None:
+    events = []
+
+    class Response:
+        status_code = status
+        headers = {"Content-Range": "bytes 0-0/12345", "ETag": "test"}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            events.append("closed")
+
+        def raise_for_status(self):
+            pass
+
+        @property
+        def content(self):
+            pytest.fail("range probe read the response body")
+
+        def iter_content(self, *args):
+            pytest.fail("range probe read the response body")
+
+    def get(*args, stream, headers, **kwargs):
+        assert stream is True
+        assert headers["Range"] == "bytes=0-0"
+        return Response()
+
+    monkeypatch.setattr(pipeline.requests, "get", get)
+    result = pipeline._collection_fingerprint({"nomeCollezione": "Probe"})
+
+    assert result["length"] == length
+    assert events == ["closed"]
+
+
+@pytest.mark.parametrize("failure", ["push", "publish", "no_change"])
+def test_github_artifacts_follow_staging_and_rollback_follows_push(
+    tmp_path: Path, monkeypatch, collection_download, failure: str,
+) -> None:
+    from types import SimpleNamespace
+
+    events = []
+    repo = SimpleNamespace(default_branch="main", full_name="owner/repo")
+    monkeypatch.setattr(pipeline, "PUBLISH_TARGET", "github")
+    monkeypatch.setattr(pipeline, "TARGET_REPO_NAME", "repo")
+    monkeypatch.setattr(pipeline, "GITHUB_USERNAME", "owner")
+    monkeypatch.setattr(pipeline, "get_or_create_repo", lambda *args: repo)
+    monkeypatch.setattr(pipeline, "_collection_fingerprint", _fake_probe("etag", 1))
+    monkeypatch.setattr(pipeline, "git", lambda *args, **kwargs: None)
+    monkeypatch.setattr(pipeline, "build_artifacts", lambda *args: events.append("artifacts") or [])
+    monkeypatch.setattr(pipeline, "build_legacy_archive", lambda *args: None)
+    monkeypatch.setattr(pipeline, "rollback_snapshot", lambda *args: events.append("rollback"))
+
+    def stage(*args):
+        events.append("stage")
+        return None if failure == "no_change" else ("tag", "previous")
+
+    def push(*args):
+        events.append("push")
+        if failure == "push":
+            raise RuntimeError("push failed")
+
+    def publish(**kwargs):
+        events.append("publish")
+        raise RuntimeError("publish failed")
+
+    def stage_release(*args):
+        events.append("draft")
+        return SimpleNamespace(
+            update_release=publish, delete_release=lambda: events.append("delete")
+        )
+
+    monkeypatch.setattr(pipeline, "stage_snapshot", stage)
+    monkeypatch.setattr(pipeline, "push_snapshot", push)
+    monkeypatch.setattr(pipeline, "_stage_release", stage_release)
+    if failure == "no_change":
+        pipeline.extract_and_push(str(tmp_path), object())
+        assert events == ["stage"]
+    else:
+        with pytest.raises(RuntimeError, match=f"{failure} failed"):
+            pipeline.extract_and_push(str(tmp_path), object())
+        expected = ["stage", "artifacts", "draft", "push"]
+        if failure == "publish":
+            expected.extend(["publish", "rollback"])
+        assert events == [*expected, "delete"]
+
+
+def test_stage_snapshot_copies_only_added_and_modified_acts(tmp_path: Path, monkeypatch) -> None:
+    clone = tmp_path / "clone"
+    snapshot = tmp_path / "snapshot"
+    for root in (clone, snapshot):
+        (root / "atti").mkdir(parents=True)
+    old = {"same.md": "same\n", "modified.md": "old\n", "removed.md": "remove\n"}
+    new = {"same.md": "same\n", "modified.md": "new\n", "added.md": "add\n"}
+
+    for root, files in ((clone, old), (snapshot, new)):
+        for name, body in files.items():
+            (root / "atti" / name).write_text(body)
+        (root / "manifest.json").write_text(json.dumps({"files": {
+            f"atti/{name}": hashlib.sha256(body.encode()).hexdigest()
+            for name, body in files.items()
+        }}))
+    (snapshot / "delta.json").write_text(json.dumps({"from": "stale", "to": "stale"}))
+    for args in (["init", "-b", "main"], ["config", "user.name", "Test"],
+                 ["config", "user.email", "test@example.com"], ["add", "."],
+                 ["commit", "-m", "baseline"]):
+        git_ops.git(args, str(clone))
+    copied = []
+    copy2 = git_ops.shutil.copy2
+
+    def track_copy(source, destination):
+        if source.parent == snapshot / "atti":
+            copied.append(source.name)
+        return copy2(source, destination)
+
+    monkeypatch.setattr(git_ops.shutil, "copy2", track_copy)
+    assert stage_snapshot(snapshot, clone, []) is not None
+    assert copied == ["added.md", "modified.md"]
+    assert {path.name: path.read_text() for path in (clone / "atti").iterdir()} == new
+    assert git_ops.git(["status", "--porcelain"], str(clone)).stdout == ""
+
+
+@pytest.mark.parametrize("field", ["urn", "codice_redazionale"])
+def test_render_rejects_identity_changes(tmp_path: Path, field: str) -> None:
+    report = ConversionReport()
+    candidate = discover_candidate(
+        "Codici", "V", "source.xml", (FIXTURES / "codice_penale.xml").read_bytes(), report
+    )
+    assert candidate is not None
+    candidate = replace(candidate, metadata=replace(candidate.metadata, **{field: "changed"}))
+    render_candidates([candidate], tmp_path, report)
+    assert report.converted == 0
+    assert not (tmp_path / candidate.repo_path).exists()
+    assert [error.metric for error in report.errors] == ["render_error"]
+
+
+def test_required_anchors_are_read_from_rendered_markdown(tmp_path: Path) -> None:
+    report = ConversionReport(document_articles={"atti/act.md": 1})
+    requirements = tmp_path / "requirements.json"
+    requirements.write_text(json.dumps({"required": [
+        {"codice_redazionale": "act", "required_anchors": ["art-1"]}
+    ]}))
+    act = tmp_path / "atti" / "act.md"
+    act.parent.mkdir()
+    act.write_text('<a id="art-1" data-akn-name="article"></a>\n')
+    assert report.document_anchors == {}
+    assert validate_required_coverage(report, requirements, tmp_path) == []
+    act.unlink()
+    with pytest.raises(QualityGateError, match="missing required anchor art-1"):
+        validate_required_coverage(report, requirements, tmp_path)
