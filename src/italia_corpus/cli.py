@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import shutil
 import sqlite3
 import sys
@@ -197,6 +198,15 @@ def build_parser() -> argparse.ArgumentParser:
     prepare.add_argument("destination", type=Path)
     prepare.add_argument("--max-chars", type=int, default=1200)
     prepare.set_defaults(handler=_prepare)
+
+    publish = sub.add_parser("publish-hf", help="stage or publish Parquet datasets on Hugging Face")
+    publish.add_argument("destination", type=Path, help="empty or new staging directory")
+    publish.add_argument("--snapshot", type=Path, help="validated Italia Corpus Git snapshot")
+    publish.add_argument("--gazzetta-archive", type=Path, help="Gazzetta text archive directory")
+    publish.add_argument("--max-chars", type=int, default=1200)
+    publish.add_argument("--repo-id", help="Hugging Face dataset owner/name (or HF_DATASET_REPO)")
+    publish.add_argument("--dry-run", action="store_true", help="build and verify files locally")
+    publish.set_defaults(handler=_publish_hf)
     sample = sub.add_parser("benchmark-sample", help="create the reproducible bounded evaluation snapshot")
     sample.add_argument("snapshot", type=Path)
     sample.add_argument("questions", type=Path)
@@ -260,6 +270,17 @@ def build_parser() -> argparse.ArgumentParser:
 def _prepare(args):
     from .dataset import prepare_dataset
     _print(prepare_dataset(args.snapshot, args.destination, args.max_chars), True)
+    return 0
+
+
+def _publish_hf(args: argparse.Namespace) -> int:
+    from .hf_publish import publish_hf
+
+    _print(publish_hf(
+        args.destination, snapshot=args.snapshot, gazzetta_archive=args.gazzetta_archive,
+        max_chars=args.max_chars, dry_run=args.dry_run,
+        repo_id=args.repo_id or os.getenv("HF_DATASET_REPO", "").strip(),
+    ), True)
     return 0
 
 

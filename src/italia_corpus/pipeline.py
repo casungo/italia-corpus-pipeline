@@ -10,6 +10,7 @@ import re
 import shutil
 import tempfile
 import time
+from collections.abc import Callable
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import nullcontext
 from dataclasses import replace
@@ -825,6 +826,7 @@ def extract_and_push(
     baseline: Path | None = None,
     smoke_test: bool = False,
     download_cache: Path | None = None,
+    on_success: Callable[[Path], None] | None = None,
 ) -> Path:
     """Build a validated snapshot and publish it unless ``dry_run`` is set."""
     if smoke_test and not dry_run:
@@ -1213,4 +1215,6 @@ def extract_and_push(
         )
         store_upstream_fingerprints(cache_root, collections, run_fingerprints)
         logger.info("Published %s acts from %s XML files", report.converted, report.xml_received)
+        if on_success is not None:
+            on_success(snapshot)
         return root

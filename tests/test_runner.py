@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import os
 import signal
+import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -27,6 +29,7 @@ def _configure_git_target(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> No
     monkeypatch.delenv("RUNNER_STATE_FILE", raising=False)
     monkeypatch.delenv("MAX_CONSECUTIVE_FAILURES", raising=False)
     monkeypatch.delenv("ALERT_WEBHOOK_URL", raising=False)
+    monkeypatch.delenv("HF_DATASET_REPO", raising=False)
     monkeypatch.delenv("RUN_INTERVAL_SECONDS", raising=False)
     monkeypatch.delenv("FULL_RUN_INTERVAL_SECONDS", raising=False)
     monkeypatch.setenv("RUN_AT", "")
@@ -399,3 +402,58 @@ def test_weekdays_require_a_time(monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     monkeypatch.setenv("RUN_DAYS", "mon")
     with pytest.raises(SystemExit, match="RUN_DAYS requires RUN_AT"):
         runner.run_loop(str(tmp_path / "work"), tmp_path / "cache")
+@pytest.mark.parametrize("configured", [False, True])
+@pytest.mark.parametrize("token", ["", "test-token"])
+def test_automatic_hf_publish_is_opt_in(monkeypatch, tmp_path, configured, token, caplog):
+    _configure_git_target(monkeypatch, tmp_path)
+    if configured:
+        monkeypatch.setenv("HF_DATASET_REPO", "owner/dataset")
+    snapshot = tmp_path / "snapshot"
+    events = []
+
+    def extract(root, github, *, download_cache, on_success=None):
+        events.append("validated Git snapshot")
+        if on_success:
+            on_success(snapshot)
+
+    def publish(command, *, env, check):
+        events.append((command, env["HF_TOKEN"], check))
+
+    def read_token():
+        assert configured
+        return token
+
+    monkeypatch.setattr(runner, "extract_and_push", extract)
+    monkeypatch.setattr(runner, "hf_token", read_token)
+    monkeypatch.setattr(runner.subprocess, "run", publish)
+    runner.run_once(str(tmp_path / "work"), tmp_path / "cache")
+    expected = ["validated Git snapshot"]
+    if configured and token:
+        expected.append((
+            [sys.executable, "-m", "italia_corpus", "publish-hf", str(tmp_path / "hugging-face"),
+             "--snapshot", str(snapshot), "--repo-id=owner/dataset"],
+            token, True,
+        ))
+    assert events == expected
+    assert ("HF_DATASET_REPO is set without" in caplog.text) is (configured and not token)
+
+
+def test_failed_hf_upload_does_not_count_as_snapshot_failure(monkeypatch, tmp_path, caplog):
+    _configure_git_target(monkeypatch, tmp_path)
+    monkeypatch.setenv("HF_DATASET_REPO", "owner/dataset")
+    monkeypatch.setattr(runner, "hf_token", lambda: "test-token")
+
+    def extract(root, github, *, download_cache, on_success):
+        on_success(tmp_path / "snapshot")
+
+    def failing_upload(command, **kwargs):
+        raise subprocess.CalledProcessError(2, command, stderr="sensitive upload details")
+
+    monkeypatch.setattr(runner, "extract_and_push", extract)
+    monkeypatch.setattr(runner.subprocess, "run", failing_upload)
+    state = healthcheck.state_path(healthcheck.heartbeat_path())
+    healthcheck.write_failures(state, 1)
+    runner.run_once(str(tmp_path / "work"), tmp_path / "cache")
+    assert healthcheck.read_failures(state) == 0
+    assert "Hugging Face publication failed (CalledProcessError)" in caplog.text
+    assert "sensitive upload details" not in caplog.text

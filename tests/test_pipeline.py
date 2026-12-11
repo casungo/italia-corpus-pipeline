@@ -1360,7 +1360,10 @@ def test_collection_counts_follow_membership_not_canonical_owner() -> None:
     assert report.converted == 1 and report.articles == 3
 
 
-def test_pipeline_carries_overlapping_fallbacks_without_order_loss(tmp_path: Path, monkeypatch) -> None:
+@pytest.mark.parametrize("mode", ["dry_run", "publish", "gate_failure"])
+def test_pipeline_carries_overlapping_fallbacks_without_order_loss(
+    tmp_path: Path, monkeypatch, mode: str
+) -> None:
     source, previous = _previous_snapshot_fixture(tmp_path)
     previous["by_collection"]["Bench"]["xml_received"] = 1
     previous["by_collection"]["Other"] = dict(previous["by_collection"]["Bench"])
@@ -1387,18 +1390,59 @@ def test_pipeline_carries_overlapping_fallbacks_without_order_loss(tmp_path: Pat
     monkeypatch.setattr(pipeline, "fetch_missing_sources", lambda *args: [])
     monkeypatch.setattr(pipeline, "validate_required_coverage", lambda *args: [])
     monkeypatch.setattr(pipeline, "build_artifacts", lambda *args: [])
-    monkeypatch.setattr(pipeline, "push_snapshot", lambda *args: pytest.fail("Unexpected publication"))
-    result = pipeline.extract_and_push(str(tmp_path / "work"), None, dry_run=True, baseline=source)
-    snapshot = result / "snapshot"
-    manifest = json.loads((snapshot / "manifest.json").read_text())
-    index = json.loads((snapshot / "urn-index.json").read_text())["documents"]
-    assert manifest["counts"]["acts"] == len(index) == len(manifest["files"]) == 2
-    assert manifest["counts"]["articles"] == 2
-    assert {entry["collection"] for entry in manifest["fallbacks"]} == {"Bench", "Other"}
-    for name in ("bench", "other"):
-        assert json.loads((snapshot / "collections" / f"{name}.json").read_text())["urns"] == [
-            "urn:a", "urn:b"
-        ]
+    monkeypatch.setattr(pipeline, "PUBLISH_TARGET", "git")
+    monkeypatch.setattr(pipeline, "GIT_TARGET_URL", "https://git.example.test/owner/repo.git")
+    monkeypatch.setattr(pipeline, "git", lambda *args, **kwargs: None)
+    monkeypatch.setattr(pipeline, "_collection_fingerprint", lambda collection: {})
+    monkeypatch.setattr(pipeline, "build_legacy_archive", lambda *args: None)
+    monkeypatch.setattr(pipeline, "stage_snapshot", lambda *args: ("snapshot-tag", "previous"))
+    events = []
+    alerts = []
+    monkeypatch.setattr(pipeline, "push_snapshot", lambda *args, **kw: events.append("pushed"))
+    monkeypatch.setattr(pipeline, "send_alert", lambda *args, **kw: alerts.append((args, kw)))
+
+    def verify_snapshot(snapshot):
+        manifest = json.loads((snapshot / "manifest.json").read_text())
+        index = json.loads((snapshot / "urn-index.json").read_text())["documents"]
+        assert manifest["counts"]["acts"] == len(index) == len(manifest["files"]) == 2
+        assert manifest["counts"]["articles"] == 2
+        assert {entry["collection"] for entry in manifest["fallbacks"]} == {"Bench", "Other"}
+        for name in ("bench", "other"):
+            assert json.loads((snapshot / "collections" / f"{name}.json").read_text())["urns"] == [
+                "urn:a", "urn:b"
+            ]
+
+    def after_publish(snapshot):
+        assert events == ["pushed"]
+        verify_snapshot(snapshot)
+        events.append("callback")
+
+    def run_pipeline():
+        return pipeline.extract_and_push(
+            str(tmp_path / "work"), None, dry_run=mode == "dry_run",
+            baseline=source, on_success=after_publish,
+        )
+
+    if mode == "gate_failure":
+        def fail_gate(*args):
+            raise QualityGateError("test gate")
+
+        monkeypatch.setattr(pipeline, "validate_required_coverage", fail_gate)
+        with pytest.raises(QualityGateError, match="test gate"):
+            run_pipeline()
+        assert events == []
+    elif mode == "dry_run":
+        verify_snapshot(run_pipeline() / "snapshot")
+        assert events == []
+    else:
+        assert not run_pipeline().exists()
+        assert events == ["pushed", "callback"]
+
+    if mode == "dry_run":
+        assert alerts == []
+    else:
+        assert [args[0] for args, _ in alerts] == ["collection_fallback", "collection_fallback"]
+        assert [kw["details"]["collection"] for _, kw in alerts] == ["Bench", "Other"]
 
 
 def test_changed_editorial_code_keeps_published_paths_and_incoming_links(tmp_path: Path) -> None:

@@ -13,6 +13,7 @@ dry-runs/
 smoke-runs/
 data/
 github_token
+hf_token
 
 
 # Distribution / packaging

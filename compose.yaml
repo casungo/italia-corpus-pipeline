@@ -24,7 +24,10 @@ services:
       retries: 1
     secrets:
       - github_token
+      # - hf_token
 
 secrets:
   github_token:
     file: ${GITHUB_TOKEN_SECRET_FILE:-./github_token}
+  # hf_token:
+  #   file: ${HF_TOKEN_SECRET_FILE:-./hf_token}

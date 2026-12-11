@@ -1,0 +1,227 @@
+import hashlib
+import json
+import sqlite3
+import sys
+import xml.etree.ElementTree as ET
+from importlib.resources import files
+from types import ModuleType, SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from italia_corpus import cli, hf_publish
+from italia_corpus.supplemental import _akn_document
+
+MARKDOWN = """---
+urn: urn:nir:stato:legge:2026-01-01;1
+titolo: "Legge di prova"
+---
+<a id="art-1" data-akn-name="article" data-valid-from="2026-01-01"></a>
+## Art. 1
+
+Il testo della legge.
+"""
+
+
+@pytest.fixture
+def snapshot(tmp_path):
+    source = tmp_path / "source"
+    (source / "atti").mkdir(parents=True)
+    (source / "atti" / "legge.md").write_text(MARKDOWN)
+    (source / "originals").mkdir()
+    (source / "originals" / "excluded.md").write_text("Not a canonical snapshot act")
+    (source / "manifest.json").write_text('{"coverage_date":"2026-12-11"}')
+    return source
+
+
+@pytest.fixture
+def archive(tmp_path):
+    source = tmp_path / "archive"
+    (source / "xml").mkdir(parents=True)
+    db = source / "archive.sqlite"
+    with sqlite3.connect(db) as connection:
+        connection.execute("CREATE TABLE acts (url TEXT, status TEXT, record TEXT)")
+        for series, code, status, articles in [
+            ("sg", "1", "complete", ["Testo pubblicato."]),
+            ("s1", "2", "complete", ["Testo della Corte."]),
+            ("s2", "3", "complete", ["Testo europeo."]),
+            ("s3", "4", "complete", ["Testo regionale."]),
+            ("s4", "5", "complete", ["Testo di un concorso."]),
+            ("sg", "6", "complete", []),
+            ("sg", "7", "failed", ["Testo non acquisito."]),
+        ]:
+            fields = {
+                "urn": f"urn:gu:{series}:2026-01-01;{code}", "code": code, "type": "LEGGE",
+                "number": code, "title": "Atto di prova", "date": "2026-01-01",
+                "publication_date": "2026-01-01", "publisher": "Gazzetta Ufficiale",
+                "url": f"https://www.gazzettaufficiale.it/atto/{code}",
+                "acquired_at": "2026-01-03T00:00:00+00:00",
+            }
+            root = _akn_document(fields, [(str(i), text) for i, text in enumerate(articles, 1)])
+            path = source / "xml" / f"{code}.xml"
+            ET.ElementTree(root).write(path, encoding="utf-8")
+            record = fields | {
+                "path": path.relative_to(source).as_posix(), "series": series,
+                "articles": len(articles), "text_complete": code != "2",
+                "xml_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+            }
+            connection.execute("INSERT INTO acts VALUES (?,?,?)",
+                               (fields["url"], status, json.dumps(record)))
+            if code == "1":
+                obsolete = record | {"xml_sha256": "0" * 64}
+                connection.execute("INSERT INTO acts VALUES (?,'complete',?)",
+                                   ("an older catalog URL", json.dumps(obsolete)))
+    return source
+
+
+def test_dry_run_stages_two_loadable_configs_without_touching_hub(
+    snapshot, archive, tmp_path, monkeypatch, capsys,
+):
+    import pyarrow.parquet as pq
+
+    monkeypatch.setitem(sys.modules, "huggingface_hub", None)
+    monkeypatch.setenv("HF_TOKEN_FILE", str(tmp_path / "missing-secret"))
+    monkeypatch.setenv("HF_DATASET_REPO", "owner/dataset")
+    destination = tmp_path / "stage"
+    destination.mkdir()
+    assert cli.main(["publish-hf", str(destination), "--snapshot", str(snapshot),
+                     "--gazzetta-archive", str(archive), "--dry-run"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert set(result["configs"]) == {"normattiva", "gazzetta"}
+    assert "commit_url" not in result
+    assert sorted(p.name for p in destination.iterdir()) == [
+        "README.md", "SOURCE_CONDITIONS.md", "gazzetta", "normattiva",
+    ]
+    assert (destination / "SOURCE_CONDITIONS.md").read_bytes() == (
+        files("italia_corpus").joinpath("SOURCE_CONDITIONS.md").read_bytes()
+    )
+    card = (destination / "README.md").read_text()
+    for config in ("normattiva", "gazzetta"):
+        assert f"config_name: {config}" in card
+        splits = [pq.read_table(destination / config / f"{split}.parquet")
+                  for split in ("documents", "chunks")]
+        assert splits[0].schema == splits[1].schema
+        assert {file.name for file in (destination / config).iterdir()} == {
+            "documents.parquet", "chunks.parquet", "dataset.json",
+        }
+        documents, chunks = (table.to_pylist() for table in splits)
+        metadata = json.loads((destination / config / "dataset.json").read_text())
+        assert metadata["documents"] == len(documents)
+        assert metadata["chunks"] == len(chunks)
+        assert all(row["id"] is None for row in documents)
+        assert {row["urn"] for row in documents} == {row["document_urn"] for row in chunks}
+        assert all(row["fonte_url"] and row["sha256"] for row in documents)
+        assert all(row["source_sha256"] and row["anchor"] for row in chunks)
+        if config == "normattiva":
+            assert len(documents) == 1
+            assert chunks[0]["valid_from"] == "2026-01-01"
+            assert documents[0]["snapshot_date"] == "2026-12-11"
+            assert metadata["provenance"]["manifest_sha256"]
+        else:
+            assert sorted(row["collections"][0] for row in documents) == ["s1", "s2", "s3", "sg"]
+            assert all(row["fonte"] == "Gazzetta Ufficiale" for row in documents)
+            assert all(row["acquisito_il"] and row["fonte_versione"] for row in documents)
+            assert sum(row["text_complete"] is False for row in documents) == 1
+            assert all(row["valid_from"] is None for row in chunks)
+        assert all(f"path: {config}/{split}.parquet" in card for split in ("documents", "chunks"))
+    assert "license: other" in card and "non-authentic" in card
+
+
+def test_corrupt_archive_never_yields_a_partial_stage(snapshot, archive, tmp_path):
+    (archive / "xml/2.xml").write_text("corrupt")
+    destination = tmp_path / "stage"
+    with pytest.raises(ValueError, match="archived checksum"):
+        hf_publish.stage_hf(destination, snapshot=snapshot, gazzetta_archive=archive)
+    assert not destination.exists()
+    assert not list(tmp_path.glob(".hf-stage-*"))
+
+
+def test_existing_stage_is_preserved_and_empty_export_is_rejected(tmp_path):
+    snapshot = tmp_path / "source"
+    (snapshot / "atti").mkdir(parents=True)
+    destination = tmp_path / "stage"
+    with pytest.raises(ValueError, match="Empty or invalid Parquet"):
+        hf_publish.stage_hf(destination, snapshot=snapshot)
+    assert not destination.exists()
+    destination.mkdir()
+    existing = destination / "README.md"
+    existing.write_text("Existing stage")
+    with pytest.raises(ValueError, match="destination must be empty"):
+        hf_publish.stage_hf(destination, snapshot=snapshot)
+    assert existing.read_text() == "Existing stage"
+
+
+@pytest.fixture
+def hub(monkeypatch):
+    fake = ModuleType("huggingface_hub")
+    errors = ModuleType("huggingface_hub.errors")
+    errors.HfHubHTTPError = type("HfHubHTTPError", (Exception,), {})
+    errors.RepositoryNotFoundError = type("RepositoryNotFoundError", (errors.HfHubHTTPError,), {})
+    fake.HfApi = Mock()
+    fake.CommitOperationAdd = SimpleNamespace
+    monkeypatch.setitem(sys.modules, "huggingface_hub", fake)
+    monkeypatch.setitem(sys.modules, "huggingface_hub.errors", errors)
+    return fake.HfApi, errors
+
+
+def test_upload_uses_token_and_keeps_previously_published_config(snapshot, tmp_path, monkeypatch, hub):
+    api_factory, _ = hub
+    api = api_factory.return_value
+    api.dataset_info.return_value = SimpleNamespace(sha="a" * 40, siblings=[
+        SimpleNamespace(rfilename=f"gazzetta/{name}")
+        for name in ("documents.parquet", "chunks.parquet", "dataset.json")
+    ])
+    api.create_commit.return_value = SimpleNamespace(commit_url="https://huggingface.co/commit")
+    secret = tmp_path / "hf-token"
+    secret.write_text(" test-file-token\n")
+    monkeypatch.delenv("HF_TOKEN", raising=False)
+    monkeypatch.setenv("HF_TOKEN_FILE", str(secret))
+    stage = tmp_path / "stage"
+    result = hf_publish.publish_hf(stage, snapshot=snapshot, repo_id="owner/dataset")
+    api_factory.assert_called_once_with(token="test-file-token")
+    assert result["commit_url"] == "https://huggingface.co/commit"
+    commit = api.create_commit.call_args.kwargs
+    assert commit["parent_commit"] == "a" * 40
+    assert commit["repo_id"] == "owner/dataset"
+    assert commit["repo_type"] == "dataset"
+    operations = {op.path_in_repo: op.path_or_fileobj for op in commit["operations"]}
+    assert set(operations) == {
+        "README.md", "SOURCE_CONDITIONS.md", "normattiva/documents.parquet",
+        "normattiva/chunks.parquet", "normattiva/dataset.json",
+    }
+    assert operations["normattiva/documents.parquet"].is_file()
+    assert b"config_name: gazzetta" in operations["README.md"]
+    assert "config_name: gazzetta" not in (stage / "README.md").read_text()
+    api.create_repo.assert_not_called()
+
+
+def test_upload_creates_missing_dataset_and_reports_http_failure(archive, tmp_path, hub):
+    api_factory, errors = hub
+    api = api_factory.return_value
+    api.dataset_info.side_effect = [
+        errors.RepositoryNotFoundError(), SimpleNamespace(sha="b" * 40, siblings=[]),
+    ]
+    failure = errors.HfHubHTTPError("sensitive content")
+    failure.response = SimpleNamespace(status_code=409)
+    api.create_commit.side_effect = failure
+    with pytest.raises(ValueError, match=r"^Hugging Face upload failed \(HTTP 409\)$"):
+        hf_publish.publish_hf(tmp_path / "stage", gazzetta_archive=archive,
+                              repo_id="owner/dataset", token="test-token")
+    api.create_repo.assert_called_once_with("owner/dataset", repo_type="dataset", exist_ok=True)
+    assert (tmp_path / "stage/gazzetta/documents.parquet").is_file()
+
+
+def test_missing_hub_dependency_has_install_message(snapshot, tmp_path, monkeypatch):
+    monkeypatch.setitem(sys.modules, "huggingface_hub", None)
+    with pytest.raises(ValueError, match=r"italia-corpus\[hf\]"):
+        hf_publish.publish_hf(tmp_path / "stage", snapshot=snapshot,
+                              repo_id="owner/dataset", token="test-token")
+
+
+def test_env_token_has_precedence_and_missing_file_has_clear_error(tmp_path, monkeypatch):
+    monkeypatch.setenv("HF_TOKEN_FILE", str(tmp_path / "missing"))
+    monkeypatch.setenv("HF_TOKEN", " env-token ")
+    assert hf_publish.hf_token() == "env-token"
+    monkeypatch.delenv("HF_TOKEN")
+    with pytest.raises(ValueError, match="Cannot read HF_TOKEN_FILE"):
+        hf_publish.hf_token()

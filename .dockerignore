@@ -3,6 +3,7 @@
 .env
 .env.example
 github_token
+hf_token
 data
 dry-runs
 smoke-runs

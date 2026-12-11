@@ -22,13 +22,16 @@ _QUOTED_VALUE = re.compile(r'^([^:]+):\s*"(.*)"\s*$')
 
 def read_frontmatter(path: Path) -> dict[str, str]:
     """Return frontmatter key/value pairs from a markdown file."""
-    text = path.read_text(encoding="utf-8", errors="replace")
+    return parse_frontmatter(path.read_text(encoding="utf-8", errors="replace"), path)
+
+
+def parse_frontmatter(text: str, source: str | Path) -> dict[str, str]:
     if not text.startswith("---"):
-        raise MissingFrontmatterError(path)
+        raise MissingFrontmatterError(source)
 
     end = text.find("\n---", 3)
     if end == -1:
-        raise MissingFrontmatterError(path)
+        raise MissingFrontmatterError(source)
 
     block = text[3:end].strip()
     if not block:
@@ -48,7 +51,7 @@ def read_frontmatter(path: Path) -> dict[str, str]:
         if unquoted:
             result[unquoted.group(1).strip()] = unquoted.group(2).strip()
             continue
-        raise ParseError(f"Invalid frontmatter line in {path}: {line!r}")
+        raise ParseError(f"Invalid frontmatter line in {source}: {line!r}")
 
     return result
 

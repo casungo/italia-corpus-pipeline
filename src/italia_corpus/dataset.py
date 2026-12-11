@@ -8,16 +8,26 @@ import re
 import sqlite3
 import sys
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
+from dataclasses import fields
 from pathlib import Path
 
-from .akn import _anchor_tag, _iso_date
-from .frontmatter import read_frontmatter
+from .akn import AknFrontmatter, _anchor_tag, _iso_date
+from .frontmatter import parse_frontmatter, read_frontmatter
 
 ARTICLE = re.compile(
     r'<a id="([^"]+)" data-akn-name="article"(?: data-valid-from="([^"]+)")?'
     r'(?: data-valid-to="([^"]+)")?></a>\n(?=#+ )'
+)
+METADATA_FIELDS = tuple(field.name for field in fields(AknFrontmatter))
+DOCUMENT_FIELDS = METADATA_FIELDS + (
+    "schema_version", "vigente", "path", "canonical_urn", "text_complete", "text",
+    "sha256", "collections", "snapshot_date", "preserved", "preservation_reason",
+)
+CHUNK_FIELDS = (
+    "anchor", "version", "valid_from", "valid_to", "kind", "id", "document_urn", "title",
+    "part", "source_sha256", "temporal_known", "source_url",
 )
 
 
@@ -33,7 +43,39 @@ def write_json(path: Path, value) -> None:
     temporary.replace(path)
 
 
-def document_records(snapshot: Path) -> Iterator[dict]:
+def document_record(
+    path: str,
+    raw: str,
+    *,
+    collections: list[str] | None = None,
+    canonical_urn: str | None = None,
+    text_complete: bool | None = None,
+    snapshot_date: str | None = None,
+    fallback: dict | None = None,
+) -> dict:
+    metadata = {k: None if v == "null" else v for k, v in parse_frontmatter(raw, path).items()}
+    for key in METADATA_FIELDS:
+        metadata.setdefault(key, None)
+    urn = metadata.get("urn")
+    if not urn:
+        raise ValueError(f"missing URN: {path}")
+    return metadata | {
+        "schema_version": 5, "vigente": metadata.get("vigente") == "true",
+        "urn": urn, "path": path, "canonical_urn": canonical_urn or urn,
+        "text_complete": text_complete,
+        "text": raw.split("\n---\n", 1)[-1].strip(),
+        "sha256": hashlib.sha256(raw.encode()).hexdigest(),
+        "collections": collections or [], "fonte": metadata.get("fonte") or "Normattiva",
+        "fonte_url": metadata.get("fonte_url") or (
+            f"https://www.normattiva.it/uri-res/N2Ls?{urn}" if urn.startswith("urn:nir:")
+            else None
+        ),
+        "snapshot_date": snapshot_date, "preserved": bool(fallback),
+        "preservation_reason": (fallback or {}).get("reason"),
+    }
+
+
+def document_records(snapshot: Path, *, include_originals: bool = True) -> Iterator[dict]:
     manifest = load_json(snapshot / "manifest.json", {})
     memberships: dict[str, list[str]] = {}
     for path in sorted((snapshot / "collections").glob("*.json")):
@@ -44,21 +86,15 @@ def document_records(snapshot: Path) -> Iterator[dict]:
     frozen = {row["collection"] for row in manifest.get("fallbacks", []) if not row.get("urn")}
     aliases = load_json(snapshot / "source-aliases.json", {})
     gazzetta = {s["urn"]: s for s in load_json(snapshot / "gazzetta-provenance.json", {}).get("acts", {}).values()}
-    paths = sorted((snapshot / "atti").glob("*.md")) + sorted((snapshot / "originals").rglob("*.md"))
+    paths = sorted((snapshot / "atti").glob("*.md"))
+    if include_originals:
+        paths.extend(sorted((snapshot / "originals").rglob("*.md")))
     seen: dict[str, str] = {}
     for path in paths:
-        metadata: dict = {k: None if v == "null" else v
-                          for k, v in read_frontmatter(path).items()}
-        for key in ("tipo", "numero", "data", "titolo", "codice_redazionale", "stato_atto",
-                    "versione_data", "entrata_in_vigore", "abrogazione_data", "fonte_versione",
-                    "data_pubblicazione", "fonte", "fonte_url", "acquisito_il"):
-            metadata.setdefault(key, None)
-        urn = metadata.get("urn")
-        if not urn:
-            raise ValueError(f"missing URN: {path}")
-        raw = path.read_text(encoding="utf-8")
-        body = raw.split("\n---\n", 1)[-1].strip()
-        body_hash = hashlib.sha256(body.encode()).hexdigest()
+        document = document_record(path.relative_to(snapshot).as_posix(),
+                                   path.read_text(encoding="utf-8"))
+        urn = document["urn"]
+        body_hash = hashlib.sha256(document["text"].encode()).hexdigest()
         if urn in seen:
             if body_hash != seen[urn]:
                 raise ValueError(f"conflicting representations for the same document identity: {urn}")
@@ -68,18 +104,10 @@ def document_records(snapshot: Path) -> Iterator[dict]:
         fallback = preserved.get(urn)
         if not fallback and frozen.intersection(collections):
             fallback = {"reason": "collection fallback"}
-        source = metadata.get("fonte") or "Normattiva"
-        yield metadata | {
-            "schema_version": 5, "vigente": metadata.get("vigente") == "true",
-            "urn": urn, "path": path.relative_to(snapshot).as_posix(),
+        yield document | {
             "canonical_urn": aliases.get(urn, urn),
             "text_complete": gazzetta.get(urn, {}).get("text_complete"),
-            "text": body, "sha256": hashlib.sha256(raw.encode()).hexdigest(),
-            "collections": collections, "fonte": source,
-            "fonte_url": metadata.get("fonte_url") or (
-                f"https://www.normattiva.it/uri-res/N2Ls?{urn}" if urn.startswith("urn:nir:")
-                else None
-            ),
+            "collections": collections,
             "snapshot_date": manifest.get("coverage_date"),
             "preserved": bool(fallback), "preservation_reason": (fallback or {}).get("reason"),
         }
@@ -169,6 +197,17 @@ def open_index(path: Path) -> Iterator[sqlite3.Connection]:
         db.close()
 
 
+def parquet_schema(keys: Iterable[str]):
+    import pyarrow as pa
+
+    return pa.schema([
+        (key, pa.list_(pa.string()) if key == "collections" else
+         pa.bool_() if key in {"vigente", "preserved", "temporal_known", "text_complete"} else
+         pa.int64() if key in {"schema_version", "version", "part"} else pa.string())
+        for key in keys
+    ])
+
+
 def _parquet(jsonl: Path, target: Path) -> None:
     import pyarrow as pa
     import pyarrow.parquet as pq
@@ -179,12 +218,7 @@ def _parquet(jsonl: Path, target: Path) -> None:
             while rows := [json.loads(line) for _, line in zip(range(1000), stream)]:
                 if writer is None:
                     # Read the known scalar/list fields as stable types even in an all-null batch.
-                    schema = pa.schema([
-                        (key, pa.list_(pa.string()) if key == "collections" else
-                         pa.bool_() if key in {"vigente", "preserved", "temporal_known", "text_complete"} else
-                         pa.int64() if key in {"schema_version", "version", "part"} else pa.string())
-                        for key in rows[0]
-                    ])
+                    schema = parquet_schema(rows[0])
                     writer = pq.ParquetWriter(target, schema, compression="zstd")
                 writer.write_table(pa.Table.from_pylist(rows, schema=writer.schema))
     finally:

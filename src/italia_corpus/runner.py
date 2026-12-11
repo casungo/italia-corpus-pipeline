@@ -5,17 +5,20 @@ from __future__ import annotations
 import math
 import os
 import signal
+import subprocess
 import sys
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime, timedelta
+from functools import partial
 from pathlib import Path
 
 from .alerts import send_alert
 from .config import GIT_TARGET_TOKEN, PUBLISH_TARGET, logger
 from .github_client import github_client, primary_token, verify_github_session
 from .healthcheck import heartbeat_path, read_failures, state_path, write_failures
+from .hf_publish import hf_token
 from .pipeline import extract_and_push, upstream_collections_are_cached
 from .snapshot import QualityGateError
 
@@ -119,7 +122,36 @@ def run_full_snapshot(root_path: str, download_cache: Path) -> None:
     if PUBLISH_TARGET == "github":
         gh = github_client()
         verify_github_session(gh)
-    extract_and_push(root_path, gh, download_cache=download_cache)
+    if repo_id := os.getenv("HF_DATASET_REPO", "").strip():
+        extract_and_push(
+            root_path, gh, download_cache=download_cache,
+            on_success=partial(_publish_snapshot_to_hf, repo_id=repo_id),
+        )
+    else:
+        extract_and_push(root_path, gh, download_cache=download_cache)
+
+
+def _publish_snapshot_to_hf(snapshot: Path, *, repo_id: str) -> None:
+    try:
+        token = hf_token()
+    except ValueError as exc:
+        logger.warning("Hugging Face publication failed: %s", exc)
+        return
+    if not token:
+        logger.warning("HF_DATASET_REPO is set without HF_TOKEN or HF_TOKEN_FILE")
+        return
+    try:
+        # Arrow and Hub clients can start native threads. Keep them out of the
+        # runner, which still needs to fork workers on the next snapshot.
+        subprocess.run(
+            [sys.executable, "-m", "italia_corpus", "publish-hf",
+             str(snapshot.parent / "hugging-face"), "--snapshot", str(snapshot),
+             f"--repo-id={repo_id}"],
+            env=os.environ | {"HF_TOKEN": token},
+            check=True,
+        )
+    except (OSError, subprocess.CalledProcessError) as exc:
+        logger.warning("Hugging Face publication failed (%s)", type(exc).__name__)
 
 
 def _snapshot_attempt(root_path: str, download_cache: Path, heartbeat: Path) -> None:
