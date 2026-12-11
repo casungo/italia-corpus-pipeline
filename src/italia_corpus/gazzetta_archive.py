@@ -12,6 +12,7 @@ import sqlite3
 import threading
 import time
 import xml.etree.ElementTree as ET
+from collections.abc import Callable
 from datetime import date, datetime, timedelta, timezone
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from html.parser import HTMLParser
@@ -601,7 +602,8 @@ def acquire_issue(collector: Collector, db: sqlite3.Connection, url: str, series
 
 def archive(destination: Path, *, since_year: int = 1861, until_year: int | None = None,
             kinds: tuple[str, ...] = ("text",), source_filter: tuple[str, ...] = (),
-            max_downloads: int | None = None, verify: bool = False, pdf_workers: int = 2) -> dict:
+            max_downloads: int | None = None, verify: bool = False, pdf_workers: int = 2,
+            on_progress: Callable[[], None] | None = None) -> dict:
     """A one-shot run; complete historical years stay cached, current years are rediscovered."""
     import fcntl
 
@@ -627,6 +629,8 @@ def archive(destination: Path, *, since_year: int = 1861, until_year: int | None
             write_json(destination / "archive-progress.json", {
                 "pid": os.getpid(), "phase": phase, **window, "downloaded_this_run": downloaded,
                 "updated_at": datetime.now(timezone.utc).isoformat()})
+            if on_progress is not None:
+                on_progress()
             return time.monotonic()
 
         progress("initializing")

@@ -596,3 +596,97 @@ def test_pending_hf_retries_on_unchanged_upstream(monkeypatch, tmp_path, stage_s
             ["fetch", "--depth=1", "--no-tags", "--", os.environ["GIT_TARGET_URL"], commit],
             ["checkout", "--detach", commit],
         ]
+
+
+def test_gazzetta_archive_loop_sleeps_check_interval_after_complete_run(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from italia_corpus import gazzetta_archive
+
+    heartbeat = tmp_path / "heartbeat"
+    monkeypatch.setenv("HEARTBEAT_FILE", str(heartbeat))
+    monkeypatch.delenv("RUNNER_STATE_FILE", raising=False)
+    monkeypatch.setenv("GAZZETTA_CHECK_INTERVAL_SECONDS", "120")
+    monkeypatch.setenv("GAZZETTA_RETRY_DELAY_SECONDS", "30")
+    monkeypatch.setenv("GAZZETTA_RUN_AT", "")
+    monkeypatch.setenv("GAZZETTA_RUN_DAYS", "")
+    monkeypatch.setenv("GAZZETTA_KINDS", "text")
+    monkeypatch.setenv("GAZZETTA_SOURCES", "atto-serie_generale-originario,testuale-regioni")
+    monkeypatch.delenv("GAZZETTA_FORCE_IPV4", raising=False)
+
+    calls: list[dict[str, object]] = []
+
+    def fake_archive(destination: Path, **kwargs: object) -> dict[str, object]:
+        calls.append({"destination": destination, **kwargs})
+        on_progress = kwargs["on_progress"]
+        assert callable(on_progress)
+        on_progress()
+        return {"downloaded_this_run": 4, "bounded_or_interrupted": False, "windows": []}
+
+    monkeypatch.setattr(gazzetta_archive, "archive", fake_archive)
+    monkeypatch.setattr(runner.time, "monotonic", lambda: 0.0)
+    sleeps = _interrupt_on_sleep(monkeypatch)
+
+    with pytest.raises(KeyboardInterrupt):
+        runner.run_gazzetta_archive_loop(tmp_path / "acquisition")
+
+    assert len(calls) == 1
+    assert calls[0]["kinds"] == ("text",)
+    assert calls[0]["source_filter"] == ("atto-serie_generale-originario", "testuale-regioni")
+    assert sleeps == [120]
+    assert heartbeat.is_file()
+    assert healthcheck.read_failures(healthcheck.state_path(heartbeat)) == 0
+    assert healthcheck.is_healthy()
+
+
+def test_gazzetta_archive_loop_retries_after_interrupted_or_failed_run(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from italia_corpus import gazzetta_archive
+
+    heartbeat = tmp_path / "heartbeat"
+    monkeypatch.setenv("HEARTBEAT_FILE", str(heartbeat))
+    monkeypatch.delenv("RUNNER_STATE_FILE", raising=False)
+    monkeypatch.setenv("GAZZETTA_CHECK_INTERVAL_SECONDS", "3600")
+    monkeypatch.setenv("GAZZETTA_RETRY_DELAY_SECONDS", "45")
+    monkeypatch.setenv("GAZZETTA_RUN_AT", "")
+    monkeypatch.setenv("GAZZETTA_RUN_DAYS", "")
+    monkeypatch.delenv("GAZZETTA_KINDS", raising=False)
+    monkeypatch.delenv("GAZZETTA_SOURCES", raising=False)
+    monkeypatch.delenv("GAZZETTA_FORCE_IPV4", raising=False)
+    monkeypatch.delenv("ALERT_WEBHOOK_URL", raising=False)
+
+    outcomes: list[object] = [
+        {"downloaded_this_run": 10, "bounded_or_interrupted": True, "windows": []},
+        {"downloaded_this_run": 0, "bounded_or_interrupted": True, "windows": []},
+        RuntimeError("upstream timeout"),
+    ]
+    observed_failures: list[int] = []
+    sleeps: list[float] = []
+
+    def fake_archive(destination: Path, **kwargs: object) -> dict[str, object]:
+        outcome = outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        assert isinstance(outcome, dict)
+        return outcome
+
+    clock = [0.0]
+    monkeypatch.setattr(runner.time, "monotonic", lambda: clock[0])
+
+    def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        observed_failures.append(healthcheck.read_failures(healthcheck.state_path(heartbeat)))
+        clock[0] += seconds
+        if not outcomes:
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(gazzetta_archive, "archive", fake_archive)
+    monkeypatch.setattr(runner.time, "sleep", fake_sleep)
+
+    with pytest.raises(KeyboardInterrupt):
+        runner.run_gazzetta_archive_loop(tmp_path / "acquisition")
+
+    assert sleeps == [45, 45, 45]
+    assert observed_failures == [0, 1, 2]
+    assert not healthcheck.is_healthy()

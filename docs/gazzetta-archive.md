@@ -95,6 +95,24 @@ connessione, redirect verso host non ufficiali o pagine di blocco. Un nuovo avvi
 dai checkpoint.
 Il comando termina con codice di errore quando ci sono finestre parziali o fallite.
 
+## Container persistente separato
+
+Per eseguire backfill e aggiornamenti incrementali in modo continuativo senza toccare il container
+Normattiva, `compose.yaml` include il servizio dedicato `gazzetta-archive` (profilo `gazzetta`),
+senza secret GitHub/Hugging Face:
+
+```bash
+docker compose --profile gazzetta up -d --build gazzetta-archive
+docker compose logs -f gazzetta-archive
+```
+
+Impostando `COMPOSE_PROFILES=gazzetta` e `GAZZETTA_ARCHIVE_DATA_DIR=/percorso/gazzetta` in `.env`,
+`docker compose up -d` avvia entrambi i container separati. Durante il backfill, in caso di
+interruzione per errori temporanei del sito, il loop riprende dai checkpoint SQLite dopo
+`GAZZETTA_RETRY_DELAY_SECONDS` (default 900 s); a backfill concluso ricontrolla ogni
+`GAZZETTA_CHECK_INTERVAL_SECONDS` (default 86400 s, o secondo `GAZZETTA_RUN_AT` /
+`GAZZETTA_RUN_DAYS`). `GAZZETTA_FORCE_IPV4=1` abilita il workaround IPv4 nel processo Python.
+
 ## Incrementale e RSS
 
 Gli RSS ufficiali sono `/rss/SG`, `/rss/S1`, `/rss/S2`, `/rss/S3`, `/rss/S4`, `/rss/S5`,

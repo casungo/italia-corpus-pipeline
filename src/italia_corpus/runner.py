@@ -36,6 +36,7 @@ from .snapshot import QualityGateError
 DEFAULT_CHECK_INTERVAL_SECONDS = 86400
 DEFAULT_FULL_RUN_INTERVAL_SECONDS = 2592000
 DEFAULT_RETRY_DELAY_SECONDS = 3600
+DEFAULT_GAZZETTA_RETRY_DELAY_SECONDS = 900
 DEFAULT_LAST_FULL_RUN_FILE = "/data/last-full-run"
 GIT_COMMIT = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 
@@ -437,4 +438,139 @@ def run_loop(root_path: str, download_cache: Path) -> None:
             continue
         last_full_run.parent.mkdir(parents=True, exist_ok=True)
         last_full_run.write_text(f"{int(time.time())}\n", encoding="ascii")
+        wait_for_next_check()
+
+
+def _truthy_env(name: str) -> bool:
+    return os.getenv(name, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _csv_env(name: str) -> tuple[str, ...]:
+    raw = os.getenv(name, "").strip()
+    return tuple(item.strip() for item in raw.split(",") if item.strip())
+
+
+@_report_abnormal_stop()
+def run_gazzetta_archive_loop(
+    destination: Path,
+    *,
+    since_year: int = 1861,
+    until_year: int | None = None,
+    kinds: tuple[str, ...] = ("text",),
+    source_filter: tuple[str, ...] = (),
+    max_downloads: int | None = None,
+    verify: bool = False,
+    pdf_workers: int = 2,
+    ipv4_only: bool = False,
+) -> None:
+    """Continuously backfill and incrementally update the local Gazzetta Ufficiale archive."""
+    from . import gazzetta_archive
+
+    _install_sigterm_handler()
+    check_interval = _seconds(
+        "GAZZETTA_CHECK_INTERVAL_SECONDS", str(DEFAULT_CHECK_INTERVAL_SECONDS)
+    )
+    retry_delay = _seconds(
+        "GAZZETTA_RETRY_DELAY_SECONDS", str(DEFAULT_GAZZETTA_RETRY_DELAY_SECONDS)
+    )
+    run_at = os.getenv("GAZZETTA_RUN_AT", "").strip()
+    raw_days = os.getenv("GAZZETTA_RUN_DAYS", "").strip()
+    days = _run_days(raw_days) if raw_days else None
+    if days and not run_at:
+        raise SystemExit("GAZZETTA_RUN_DAYS requires GAZZETTA_RUN_AT")
+    if run_at:
+        _seconds_until(run_at, days=days)
+
+    effective_kinds = kinds
+    if env_kinds := _csv_env("GAZZETTA_KINDS"):
+        effective_kinds = env_kinds
+    effective_sources = source_filter or _csv_env("GAZZETTA_SOURCES")
+
+    if ipv4_only or _truthy_env("GAZZETTA_FORCE_IPV4"):
+        from urllib3.util import connection
+
+        connection.HAS_IPV6 = False
+        logger.info("Gazzetta archive runner forced to IPv4 (HAS_IPV6=False)")
+
+    heartbeat = heartbeat_path()
+    state = state_path(heartbeat)
+    destination.mkdir(parents=True, exist_ok=True)
+
+    def wait(seconds: int) -> None:
+        deadline = time.monotonic() + seconds
+        while True:
+            _touch_heartbeat(heartbeat)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            time.sleep(min(remaining, 3600))
+
+    def wait_for_next_check() -> None:
+        delay = _seconds_until(run_at, days=days) if run_at else check_interval
+        logger.info(
+            "Next Gazzetta archive check at %s",
+            time.strftime("%Y-%m-%d %H:%M:%S %Z", time.localtime(time.time() + delay)),
+        )
+        wait(delay)
+
+    def record_failure() -> int:
+        try:
+            count = read_failures(state) + 1
+            write_failures(state, count)
+            return count
+        except (OSError, ValueError) as state_error:
+            logger.warning("Cannot update runner state %s: %s", state, state_error)
+            return 0
+
+    def reset_failures() -> None:
+        try:
+            write_failures(state, 0)
+        except OSError as state_error:
+            logger.warning("Cannot reset runner state %s: %s", state, state_error)
+
+    while True:
+        _touch_heartbeat(heartbeat)
+        try:
+            result = gazzetta_archive.archive(
+                destination,
+                since_year=since_year,
+                until_year=until_year,
+                kinds=effective_kinds,
+                source_filter=effective_sources,
+                max_downloads=max_downloads,
+                verify=verify,
+                pdf_workers=pdf_workers,
+                on_progress=lambda: _touch_heartbeat(heartbeat),
+            )
+        except Exception as exc:
+            count = record_failure()
+            logger.error("Gazzetta archive run failed (%s): %s", type(exc).__name__, exc)
+            send_alert(
+                "gazzetta_archive_failed",
+                "error",
+                "Italia Corpus Gazzetta archive failed",
+                type(exc).__name__,
+                details={"exception": type(exc).__name__, "consecutive_failures": count},
+            )
+            logger.warning("Retrying Gazzetta archive in %ds.", retry_delay)
+            wait(retry_delay)
+            continue
+
+        _touch_heartbeat(heartbeat)
+        downloaded = int(result.get("downloaded_this_run", 0) or 0)
+        if result.get("bounded_or_interrupted"):
+            if downloaded > 0:
+                reset_failures()
+            else:
+                record_failure()
+            logger.warning(
+                "Gazzetta archive paused after %d downloads; resuming in %ds.",
+                downloaded,
+                retry_delay,
+            )
+            wait(retry_delay)
+            continue
+
+        reset_failures()
+        logger.info("Gazzetta archive cycle complete (%d new downloads).", downloaded)
         wait_for_next_check()

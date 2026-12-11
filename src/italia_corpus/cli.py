@@ -238,6 +238,8 @@ def build_parser() -> argparse.ArgumentParser:
     archive.add_argument("--max-downloads", type=int)
     archive.add_argument("--pdf-workers", type=int, choices=[1, 2, 4], default=2)
     archive.add_argument("--verify", action="store_true", help="check archived binary hashes and requeue missing or damaged files")
+    archive.add_argument("--loop", action="store_true", help="continuously backfill and re-check on schedule")
+    archive.add_argument("--ipv4-only", action="store_true", help="disable IPv6 in this process for urllib3 connections")
     archive.set_defaults(handler=_gazzetta_archive)
     act = sub.add_parser("gazzetta-act", help="acquire one original act, including historical acts")
     act.add_argument("url")
@@ -320,6 +322,25 @@ def _gazzetta(args):
 
 
 def _gazzetta_archive(args):
+    if args.loop:
+        from .runner import run_gazzetta_archive_loop
+
+        run_gazzetta_archive_loop(
+            args.destination,
+            since_year=args.since_year,
+            until_year=args.until_year,
+            kinds=tuple(args.kinds),
+            source_filter=tuple(args.sources),
+            max_downloads=args.max_downloads,
+            verify=args.verify,
+            pdf_workers=args.pdf_workers,
+            ipv4_only=args.ipv4_only,
+        )
+        return 0
+    if args.ipv4_only:
+        from urllib3.util import connection
+
+        connection.HAS_IPV6 = False
     from .gazzetta_archive import archive
     result = archive(args.destination, since_year=args.since_year, until_year=args.until_year,
                      kinds=tuple(args.kinds), source_filter=tuple(args.sources), max_downloads=args.max_downloads,
