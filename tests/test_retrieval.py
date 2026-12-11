@@ -1,10 +1,12 @@
 import json
 import sqlite3
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
+from italia_corpus import dataset
 from italia_corpus.akn import akn_xml_to_markdown
 from italia_corpus.converter import (
     ConversionReport, discover_candidate, discover_candidates, render_candidates, select_canonical,
@@ -91,6 +93,68 @@ def test_prepare_is_incremental_typed_and_retains_temporal_versions(tmp_path):
     assert third["changed_documents"] == 0
     records = [json.loads(line) for line in (destination / "chunks.jsonl").read_text().splitlines()]
     assert all(row["snapshot_date"] == "2030-01-01" for row in records)
+
+
+@pytest.mark.parametrize("legacy_index", [False, True])
+def test_prepare_maintains_fts_with_rowid_lookups(tmp_path, monkeypatch, legacy_index):
+    source = snapshot(tmp_path / "source")
+    destination = tmp_path / "dataset"
+    database = destination / "search.sqlite"
+    removed_act = source / "atti/020G0009.md"
+    removed_text = removed_act.read_bytes()
+    removed_act.unlink()
+    prepare_dataset(source, destination)
+    if legacy_index:
+        with sqlite3.connect(database) as db:
+            db.execute("ALTER TABLE chunks DROP COLUMN fts_rowid")
+            db.execute("UPDATE chunks_fts SET rowid=rowid+10000")
+
+    plans = []
+    open_index = dataset.open_index
+
+    @contextmanager
+    def trace_fts_deletes(path):
+        deletes = set()
+
+        def trace(statement):
+            if statement.lstrip().startswith("DELETE FROM chunks_fts"):
+                deletes.add(statement)
+
+        with open_index(path) as db:
+            db.set_trace_callback(trace)
+            yield db
+            db.set_trace_callback(None)
+            for statement in deletes:
+                plans.append([row[3] for row in db.execute("EXPLAIN QUERY PLAN " + statement)])
+
+    monkeypatch.setattr(dataset, "open_index", trace_fts_deletes)
+    removed_act.write_bytes(removed_text)
+    assert prepare_dataset(source, destination)["changed_documents"] == 1
+    assert not plans
+    assert search(database, "abrogato", mode="lexical")
+
+    changed_act = source / "atti/042U0262.md"
+    changed_act.write_text(changed_act.read_text().replace("si acquista", "diventa esercitabile"))
+    removed_act.unlink()
+    result = prepare_dataset(source, destination)
+    assert result["changed_documents"] == result["removed_documents"] == 1
+    assert len(plans) == 2
+    for plan in plans:
+        [fts_step] = [step for step in plan if "chunks_fts VIRTUAL TABLE INDEX" in step]
+        assert fts_step.endswith(":=")
+
+    with sqlite3.connect(database) as db:
+        assert db.execute("SELECT id,title,text,rowid FROM chunks_fts ORDER BY id").fetchall() == (
+            db.execute("SELECT id,title,text,fts_rowid FROM chunks ORDER BY id").fetchall()
+        )
+    assert search(database, "esercitabile", mode="lexical")
+    assert not search(database, "acquista abrogato", mode="lexical")
+    passages = (destination / "chunks.jsonl").read_bytes()
+    plans.clear()
+    result = prepare_dataset(source, destination)
+    assert result["changed_documents"] == result["removed_documents"] == 0
+    assert not plans
+    assert (destination / "chunks.jsonl").read_bytes() == passages
 
 
 def test_chunking_bounds_and_content_hashes():

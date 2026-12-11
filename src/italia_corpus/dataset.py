@@ -155,7 +155,8 @@ def open_index(path: Path) -> Iterator[sqlite3.Connection]:
             id TEXT PRIMARY KEY, document_urn TEXT NOT NULL, anchor TEXT NOT NULL,
             valid_from TEXT, valid_to TEXT, temporal_known INTEGER NOT NULL,
             fonte TEXT, fonte_versione TEXT, tipo TEXT, data TEXT,
-            title TEXT NOT NULL, text TEXT NOT NULL, sha256 TEXT NOT NULL, record TEXT NOT NULL
+            title TEXT NOT NULL, text TEXT NOT NULL, sha256 TEXT NOT NULL, record TEXT NOT NULL,
+            fts_rowid INTEGER
         );
         CREATE INDEX IF NOT EXISTS chunk_documents ON chunks(document_urn);
         CREATE INDEX IF NOT EXISTS chunk_validity ON chunks(valid_from,valid_to);
@@ -201,10 +202,17 @@ def prepare_dataset(snapshot: Path, destination: Path, max_chars: int = 1200) ->
     changed = documents = chunks = 0
     with open_index(database) as db:
         db.execute("INSERT OR REPLACE INTO index_meta VALUES ('dataset_ready','false')")
-        db.commit()
         configuration = json.dumps({"schema": 1, "max_chars": max_chars}, sort_keys=True)
         old = db.execute("SELECT value FROM index_meta WHERE key='chunking'").fetchone()
         rebuild = old is None or old[0] != configuration
+        if not any(row["name"] == "fts_rowid" for row in db.execute("PRAGMA table_info(chunks)")):
+            db.execute("ALTER TABLE chunks ADD COLUMN fts_rowid INTEGER")
+            if not rebuild:
+                # Legacy databases assigned FTS rowids independently of chunks.
+                db.execute("""
+                    UPDATE chunks SET fts_rowid=chunks_fts.rowid FROM chunks_fts
+                    WHERE chunks.id=chunks_fts.id
+                """)
         if rebuild:
             db.execute("DELETE FROM chunks_fts")
             db.execute("DELETE FROM chunks")
@@ -228,18 +236,25 @@ def prepare_dataset(snapshot: Path, destination: Path, max_chars: int = 1200) ->
                     {k: v for k, v in document.items() if k not in volatile}, sort_keys=True
                 ).encode()).hexdigest()
                 prior = db.execute("SELECT sha256 FROM indexed_documents WHERE urn=?", (urn,)).fetchone()
-                if rebuild or prior is None or prior[0] != fingerprint:
+                if prior is None or prior[0] != fingerprint:
                     changed += 1
-                    db.execute("DELETE FROM chunks_fts WHERE id IN (SELECT id FROM chunks WHERE document_urn=?)", (urn,))
-                    db.execute("DELETE FROM chunks WHERE document_urn=?", (urn,))
+                    if prior is not None:
+                        db.execute("""
+                            DELETE FROM chunks_fts WHERE rowid IN (
+                                SELECT fts_rowid FROM chunks WHERE document_urn=?
+                            )
+                        """, (urn,))
+                        db.execute("DELETE FROM chunks WHERE document_urn=?", (urn,))
                     for chunk in chunk_records(document, max_chars):
-                        db.execute("INSERT INTO chunks VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (
+                        fts_rowid = db.execute("INSERT INTO chunks_fts VALUES (?,?,?)", (
+                            chunk["id"], chunk["title"], chunk["text"],
+                        )).lastrowid
+                        db.execute("INSERT INTO chunks VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (
                             chunk["id"], urn, chunk["anchor"], chunk["valid_from"], chunk["valid_to"],
                             chunk["temporal_known"], chunk["fonte"], chunk.get("fonte_versione"),
                             chunk.get("tipo"), chunk.get("data"), chunk["title"], chunk["text"],
-                            chunk["sha256"], json.dumps(chunk, ensure_ascii=False),
+                            chunk["sha256"], json.dumps(chunk, ensure_ascii=False), fts_rowid,
                         ))
-                        db.execute("INSERT INTO chunks_fts VALUES (?,?,?)", (chunk["id"], chunk["title"], chunk["text"]))
                     db.execute("INSERT OR REPLACE INTO indexed_documents VALUES (?,?)", (urn, fingerprint))
                 for row in db.execute("SELECT id,record FROM chunks WHERE document_urn=? ORDER BY id", (urn,)):
                     chunks += 1
@@ -251,9 +266,19 @@ def prepare_dataset(snapshot: Path, destination: Path, max_chars: int = 1200) ->
                         db.execute("UPDATE chunks SET record=? WHERE id=?", (encoded, row[0]))
                     passages.write(encoded + "\n")
             removed = db.execute("SELECT count(*) FROM indexed_documents WHERE urn NOT IN (SELECT urn FROM seen)").fetchone()[0]
-            db.execute("DELETE FROM chunks_fts WHERE id IN (SELECT id FROM chunks WHERE document_urn NOT IN (SELECT urn FROM seen))")
-            db.execute("DELETE FROM chunks WHERE document_urn NOT IN (SELECT urn FROM seen)")
-            db.execute("DELETE FROM indexed_documents WHERE urn NOT IN (SELECT urn FROM seen)")
+            if removed:
+                removed_chunks = """
+                    document_urn IN (
+                        SELECT urn FROM indexed_documents WHERE urn NOT IN (SELECT urn FROM seen)
+                    )
+                """
+                db.execute(f"""
+                    DELETE FROM chunks_fts WHERE rowid IN (
+                        SELECT fts_rowid FROM chunks WHERE {removed_chunks}
+                    )
+                """)
+                db.execute(f"DELETE FROM chunks WHERE {removed_chunks}")
+                db.execute("DELETE FROM indexed_documents WHERE urn NOT IN (SELECT urn FROM seen)")
             db.execute("INSERT OR REPLACE INTO index_meta VALUES ('chunking',?)", (configuration,))
             temporal = dict(db.execute("SELECT temporal_known,count(*) FROM chunks GROUP BY temporal_known"))
     for name in ("documents", "chunks"):
