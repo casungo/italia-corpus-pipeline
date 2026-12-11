@@ -5,28 +5,41 @@ from __future__ import annotations
 import hashlib
 import heapq
 import json
+import os
 import re
+import sqlite3
 import time
 from collections.abc import Sequence
 from pathlib import Path
 
 from .akn import _iso_date
-from .dataset import open_index, write_json
 from .config import WORKER_PROCESSES
+from .dataset import _chunk_record, open_index, write_json
 
 GEMMA = "google/embeddinggemma-2"
 E5 = "intfloat/multilingual-e5-small"
 
 
 class Encoder:
-    def __init__(self, model: str, revision: str | None = None, dimensions: int | None = None):
+    inference_batch_size = 16
+
+    def __init__(
+        self, model: str, revision: str | None = None, dimensions: int | None = None, *,
+        inference_batch_size: int | None = None, precision: str = "float32",
+    ):
         if model not in {GEMMA, E5}:
             raise ValueError(f"supported models: {GEMMA}, {E5}")
+        if precision not in {"float32", "float16", "bfloat16"}:
+            raise ValueError("precision must be float32, float16, or bfloat16")
+        if inference_batch_size is not None and inference_batch_size < 1:
+            raise ValueError("inference_batch_size must be positive")
         import torch
         from huggingface_hub import HfApi
         from sentence_transformers import SentenceTransformer
 
-        torch.set_num_threads(WORKER_PROCESSES)
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        if device == "cpu" or "WORKER_PROCESSES" in os.environ:
+            torch.set_num_threads(WORKER_PROCESSES)
         revision = revision or HfApi().model_info(model).sha
         if not revision or not re.fullmatch(r"[0-9a-f]{40}", revision):
             raise ValueError("model revision must be an immutable commit SHA")
@@ -38,10 +51,16 @@ class Encoder:
                        "dtype": "float32", "normalize": True, "prompt_version": 1}
         if model == E5:
             self.config["long_passages"] = "character_weighted_windows_v1"
+        if precision != "float32":
+            self.config["precision"] = precision
+        if inference_batch_size is not None and inference_batch_size != self.inference_batch_size:
+            # Batch shape can change the stored float32 values.
+            self.inference_batch_size = inference_batch_size
+            self.config["inference_batch_size"] = inference_batch_size
         self.model = SentenceTransformer(
-            model, revision=revision, device="cuda" if torch.cuda.is_available() else "cpu",
+            model, revision=revision, device=device,
             trust_remote_code=False,
-            model_kwargs={"dtype": torch.float32},
+            model_kwargs={"dtype": getattr(torch, precision)},
             config_kwargs={"vision_config": None, "audio_config": None} if model == GEMMA else {},
         )
 
@@ -84,9 +103,10 @@ class Encoder:
         # Restore the original left-to-right order before inference and float32 pooling.
         windows.sort()
         texts = [value for _, _, value in windows]
-        # Changing the inference batch size can change the stored float32 values.
-        vectors = self.model.encode(texts, batch_size=16, show_progress_bar=False,
-                                    convert_to_numpy=True, normalize_embeddings=False, prompt="")
+        vectors = self.model.encode(
+            texts, batch_size=self.inference_batch_size, show_progress_bar=False,
+            convert_to_numpy=True, normalize_embeddings=False, prompt="",
+        )
         vectors = np.asarray(vectors[:, :self.config["dimensions"]], dtype=np.float32)
         pooled = np.zeros((len(rows), self.config["dimensions"]), dtype=np.float32)
         for (owner, _, value), vector in zip(windows, vectors, strict=True):
@@ -98,6 +118,69 @@ class Encoder:
         return vectors / norms
 
 
+def _can_skip_attestation_write(error: sqlite3.OperationalError) -> bool:
+    return error.sqlite_errorcode & 0xFF in {sqlite3.SQLITE_READONLY, sqlite3.SQLITE_BUSY}
+
+
+def _install_attestations(db: sqlite3.Connection) -> None:
+    # Keep one generation for the corpus and invalidate individual models on vector writes.
+    # Deleting the token keeps the invalidation cheap across a bulk update.
+    if db.execute("SELECT 1 FROM sqlite_schema WHERE name='embedding_attestations'").fetchone():
+        return
+    triggers = [
+        f"""CREATE TRIGGER IF NOT EXISTS chunks_attestation_{event} AFTER {event} ON chunks
+            BEGIN DELETE FROM index_meta WHERE key='embedding_generation'; END;"""
+        for event in ("INSERT", "UPDATE", "DELETE")
+    ]
+    triggers.extend(
+        f"""CREATE TRIGGER IF NOT EXISTS embeddings_attestation_{event} AFTER {event} ON embeddings
+            BEGIN DELETE FROM embedding_attestations WHERE {condition}; END;"""
+        for event, condition in (
+            ("INSERT", "model_key=NEW.model_key"),
+            ("UPDATE", "model_key IN (OLD.model_key, NEW.model_key)"),
+            ("DELETE", "model_key=OLD.model_key"),
+        )
+    )
+    db.executescript("""
+        BEGIN IMMEDIATE;
+        CREATE TABLE IF NOT EXISTS embedding_attestations (
+            model_key TEXT PRIMARY KEY, generation TEXT NOT NULL
+        );
+    """ + "\n".join(triggers) + "\nCOMMIT;")
+
+
+def _attest(db: sqlite3.Connection, model_key: str) -> None:
+    db.execute("""
+        INSERT OR IGNORE INTO index_meta VALUES ('embedding_generation',lower(hex(randomblob(16))))
+    """)
+    db.execute("""
+        INSERT OR REPLACE INTO embedding_attestations
+        SELECT ?,value FROM index_meta WHERE key='embedding_generation'
+    """, (model_key,))
+
+
+def _embeddings_complete(db: sqlite3.Connection, model_key: str, count: int, total: int) -> bool:
+    # Matching counts rule out orphan vectors once every chunk has a matching embedding.
+    return count == total and db.execute("""
+        SELECT 1 FROM chunks c LEFT JOIN embeddings e
+        ON e.chunk_id=c.id AND e.model_key=? AND e.sha256=c.sha256
+        WHERE e.chunk_id IS NULL LIMIT 1
+    """, (model_key,)).fetchone() is None
+
+
+def _embedding_counts(db: sqlite3.Connection, model_key: str) -> tuple[int, int]:
+    count = db.execute(
+        "SELECT count(*) FROM embeddings WHERE model_key=?", (model_key,),
+    ).fetchone()[0]
+    return count, db.execute("SELECT count(*) FROM chunks").fetchone()[0]
+
+
+def _require_ready(db: sqlite3.Connection) -> None:
+    ready = db.execute("SELECT value FROM index_meta WHERE key='dataset_ready'").fetchone()
+    if ready and ready[0] != "true":
+        raise ValueError("dataset preparation is incomplete; run prepare to resume")
+
+
 def build_embeddings(
     database: Path, encoder: Encoder, batch_size: int = 32, *, fetch_batch_size: int = 512,
 ) -> dict:
@@ -106,6 +189,8 @@ def build_embeddings(
         raise ValueError("batch_size must be positive")
     if fetch_batch_size < 1:
         raise ValueError("fetch_batch_size must be positive")
+    import numpy as np
+
     # Keep the same rows together in Encoder.encode regardless of the SQLite page size.
     page_size = max(batch_size, fetch_batch_size - fetch_batch_size % batch_size)
     configuration = json.dumps(encoder.config, sort_keys=True)
@@ -113,9 +198,7 @@ def build_embeddings(
     started = time.perf_counter()
     encoded = 0
     with open_index(database) as db:
-        ready = db.execute("SELECT value FROM index_meta WHERE key='dataset_ready'").fetchone()
-        if ready and ready[0] != "true":
-            raise ValueError("dataset preparation is incomplete; run prepare to resume")
+        _require_ready(db)
         db.executescript("""
             CREATE TABLE IF NOT EXISTS embedding_models (key TEXT PRIMARY KEY, config TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS embeddings (
@@ -124,8 +207,10 @@ def build_embeddings(
                 PRIMARY KEY(model_key, chunk_id)
             );
         """)
+        _install_attestations(db)
         db.execute("INSERT OR IGNORE INTO embedding_models VALUES (?,?)", (model_key, configuration))
         db.commit()
+        data_version = db.execute("PRAGMA data_version").fetchone()[0]
         last_chunk_id: str | None = None
         while True:
             after = "AND c.id>?" if last_chunk_id is not None else ""
@@ -143,9 +228,9 @@ def build_embeddings(
             embeddings: list[tuple[str, str, str, bytes]] = []
             for offset in range(0, len(rows), batch_size):
                 batch = rows[offset:offset + batch_size]
-                vectors = encoder.encode([dict(row) for row in batch])
+                vectors = np.ascontiguousarray(encoder.encode([dict(row) for row in batch]), dtype="<f4")
                 embeddings.extend(
-                    (model_key, row["id"], row["sha256"], vector.astype("<f4").tobytes())
+                    (model_key, row["id"], row["sha256"], vector.tobytes())
                     for row, vector in zip(batch, vectors, strict=True)
                 )
                 encoded += len(batch)
@@ -154,12 +239,22 @@ def build_embeddings(
             db.executemany("INSERT OR REPLACE INTO embeddings VALUES (?,?,?,?)", embeddings)
             db.commit()
             last_chunk_id = rows[-1]["id"]
+        db.execute("BEGIN IMMEDIATE")
+        _require_ready(db)
         db.execute("DELETE FROM embeddings WHERE chunk_id NOT IN (SELECT id FROM chunks)")
-        count = db.execute("SELECT count(*) FROM embeddings WHERE model_key=?", (model_key,)).fetchone()[0]
-        total = db.execute("SELECT count(*) FROM chunks").fetchone()[0]
-        db.execute("INSERT OR REPLACE INTO index_meta VALUES ('active_model',?)", (model_key,))
+        count, total = _embedding_counts(db, model_key)
+        # A concurrent write may have changed a chunk before the last processed ID.
+        unchanged = data_version == db.execute("PRAGMA data_version").fetchone()[0]
+        complete = count == total and (
+            unchanged or _embeddings_complete(db, model_key, count, total)
+        )
+        if complete:
+            _attest(db, model_key)
+            db.execute("INSERT OR REPLACE INTO index_meta VALUES ('active_model',?)", (model_key,))
+        db.commit()
+        db.execute("PRAGMA wal_checkpoint(PASSIVE)")
     result = {"model_key": model_key, **encoder.config, "encoded": encoded, "total": total,
-              "vectors": count, "complete": count == total,
+              "vectors": count, "complete": complete,
               "elapsed_seconds": time.perf_counter() - started,
               "vector_bytes": count * encoder.config["dimensions"] * 4}
     write_json(database.with_name(f"embeddings-{model_key[:12]}.json"), result)
@@ -182,6 +277,57 @@ def _filters(vigente_al: str | None, source: str | None, tipo: str | None,
     return sql, values
 
 
+def _semantic_matches(
+    cursor: sqlite3.Cursor, vector, pool: int,
+) -> list[tuple[float, str]]:
+    import numpy as np
+
+    best: list[tuple[float, str]] = []
+    while rows := cursor.fetchmany(4096):
+        matrix = np.frombuffer(b"".join(row[1] for row in rows), dtype="<f4").reshape(len(rows), -1)
+        similarities = matrix @ vector
+        candidates = np.arange(len(rows))
+        if len(best) == pool:
+            candidates = np.flatnonzero(similarities >= best[0][0])
+        if len(candidates) > pool:
+            values = similarities[candidates]
+            cutoff = np.partition(values, len(values) - pool)[len(values) - pool]
+            higher = candidates[values > cutoff]
+            # Rows are ordered by ID, so the last equal scores win the tuple tie-break.
+            ties = candidates[values == cutoff][-(pool - len(higher)):]
+            candidates = np.concatenate((higher, ties))
+        for index in candidates:
+            item = (float(similarities[index]), rows[index][0])
+            if len(best) < pool:
+                heapq.heappush(best, item)
+            elif item > best[0]:
+                heapq.heapreplace(best, item)
+    return sorted(best, reverse=True)
+
+
+def _search_records(db: sqlite3.Connection, identifiers: list[str]) -> dict[str, dict]:
+    if not identifiers:
+        return {}
+    storage = db.execute("SELECT value FROM index_meta WHERE key='storage_schema'").fetchone()
+    slim = storage is not None and storage[0] == "2"
+    has_metadata = any(row["name"] == "document_record" for row in
+                       db.execute("PRAGMA table_info(indexed_documents)"))
+    fields = ",c.document_urn,c.anchor,c.valid_from,c.valid_to,c.temporal_known,c.title,c.text,c.sha256"
+    metadata = "d.document_record" if has_metadata else "NULL AS document_record"
+    join = "LEFT JOIN indexed_documents d ON d.urn=c.document_urn" if has_metadata else ""
+    placeholders = ",".join("?" for _ in identifiers)
+    return {
+        row["id"]: _chunk_record(
+            row, json.loads(row["document_record"]) if row["document_record"] is not None else None,
+            slim,
+        )
+        for row in db.execute(
+            f"SELECT c.id,c.record,{metadata}{fields if slim else ''} "
+            f"FROM chunks c {join} WHERE c.id IN ({placeholders})", identifiers,
+        )
+    }
+
+
 def search(database: Path, query: str, *, mode: str = "hybrid", limit: int = 10,
            vigente_al: str | None = None, source: str | None = None, tipo: str | None = None,
            include_unknown: bool = False, source_format: str | None = None,
@@ -199,9 +345,23 @@ def search(database: Path, query: str, *, mode: str = "hybrid", limit: int = 10,
     scores: dict[str, float] = {}
     pool = max(100, limit * 5)
     with open_index(database) as db:
-        ready = db.execute("SELECT value FROM index_meta WHERE key='dataset_ready'").fetchone()
-        if ready and ready[0] != "true":
-            raise ValueError("dataset preparation is incomplete; run prepare to resume")
+        has_embeddings = mode != "lexical" and db.execute(
+            "SELECT 1 FROM sqlite_schema WHERE name='embeddings'",
+        ).fetchone() is not None
+        attestations = has_embeddings
+        if attestations:
+            try:
+                _install_attestations(db)
+            except sqlite3.OperationalError as error:
+                if not _can_skip_attestation_write(error):
+                    raise
+                db.rollback()
+                attestations = False
+        # A writer can invalidate a generation while the query is running. Read ranks,
+        # vectors and records from the same SQLite snapshot as the freshness check.
+        db.execute("BEGIN")
+        _require_ready(db)
+        pending_attestation = None
         if mode in {"lexical", "hybrid"}:
             expression = " OR ".join('"' + token + '"' for token in tokens[:64])
             lexical = [row[0] for row in db.execute(
@@ -210,49 +370,64 @@ def search(database: Path, query: str, *, mode: str = "hybrid", limit: int = 10,
                 [expression, *values, pool],
             )]
         if mode in {"semantic", "hybrid"}:
-            import numpy as np
-
             active = db.execute("SELECT value FROM index_meta WHERE key='active_model'").fetchone()
             model_key = model_key or (active[0] if active else None)
             if not model_key:
                 raise ValueError("no embedding index; run embed first or select lexical mode")
-            config_row = db.execute("SELECT config FROM embedding_models WHERE key=?", (model_key,)).fetchone()
+            config_row = db.execute(
+                "SELECT config FROM embedding_models WHERE key=?", (model_key,),
+            ).fetchone() if has_embeddings else None
             if config_row is None:
                 raise ValueError("unknown embedding model key")
-            if db.execute("""
-                SELECT 1 FROM chunks c LEFT JOIN embeddings e
-                ON e.chunk_id=c.id AND e.model_key=? AND e.sha256=c.sha256
-                WHERE e.chunk_id IS NULL LIMIT 1
-            """, (model_key,)).fetchone():
-                raise ValueError("embedding index incomplete or stale; run embed to resume")
+            fresh = attestations and db.execute("""
+                SELECT 1 FROM embedding_attestations a JOIN index_meta m
+                ON m.key='embedding_generation' AND m.value=a.generation
+                WHERE a.model_key=?
+            """, (model_key,)).fetchone() is not None
+            if not fresh:
+                if not _embeddings_complete(db, model_key, *_embedding_counts(db, model_key)):
+                    raise ValueError("embedding index incomplete or stale; run embed to resume")
+                if attestations:
+                    pending_attestation = model_key
             config = json.loads(config_row[0])
-            encoder = encoder or Encoder(config["model"], config["revision"], config["dimensions"])
+            encoder = encoder or Encoder(
+                config["model"], config["revision"], config["dimensions"],
+                inference_batch_size=config.get("inference_batch_size"),
+                precision=config.get("precision", "float32"),
+            )
             if encoder.config != config:
                 raise ValueError("query encoder does not match the embedding index")
             vector = encoder.encode([query], query=True)[0]
-            cursor = db.execute(
-                "SELECT c.id,e.vector FROM chunks c JOIN embeddings e ON e.chunk_id=c.id "
-                "AND e.sha256=c.sha256 WHERE e.model_key=?" + filters,
-                [model_key, *values],
-            )
-            best: list[tuple[float, str]] = []
-            while rows := cursor.fetchmany(4096):
-                matrix = np.frombuffer(b"".join(row[1] for row in rows), dtype="<f4").reshape(len(rows), -1)
-                similarities = matrix @ vector
-                for row, similarity in zip(rows, similarities, strict=True):
-                    item = (float(similarity), row[0])
-                    if len(best) < pool:
-                        heapq.heappush(best, item)
-                    elif item > best[0]:
-                        heapq.heapreplace(best, item)
-            semantic = [identifier for _, identifier in sorted(best, reverse=True)]
-            scores.update({identifier: score for score, identifier in best})
+            cursor = db.cursor()
+            cursor.row_factory = None
+            if attestations and not filters:
+                cursor.execute(
+                    "SELECT chunk_id,vector FROM embeddings WHERE model_key=? ORDER BY chunk_id",
+                    (model_key,),
+                )
+            else:
+                cursor.execute(
+                    "SELECT c.id,e.vector FROM chunks c JOIN embeddings e ON e.chunk_id=c.id "
+                    "AND e.sha256=c.sha256 WHERE e.model_key=?" + filters + " ORDER BY e.chunk_id",
+                    [model_key, *values],
+                )
+            matches = _semantic_matches(cursor, vector, pool)
+            semantic = [identifier for _, identifier in matches]
+            scores = {identifier: score for score, identifier in matches}
         fused: dict[str, float] = {}
         for ranking in (lexical, semantic):
             for rank, identifier in enumerate(ranking, 1):
                 fused[identifier] = fused.get(identifier, 0) + 1 / (60 + rank)
         identifiers = sorted(fused, key=lambda key: (-fused[key], key))[:limit]
-        return [json.loads(db.execute("SELECT record FROM chunks WHERE id=?", (identifier,)).fetchone()[0])
+        records = _search_records(db, identifiers)
+        if pending_attestation is not None:
+            try:
+                _attest(db, pending_attestation)
+            except sqlite3.OperationalError as error:
+                if not _can_skip_attestation_write(error):
+                    raise
+                db.rollback()
+        return [records[identifier]
                 | {"score": fused[identifier], "similarity": scores.get(identifier)}
                 for identifier in identifiers]
 

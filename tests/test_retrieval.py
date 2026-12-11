@@ -1,5 +1,7 @@
 import hashlib
 import json
+import random
+import re
 import sqlite3
 import sys
 from contextlib import contextmanager
@@ -9,7 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from italia_corpus import dataset
+from italia_corpus import dataset, retrieval
 from italia_corpus.akn import akn_xml_to_markdown
 from italia_corpus.converter import (
     ConversionReport, discover_candidate, discover_candidates, render_candidates, select_canonical,
@@ -98,6 +100,107 @@ def test_prepare_is_incremental_typed_and_retains_temporal_versions(tmp_path):
     assert all(row["snapshot_date"] == "2030-01-01" for row in records)
 
 
+def test_index_only_updates_sqlite_and_leaves_existing_exports_alone(tmp_path, monkeypatch):
+    import pyarrow as pa
+
+    source = snapshot(tmp_path / "source")
+    destination = tmp_path / "dataset"
+    database = destination / "search.sqlite"
+
+    def forbid_exports(*args):
+        pytest.fail("index-only preparation opened an export writer")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(dataset, "_export_records", forbid_exports)
+        first = prepare_dataset(source, destination, index_only=True)
+    assert first["chunks"] > 0
+    assert {file.name for file in destination.iterdir()} == {
+        "search.sqlite", "SOURCE_CONDITIONS.md", "dataset.json",
+    }
+
+    def forbid_jsonl_reread(*args):
+        pytest.fail("preparation reread JSONL to write Parquet")
+
+    monkeypatch.setattr(dataset, "_parquet", forbid_jsonl_reread)
+    assert prepare_dataset(source, destination)["changed_documents"] == 0
+    assert pa.cpu_count() == dataset.WORKER_PROCESSES
+    exports = {
+        name: (destination / name).read_bytes()
+        for name in ("documents.jsonl", "documents.parquet", "chunks.jsonl", "chunks.parquet")
+    }
+    (source / "atti/020G0009.md").unlink()
+    monkeypatch.setattr(dataset, "_export_records", forbid_exports)
+    result = prepare_dataset(source, destination, index_only=True)
+    assert result["removed_documents"] == 1 and result["chunks"] < first["chunks"]
+    assert json.loads((destination / "dataset.json").read_text()) == result
+    assert not search(database, "abrogato", mode="lexical")
+    assert all((destination / name).read_bytes() == contents for name, contents in exports.items())
+
+
+@pytest.mark.parametrize("legacy_index", [False, True])
+def test_provenance_refresh_keeps_chunk_rows_and_attested_embeddings(tmp_path, legacy_index):
+    import pyarrow.parquet as pq
+
+    source = snapshot(tmp_path / "source")
+    destination = tmp_path / "dataset"
+    database = destination / "search.sqlite"
+    prepare_dataset(source, destination)
+    initial = [json.loads(line) for line in (destination / "chunks.jsonl").read_text().splitlines()]
+    with sqlite3.connect(database) as db:
+        if legacy_index:
+            db.execute("DELETE FROM index_meta WHERE key='storage_schema'")
+            db.execute("ALTER TABLE indexed_documents DROP COLUMN document_record")
+            db.execute("ALTER TABLE chunks DROP COLUMN fts_rowid")
+            db.executemany("UPDATE chunks SET record=? WHERE id=?", (
+                (json.dumps(row, ensure_ascii=False), row["id"]) for row in initial
+            ))
+        else:
+            for record, in db.execute("SELECT record FROM chunks"):
+                assert set(json.loads(record)) == {"version", "kind", "part"}
+        # A DELETE followed by reinsertion could leave identical row values.
+        for action in ("INSERT", "UPDATE", "DELETE"):
+            db.execute(f"""
+                CREATE TRIGGER reject_chunk_{action} BEFORE {action} ON chunks
+                BEGIN SELECT RAISE(FAIL, 'provenance refresh rewrote a chunk'); END
+            """)
+
+    encoder = FakeEncoder()
+    assert build_embeddings(database, encoder)["complete"]
+    before = search(database, "capacità", mode="semantic", encoder=encoder)
+    target = source / "atti/042U0262.md"
+    urn = next(row["document_urn"] for row in initial if row["path"] == "atti/042U0262.md")
+    raw = re.sub(r"(?m)^acquisito_il: .*", "acquisito_il: 2030-01-01", target.read_text())
+    target.write_text(raw, encoding="utf-8")
+    manifest_path = source / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest.update(coverage_date="2030-01-01", fallbacks=[{"urn": urn, "reason": "source fallback"}])
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    assert prepare_dataset(source, destination)["changed_documents"] == 0
+    records = [json.loads(line) for line in (destination / "chunks.jsonl").read_text().splitlines()]
+    assert pq.read_table(destination / "chunks.parquet").to_pylist() == records
+    assert all(row["snapshot_date"] == "2030-01-01" for row in records)
+    assert {row["id"]: row["sha256"] for row in records} == {
+        row["id"]: row["sha256"] for row in initial
+    }
+    for row in records:
+        if row["document_urn"] == urn:
+            assert row["preserved"] and row["preservation_reason"] == "source fallback"
+            assert row["acquisito_il"] == "2030-01-01"
+            assert row["source_sha256"] == hashlib.sha256(raw.encode()).hexdigest()
+
+    with sqlite3.connect(database) as db:
+        assert db.execute("""
+            SELECT 1 FROM embedding_attestations a JOIN index_meta m
+            ON m.key='embedding_generation' AND m.value=a.generation
+        """).fetchone()
+    after = search(database, "capacità", mode="semantic", encoder=encoder)
+    expected = {row["id"]: row for row in records}
+    assert after == [expected[row["id"]] | {
+        "score": row["score"], "similarity": row["similarity"],
+    } for row in before]
+
+
 @pytest.mark.parametrize("legacy_index", [False, True])
 def test_prepare_maintains_fts_with_rowid_lookups(tmp_path, monkeypatch, legacy_index):
     source = snapshot(tmp_path / "source")
@@ -147,6 +250,7 @@ def test_prepare_maintains_fts_with_rowid_lookups(tmp_path, monkeypatch, legacy_
         assert fts_step.endswith(":=")
 
     with sqlite3.connect(database) as db:
+        db.execute("INSERT INTO chunks_fts(chunks_fts) VALUES ('integrity-check')")
         assert db.execute("SELECT id,title,text,rowid FROM chunks_fts ORDER BY id").fetchall() == (
             db.execute("SELECT id,title,text,fts_rowid FROM chunks ORDER BY id").fetchall()
         )
@@ -167,6 +271,45 @@ def test_chunking_bounds_and_content_hashes():
     assert len(chunks) > 1 and max(len(c["text"]) for c in chunks) <= 200
     assert len({c["id"] for c in chunks}) == len(chunks)
     assert all(c["temporal_known"] is False for c in chunks)
+
+
+def test_index_based_pieces_match_suffix_splitting():
+    def suffix_pieces(text, max_chars):
+        while len(text) > max_chars:
+            boundary = max(text.rfind("\n\n", 0, max_chars), text.rfind(". ", 0, max_chars))
+            if boundary < max_chars // 2:
+                boundary = text.rfind(" ", 0, max_chars)
+            if boundary <= 0:
+                boundary = max_chars
+            yield text[:boundary].strip()
+            text = text[boundary:].strip()
+        if text:
+            yield text
+
+    inputs = [
+        "", " \u2003\xa0", " \u2003\x85parola\xa0\u202f ",
+        "\n\n".join(("Primo paragrafo. Seconda frase " * 11, "Nuovo paragrafo. " * 37)),
+        "\u2003" * 129 + "é" * 289 + "\u202f" * 253,
+        ("abc\u3000def. \n\n" + "ø" * 137 + " ! ") * 1900,
+    ]
+    randomizer = random.Random(792)
+    alphabet = ["x", ".", "\n", " ", "\t", "à", "\u2003", "\xa0", "\x1f"]
+    for limit in (1, 2, 7, 100, 101, 1200):
+        for text in inputs[:-1] + [
+            "".join(randomizer.choices(alphabet, k=length))
+            for length in (limit - 1, limit, limit + 1, 2 * limit + 1, 5 * limit - 1)
+        ]:
+            assert list(dataset._pieces(text, limit)) == list(suffix_pieces(text, limit))
+    for limit in (100, 1200):
+        assert list(dataset._pieces(inputs[-1], limit)) == list(suffix_pieces(inputs[-1], limit))
+
+    raw = " \u2003" + "Paragrafo [link](https://example.org) <a id=\"x\"></a>.\n\n" * 120
+    chunks = chunk_records({"urn": "urn:test", "text": raw, "titolo": "Titolo"}, 101)
+    pieces = suffix_pieces(("Paragrafo link .\n\n" * 120).strip(), 101)
+    for number, (chunk, text) in enumerate(zip(chunks, pieces, strict=True)):
+        assert chunk["id"] == f"urn:test#documento:1:{number}"
+        assert chunk["text"] == text
+        assert chunk["sha256"] == hashlib.sha256(("Titolo\n" + text).encode()).hexdigest()
 
 
 def test_embedding_resume_filters_and_hybrid_retrieval(tmp_path):
@@ -191,6 +334,125 @@ def test_embedding_resume_filters_and_hybrid_retrieval(tmp_path):
         db.execute("UPDATE chunks SET sha256='changed' WHERE id=(SELECT id FROM chunks LIMIT 1)")
     with pytest.raises(ValueError, match="incomplete or stale"):
         search(database, "capacità", encoder=model)
+
+
+@pytest.mark.parametrize("initially_attested", [False, True])
+def test_search_attests_once_and_uses_direct_vector_scan(tmp_path, monkeypatch, initially_attested):
+    source = snapshot(tmp_path / "source")
+    destination = tmp_path / "dataset"
+    database = destination / "search.sqlite"
+    prepare_dataset(source, destination, index_only=True)
+    encoder = FakeEncoder()
+    build_embeddings(database, encoder)
+    if not initially_attested:
+        with sqlite3.connect(database) as db:
+            for table in ("chunks", "embeddings"):
+                for event in ("INSERT", "UPDATE", "DELETE"):
+                    db.execute(f"DROP TRIGGER {table}_attestation_{event}")
+            db.execute("DROP TABLE embedding_attestations")
+            db.execute("DELETE FROM index_meta WHERE key='embedding_generation'")
+
+    statements = []
+
+    @contextmanager
+    def trace_search(path):
+        with dataset.open_index(path) as db:
+            db.set_trace_callback(statements.append)
+            yield db
+
+    monkeypatch.setattr(retrieval, "open_index", trace_search)
+    first = search(database, "capacità", mode="semantic", encoder=encoder, limit=3)
+    assert first
+    assert sum("LEFT JOIN embeddings e" in sql for sql in statements) == (not initially_attested)
+    assert sum("FROM chunks c " in sql and "c.id IN (" in sql for sql in statements) == 1
+    statements.clear()
+    assert search(database, "capacità", mode="semantic", encoder=encoder, limit=3) == first
+    assert not any("LEFT JOIN embeddings e" in sql for sql in statements)
+    assert any("SELECT chunk_id,vector FROM embeddings" in sql for sql in statements)
+
+
+@pytest.mark.parametrize("mutation", [
+    "UPDATE chunks SET sha256='wrong' WHERE id=(SELECT min(id) FROM chunks)",
+    "DELETE FROM chunks WHERE id=(SELECT min(id) FROM chunks)",
+    "UPDATE embeddings SET sha256='wrong' WHERE chunk_id=(SELECT min(chunk_id) FROM embeddings)",
+    "DELETE FROM embeddings WHERE chunk_id=(SELECT min(chunk_id) FROM embeddings)",
+    "INSERT INTO embeddings SELECT model_key,'orphan',sha256,vector FROM embeddings LIMIT 1",
+])
+def test_raw_sql_mutations_invalidate_attested_embeddings(tmp_path, mutation):
+    source = snapshot(tmp_path / "source")
+    destination = tmp_path / "dataset"
+    database = destination / "search.sqlite"
+    prepare_dataset(source, destination, index_only=True)
+    encoder = FakeEncoder()
+    assert build_embeddings(database, encoder)["complete"]
+    assert search(database, "capacità", mode="semantic", encoder=encoder)
+    with sqlite3.connect(database) as db:
+        db.execute(mutation)
+    with pytest.raises(ValueError, match="incomplete or stale"):
+        search(database, "capacità", mode="semantic", encoder=encoder)
+    assert build_embeddings(database, encoder)["complete"]
+    assert search(database, "capacità", mode="semantic", encoder=encoder)
+
+
+def test_search_cannot_attest_an_old_snapshot_after_concurrent_mutation(tmp_path, monkeypatch):
+    source = snapshot(tmp_path / "source")
+    destination = tmp_path / "dataset"
+    database = destination / "search.sqlite"
+    prepare_dataset(source, destination, index_only=True)
+    encoder = FakeEncoder()
+    build_embeddings(database, encoder)
+    with sqlite3.connect(database) as db:
+        db.execute("DELETE FROM embedding_attestations")
+
+    encode = encoder.encode
+
+    def mutate_during_query(rows, *, query=False):
+        assert query
+        with sqlite3.connect(database) as db:
+            db.execute("UPDATE chunks SET sha256='wrong' WHERE id=(SELECT min(id) FROM chunks)")
+        return encode(rows, query=query)
+
+    monkeypatch.setattr(encoder, "encode", mutate_during_query)
+    assert search(database, "capacità", mode="semantic", encoder=encoder)
+    with sqlite3.connect(database) as db:
+        assert db.execute("SELECT count(*) FROM embedding_attestations").fetchone()[0] == 0
+    with pytest.raises(ValueError, match="incomplete or stale"):
+        search(database, "capacità", mode="semantic", encoder=encoder)
+
+
+def test_vector_search_matches_exact_ranking_across_blocks_and_ties(tmp_path):
+    np = pytest.importorskip("numpy")
+    database = tmp_path / "search.sqlite"
+    identifiers = [f"chunk-{index:04}" for index in range(4300)] + ["chunk-é", "chunk-𐌀"]
+
+    def similarity(identifier):
+        return 0.75 if identifier[-1] in "024é𐌀" else 0.25
+
+    class TiedEncoder(FakeEncoder):
+        def encode(self, rows, *, query=False):
+            if query:
+                return np.array([[1., 0., 0.]], dtype=np.float32)
+            return np.array([
+                [similarity(row["id"]), 0., 0.] for row in rows
+            ], dtype=np.float32)
+
+    with dataset.open_index(database) as db:
+        db.executemany(
+            "INSERT INTO chunks (id,document_urn,anchor,title,text,sha256,record,temporal_known,fonte) "
+            "VALUES (?,'urn:test','art-1','Titolo','testo','hash',?,0,'Test')",
+            ((identifier, json.dumps({"id": identifier})) for identifier in reversed(identifiers)),
+        )
+    encoder = TiedEncoder()
+    assert build_embeddings(database, encoder)["complete"]
+    limit = 100
+    expected = sorted(identifiers, key=lambda identifier: (similarity(identifier), identifier),
+                      reverse=True)[:limit]
+    direct = search(database, "testo", mode="semantic", encoder=encoder, limit=limit)
+    joined = search(database, "testo", mode="semantic", encoder=encoder, limit=limit, source="Test")
+    assert direct == joined
+    assert [(row["similarity"], row["id"]) for row in direct] == [
+        (similarity(identifier), identifier) for identifier in expected
+    ]
 
 
 def test_embedding_fetch_batches_preserve_encoding_groups_and_resume(tmp_path, monkeypatch):
@@ -303,6 +565,67 @@ def test_embedding_config_and_model_key_are_stable(monkeypatch, tmp_path, model,
         assert db.execute("SELECT * FROM embedding_models").fetchall() == [
             (key, json.dumps(expected, sort_keys=True)),
         ]
+
+
+@pytest.mark.parametrize("precision", ["float16", "bfloat16"])
+def test_encoder_precision_and_batch_size_are_opt_in(monkeypatch, tmp_path, precision):
+    np = pytest.importorskip("numpy")
+    loads = []
+    batches = []
+    threads = []
+
+    class Model:
+        max_seq_length = 512
+
+        def __init__(self, *args, **kwargs):
+            loads.append(kwargs)
+
+        def tokenizer(self, texts, **kwargs):
+            return {"length": [len(text) for text in texts]}
+
+        def encode(self, texts, *, batch_size, **kwargs):
+            batches.append(batch_size)
+            return np.ones((len(texts), 384), dtype=np.float16)
+
+    monkeypatch.delenv("WORKER_PROCESSES", raising=False)
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(
+        cuda=SimpleNamespace(is_available=lambda: True), float32="torch.float32",
+        float16="torch.float16", bfloat16="torch.bfloat16", set_num_threads=threads.append,
+    ))
+    monkeypatch.setitem(sys.modules, "huggingface_hub", SimpleNamespace(HfApi=None))
+    monkeypatch.setitem(sys.modules, "sentence_transformers", SimpleNamespace(SentenceTransformer=Model))
+    database = tmp_path / "search.sqlite"
+    with dataset.open_index(database) as db:
+        db.execute("""
+            INSERT INTO chunks (id,document_urn,anchor,title,text,sha256,record,temporal_known)
+            VALUES ('first','urn:test','art-1','Titolo','testo','hash','{}',0)
+        """)
+
+    default = Encoder(E5, "a" * 40, inference_batch_size=16)
+    reduced = Encoder(E5, "a" * 40, precision=precision)
+    batched = Encoder(E5, "a" * 40, precision=precision, inference_batch_size=128)
+    assert not threads
+    assert [load["device"] for load in loads] == ["cuda"] * 3
+    assert [load["model_kwargs"]["dtype"] for load in loads] == [
+        "torch.float32", f"torch.{precision}", f"torch.{precision}",
+    ]
+    assert reduced.config == default.config | {"precision": precision}
+    assert batched.config == reduced.config | {"inference_batch_size": 128}
+    assert default.encode(["testo"]).dtype == batched.encode(["testo"]).dtype == np.float32
+    assert batches == [16, 128]
+    keys = [build_embeddings(database, encoder)["model_key"] for encoder in (default, reduced, batched)]
+    assert keys[0] == "2aff4bec2488a0c28cebc24397bbd94c8fe058b909ebc5ee61dc0a69bf27f9eb"
+    assert len(set(keys)) == 3
+    with sqlite3.connect(database) as db:
+        assert db.execute("SELECT DISTINCT length(vector) FROM embeddings").fetchall() == [(384 * 4,)]
+    with pytest.raises(ValueError, match="query encoder does not match"):
+        search(database, "testo", mode="semantic", model_key=keys[-1], encoder=default)
+    assert search(database, "testo", mode="semantic", model_key=keys[-1])
+    assert batches[-1] == 128
+    with pytest.raises(ValueError, match="precision must be"):
+        Encoder(E5, "a" * 40, precision="int8")
+    with pytest.raises(ValueError, match="inference_batch_size must be positive"):
+        Encoder(E5, "a" * 40, inference_batch_size=0)
 
 
 def test_batched_window_lengths_preserve_scalar_splitting_and_vectors():

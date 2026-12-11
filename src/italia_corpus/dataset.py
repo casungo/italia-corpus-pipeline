@@ -8,18 +8,23 @@ import re
 import sqlite3
 import sys
 from collections import Counter
-from collections.abc import Iterable, Iterator
-from contextlib import contextmanager
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import ExitStack, contextmanager
 from dataclasses import fields
+from itertools import batched
 from pathlib import Path
 
 from .akn import AknFrontmatter, _anchor_tag, _iso_date
+from .config import WORKER_PROCESSES
 from .frontmatter import parse_frontmatter, read_frontmatter
 
 ARTICLE = re.compile(
     r'<a id="([^"]+)" data-akn-name="article"(?: data-valid-from="([^"]+)")?'
     r'(?: data-valid-to="([^"]+)")?></a>\n(?=#+ )'
 )
+EMPTY_ANCHOR = re.compile(r'<a\b[^>]*></a>')
+MARKDOWN_LINK = re.compile(r'\[([^\]]+)\]\([^)]+\)')
+VOLATILE_FIELDS = ("snapshot_date", "preserved", "preservation_reason", "acquisito_il")
 METADATA_FIELDS = tuple(field.name for field in fields(AknFrontmatter))
 DOCUMENT_FIELDS = METADATA_FIELDS + (
     "schema_version", "vigente", "path", "canonical_urn", "text_complete", "text",
@@ -133,32 +138,38 @@ def article_records(document: dict) -> Iterator[dict]:
 
 
 def _pieces(text: str, max_chars: int) -> Iterator[str]:
-    # shortcut: character bounds are model-independent; the encoder checks token lengths too.
-    while len(text) > max_chars:
-        boundary = max(text.rfind("\n\n", 0, max_chars), text.rfind(". ", 0, max_chars))
-        if boundary < max_chars // 2:
-            boundary = text.rfind(" ", 0, max_chars)
-        if boundary <= 0:
-            boundary = max_chars
-        yield text[:boundary].strip()
-        text = text[boundary:].strip()
-    if text:
-        yield text
+    start, end = 0, len(text)
+    while end - start > max_chars:
+        stop = start + max_chars
+        boundary = max(text.rfind("\n\n", start, stop), text.rfind(". ", start, stop))
+        if boundary < start + max_chars // 2:
+            boundary = text.rfind(" ", start, stop)
+        if boundary <= start:
+            boundary = stop
+        yield text[start:boundary].strip()
+        start = boundary
+        while start < end and text[start].isspace():
+            start += 1
+        while start < end and text[end - 1].isspace():
+            end -= 1
+    if start < end:
+        yield text[start:end]
 
 
 def chunk_records(document: dict, max_chars: int = 1200) -> Iterator[dict]:
     if max_chars < 100:
         raise ValueError("max_chars must be at least 100")
+    title = " · ".join(str(x) for x in (
+        document.get("tipo"), document.get("numero"), document.get("data"),
+        document.get("titolo"),
+    ) if x)
+    metadata = {key: value for key, value in document.items() if key != "text"}
     for article in article_records(document):
-        text = re.sub(r'<a\b[^>]*></a>', '', article["text"])
-        text = re.sub(r'\[([^\]]+)\]\([^)]+\)', r'\1', text).strip()
+        text = MARKDOWN_LINK.sub(r'\1', EMPTY_ANCHOR.sub('', article["text"])).strip()
+        article_metadata = metadata | article
         for number, piece in enumerate(_pieces(text, max_chars)):
             identifier = f"{document['urn']}#{article['anchor']}:{article['version']}:{number}"
-            title = " · ".join(str(x) for x in (
-                document.get("tipo"), document.get("numero"), document.get("data"),
-                document.get("titolo"),
-            ) if x)
-            yield {key: value for key, value in document.items() if key != "text"} | article | {
+            yield article_metadata | {
                 "id": identifier, "document_urn": document["urn"], "text": piece,
                 "title": title, "part": number,
                 "sha256": hashlib.sha256((title + "\n" + piece).encode()).hexdigest(),
@@ -190,6 +201,9 @@ def open_index(path: Path) -> Iterator[sqlite3.Connection]:
         CREATE INDEX IF NOT EXISTS chunk_validity ON chunks(valid_from,valid_to);
         CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(id UNINDEXED, title, text);
     """)
+    if new:
+        db.execute("INSERT OR IGNORE INTO index_meta VALUES ('storage_schema','2')")
+        db.commit()
     try:
         with db:
             yield db
@@ -208,132 +222,242 @@ def parquet_schema(keys: Iterable[str]):
     ])
 
 
-def _parquet(jsonl: Path, target: Path) -> None:
+@contextmanager
+def _parquet_rows(target: Path, batch_size: int) -> Iterator[Callable[[dict], None]]:
     import pyarrow as pa
     import pyarrow.parquet as pq
 
+    pa.set_cpu_count(WORKER_PROCESSES)
+    rows: list[dict] = []
+    text_bytes = 0
+    byte_limit = 64 * 1024**2
     writer = None
+
+    def flush() -> None:
+        nonlocal writer, text_bytes
+        if rows:
+            if writer is None:
+                # Keep stable types even if the first batch has only nulls in some fields.
+                writer = pq.ParquetWriter(
+                    target, parquet_schema(rows[0]), compression="zstd", compression_level=3,
+                )
+            writer.write_table(pa.Table.from_pylist(rows, schema=writer.schema))
+            rows.clear()
+            text_bytes = 0
+
+    def append(row: dict) -> None:
+        nonlocal text_bytes
+        size = len((row.get("text") or "").encode())
+        if text_bytes + size > byte_limit:
+            flush()
+        rows.append(row)
+        text_bytes += size
+        if len(rows) == batch_size or text_bytes >= byte_limit:
+            flush()
+
     try:
-        with jsonl.open(encoding="utf-8") as stream:
-            while rows := [json.loads(line) for _, line in zip(range(1000), stream)]:
-                if writer is None:
-                    # Read the known scalar/list fields as stable types even in an all-null batch.
-                    schema = parquet_schema(rows[0])
-                    writer = pq.ParquetWriter(target, schema, compression="zstd")
-                writer.write_table(pa.Table.from_pylist(rows, schema=writer.schema))
+        yield append
+        flush()
+        if writer is None:
+            pq.write_table(pa.table({}), target, compression="zstd", compression_level=3)
     finally:
-        if writer:
+        if writer is not None:
             writer.close()
-        else:
-            pq.write_table(pa.table({}), target, compression="zstd")
 
 
-def prepare_dataset(snapshot: Path, destination: Path, max_chars: int = 1200) -> dict:
+def _parquet(jsonl: Path, target: Path) -> None:
+    with jsonl.open(encoding="utf-8") as stream, _parquet_rows(target, 1000) as append:
+        for line in stream:
+            append(json.loads(line))
+
+
+@contextmanager
+def _export_records(
+    destination: Path, name: str, batch_size: int,
+) -> Iterator[Callable[[dict], None]]:
+    with (destination / f"{name}.jsonl.partial").open("w", encoding="utf-8") as stream, \
+            _parquet_rows(destination / f"{name}.parquet.partial", batch_size) as append:
+
+        def write(row: dict) -> None:
+            stream.write(json.dumps(row, ensure_ascii=False) + "\n")
+            append(row)
+
+        yield write
+
+
+def _chunk_record(row: sqlite3.Row, document: dict | None, slim: bool) -> dict:
+    record = json.loads(row["record"])
+    if document is None:
+        return record
+    if not slim:
+        return record | {key: document.get(key) for key in (*VOLATILE_FIELDS, "source_sha256")}
+    return document | {
+        "anchor": row["anchor"], "version": record["version"], "valid_from": row["valid_from"],
+        "valid_to": row["valid_to"], "text": row["text"], "kind": record["kind"], "id": row["id"],
+        "document_urn": row["document_urn"], "title": row["title"], "part": record["part"],
+        "sha256": row["sha256"], "temporal_known": bool(row["temporal_known"]),
+        "source_url": document.get("fonte_url"),
+    }
+
+
+def _insert_chunks(
+    db: sqlite3.Connection, document: dict, max_chars: int, slim: bool, next_rowid: int,
+) -> int:
+    for batch in batched(chunk_records(document, max_chars), 512):
+        indexed = list(zip(range(next_rowid, next_rowid + len(batch)), batch, strict=True))
+        db.executemany("INSERT INTO chunks_fts(rowid,id,title,text) VALUES (?,?,?,?)", (
+            (rowid, chunk["id"], chunk["title"], chunk["text"]) for rowid, chunk in indexed
+        ))
+        db.executemany("""
+            INSERT INTO chunks (
+                id,document_urn,anchor,valid_from,valid_to,temporal_known,fonte,fonte_versione,
+                tipo,data,title,text,sha256,record,fts_rowid
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        """, (
+            (chunk["id"], chunk["document_urn"], chunk["anchor"], chunk["valid_from"],
+             chunk["valid_to"], chunk["temporal_known"], chunk["fonte"], chunk.get("fonte_versione"),
+             chunk.get("tipo"), chunk.get("data"), chunk["title"], chunk["text"], chunk["sha256"],
+             json.dumps(
+                 {key: chunk[key] for key in ("version", "kind", "part")} if slim else chunk,
+                 ensure_ascii=False,
+             ), rowid)
+            for rowid, chunk in indexed
+        ))
+        next_rowid += len(batch)
+    return next_rowid
+
+
+def _delete_chunks(db: sqlite3.Connection, urns: tuple[str, ...]) -> None:
+    placeholders = ",".join("?" for _ in urns)
+    # FTS5 can use the rowid constraint for each deletion on both index schemas.
+    db.execute(f"""
+        DELETE FROM chunks_fts WHERE rowid IN (
+            SELECT fts_rowid FROM chunks WHERE document_urn IN ({placeholders})
+        )
+    """, urns)
+    db.execute(f"DELETE FROM chunks WHERE document_urn IN ({placeholders})", urns)
+
+
+def _restore_fts_rowids(db: sqlite3.Connection) -> None:
+    db.execute("ALTER TABLE chunks ADD COLUMN fts_rowid INTEGER")
+    # Older databases assigned FTS rowids independently of chunks.
+    db.execute("""
+        UPDATE chunks SET fts_rowid=chunks_fts.rowid FROM chunks_fts
+        WHERE chunks.id=chunks_fts.id
+    """)
+
+
+def _write_indexed_documents(db: sqlite3.Connection, rows: list[tuple[str, str, str]]) -> None:
+    db.executemany("""
+        INSERT INTO indexed_documents (urn, sha256, document_record) VALUES (?,?,?)
+        ON CONFLICT(urn) DO UPDATE SET sha256=excluded.sha256, document_record=excluded.document_record
+        WHERE indexed_documents.sha256<>excluded.sha256
+           OR indexed_documents.document_record IS NOT excluded.document_record
+    """, rows)
+    rows.clear()
+
+
+def prepare_dataset(
+    snapshot: Path, destination: Path, max_chars: int = 1200, *, index_only: bool = False,
+) -> dict:
     if not (snapshot / "atti").is_dir():
         raise ValueError("snapshot must contain atti/")
+    if max_chars < 100:
+        raise ValueError("max_chars must be at least 100")
     destination.mkdir(parents=True, exist_ok=True)
     database = destination / "search.sqlite"
-    changed = documents = chunks = 0
-    with open_index(database) as db:
+    changed = documents = 0
+    with open_index(database) as db, ExitStack() as exports:
         db.execute("INSERT OR REPLACE INTO index_meta VALUES ('dataset_ready','false')")
         configuration = json.dumps({"schema": 1, "max_chars": max_chars}, sort_keys=True)
         old = db.execute("SELECT value FROM index_meta WHERE key='chunking'").fetchone()
         rebuild = old is None or old[0] != configuration
-        if not any(row["name"] == "fts_rowid" for row in db.execute("PRAGMA table_info(chunks)")):
-            db.execute("ALTER TABLE chunks ADD COLUMN fts_rowid INTEGER")
-            if not rebuild:
-                # Legacy databases assigned FTS rowids independently of chunks.
-                db.execute("""
-                    UPDATE chunks SET fts_rowid=chunks_fts.rowid FROM chunks_fts
-                    WHERE chunks.id=chunks_fts.id
-                """)
+        storage = db.execute("SELECT value FROM index_meta WHERE key='storage_schema'").fetchone()
+        slim = storage is not None and storage[0] == "2"
+        if not any(row["name"] == "document_record" for row in
+                   db.execute("PRAGMA table_info(indexed_documents)")):
+            db.execute("ALTER TABLE indexed_documents ADD COLUMN document_record TEXT")
+        has_fts_rowids = any(row["name"] == "fts_rowid" for row in
+                             db.execute("PRAGMA table_info(chunks)"))
         if rebuild:
             db.execute("DELETE FROM chunks_fts")
             db.execute("DELETE FROM chunks")
             db.execute("DELETE FROM indexed_documents")
         db.execute("INSERT OR REPLACE INTO index_meta VALUES ('chunking',?)", (configuration,))
         db.commit()
-        db.execute("CREATE TEMP TABLE seen (urn TEXT PRIMARY KEY)")
-        with (destination / "documents.jsonl.partial").open("w", encoding="utf-8") as docs, \
-                (destination / "chunks.jsonl.partial").open("w", encoding="utf-8") as passages:
-            for document in document_records(snapshot):
-                documents += 1
-                if documents % 5000 == 0:
-                    print(f"prepared {documents} documents, {chunks} passages", file=sys.stderr, flush=True)
-                if documents % 1000 == 0:
-                    db.commit()
-                docs.write(json.dumps(document, ensure_ascii=False) + "\n")
-                urn = document["urn"]
-                db.execute("INSERT INTO seen VALUES (?)", (urn,))
-                volatile = {"snapshot_date", "preserved", "preservation_reason", "acquisito_il", "sha256"}
-                fingerprint = hashlib.sha256(json.dumps(
-                    {k: v for k, v in document.items() if k not in volatile}, sort_keys=True
-                ).encode()).hexdigest()
-                prior = db.execute("SELECT sha256 FROM indexed_documents WHERE urn=?", (urn,)).fetchone()
-                if prior is None or prior[0] != fingerprint:
-                    changed += 1
-                    if prior is not None:
-                        db.execute("""
-                            DELETE FROM chunks_fts WHERE rowid IN (
-                                SELECT fts_rowid FROM chunks WHERE document_urn=?
-                            )
-                        """, (urn,))
-                        db.execute("DELETE FROM chunks WHERE document_urn=?", (urn,))
-                    for chunk in chunk_records(document, max_chars):
-                        fts_rowid = db.execute("INSERT INTO chunks_fts VALUES (?,?,?)", (
-                            chunk["id"], chunk["title"], chunk["text"],
-                        )).lastrowid
-                        db.execute("INSERT INTO chunks VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (
-                            chunk["id"], urn, chunk["anchor"], chunk["valid_from"], chunk["valid_to"],
-                            chunk["temporal_known"], chunk["fonte"], chunk.get("fonte_versione"),
-                            chunk.get("tipo"), chunk.get("data"), chunk["title"], chunk["text"],
-                            chunk["sha256"], json.dumps(chunk, ensure_ascii=False), fts_rowid,
-                        ))
-                    db.execute("INSERT OR REPLACE INTO indexed_documents VALUES (?,?)", (urn, fingerprint))
-                for row in db.execute("SELECT id,record FROM chunks WHERE document_urn=? ORDER BY id", (urn,)):
-                    chunks += 1
-                    record = json.loads(row[1])
-                    record.update({k: document.get(k) for k in volatile if k != "sha256"})
-                    record["source_sha256"] = document["sha256"]
-                    encoded = json.dumps(record, ensure_ascii=False)
-                    if encoded != row[1]:
-                        db.execute("UPDATE chunks SET record=? WHERE id=?", (encoded, row[0]))
-                    passages.write(encoded + "\n")
-            removed = db.execute("SELECT count(*) FROM indexed_documents WHERE urn NOT IN (SELECT urn FROM seen)").fetchone()[0]
-            if removed:
-                removed_chunks = """
-                    document_urn IN (
-                        SELECT urn FROM indexed_documents WHERE urn NOT IN (SELECT urn FROM seen)
-                    )
-                """
-                db.execute(f"""
-                    DELETE FROM chunks_fts WHERE rowid IN (
-                        SELECT fts_rowid FROM chunks WHERE {removed_chunks}
-                    )
-                """)
-                db.execute(f"DELETE FROM chunks WHERE {removed_chunks}")
-                db.execute("DELETE FROM indexed_documents WHERE urn NOT IN (SELECT urn FROM seen)")
-            db.execute("INSERT OR REPLACE INTO index_meta VALUES ('chunking',?)", (configuration,))
-            temporal = dict(db.execute("SELECT temporal_known,count(*) FROM chunks GROUP BY temporal_known"))
-    for name in ("documents", "chunks"):
-        _parquet(destination / f"{name}.jsonl.partial", destination / f"{name}.parquet.partial")
-    for name in ("documents", "chunks"):
-        for suffix in ("jsonl", "parquet"):
-            (destination / f"{name}.{suffix}.partial").replace(destination / f"{name}.{suffix}")
-    result = {"schema_version": 1, "documents": documents, "chunks": chunks,
-              "changed_documents": changed, "removed_documents": removed, "max_chars": max_chars,
+
+        prior = dict(db.execute("SELECT urn,sha256 FROM indexed_documents"))
+        seen: set[str] = set()
+        indexed: list[tuple[str, str, str]] = []
+        volatile = {*VOLATILE_FIELDS, "sha256"}
+        next_rowid = 1
+        if not index_only:
+            write_document = exports.enter_context(_export_records(destination, "documents", 512))
+            write_chunk = exports.enter_context(_export_records(destination, "chunks", 4096))
+        for document in document_records(snapshot):
+            if documents % 1000 == 0:
+                db.execute("BEGIN IMMEDIATE")
+                last = db.execute("SELECT rowid FROM chunks_fts ORDER BY rowid DESC LIMIT 1").fetchone()
+                next_rowid = max(0, last[0]) + 1 if last else 1
+            documents += 1
+            if documents % 5000 == 0:
+                print(f"prepared {documents} documents", file=sys.stderr, flush=True)
+            urn = document["urn"]
+            seen.add(urn)
+            fingerprint = hashlib.sha256(json.dumps(
+                {k: v for k, v in document.items() if k not in volatile}, sort_keys=True
+            ).encode()).hexdigest()
+            if prior.get(urn) != fingerprint:
+                changed += 1
+                if not has_fts_rowids:
+                    _restore_fts_rowids(db)
+                    has_fts_rowids = True
+                if urn in prior:
+                    _delete_chunks(db, (urn,))
+                next_rowid = _insert_chunks(db, document, max_chars, slim, next_rowid)
+            metadata = {k: v for k, v in document.items() if k not in {"text", "sha256"}}
+            metadata["source_sha256"] = document["sha256"]
+            indexed.append((urn, fingerprint, json.dumps(metadata, ensure_ascii=False)))
+            if not index_only:
+                write_document(document)
+                for row in db.execute("""
+                    SELECT id,document_urn,anchor,valid_from,valid_to,temporal_known,
+                           title,text,sha256,record
+                    FROM chunks WHERE document_urn=? ORDER BY id
+                """, (urn,)):
+                    write_chunk(_chunk_record(row, metadata, slim))
+            if documents % 1000 == 0:
+                _write_indexed_documents(db, indexed)
+                db.commit()
+
+        _write_indexed_documents(db, indexed)
+        removed = prior.keys() - seen
+        if removed and not has_fts_rowids:
+            _restore_fts_rowids(db)
+        for urns in batched(sorted(removed), 512):
+            _delete_chunks(db, urns)
+            db.executemany("DELETE FROM indexed_documents WHERE urn=?", ((urn,) for urn in urns))
+        temporal = dict(db.execute("SELECT temporal_known,count(*) FROM chunks GROUP BY temporal_known"))
+    if not index_only:
+        for name in ("documents", "chunks"):
+            for suffix in ("jsonl", "parquet"):
+                (destination / f"{name}.{suffix}.partial").replace(destination / f"{name}.{suffix}")
+    result = {"schema_version": 1, "documents": documents, "chunks": sum(temporal.values()),
+              "changed_documents": changed, "removed_documents": len(removed), "max_chars": max_chars,
               "passages_with_known_start": temporal.get(1, 0),
-              "passages_with_unknown_start": temporal.get(0, 0)}
+              "passages_with_unknown_start": temporal.get(0, 0),
+              "source_conditions": "SOURCE_CONDITIONS.md"}
     from importlib.resources import files
 
     (destination / "SOURCE_CONDITIONS.md").write_text(
         files("italia_corpus").joinpath("SOURCE_CONDITIONS.md").read_text(encoding="utf-8"),
         encoding="utf-8",
     )
-    result["source_conditions"] = "SOURCE_CONDITIONS.md"
     write_json(destination / "dataset.json", result)
     with open_index(database) as db:
         db.execute("INSERT OR REPLACE INTO index_meta VALUES ('dataset_ready','true')")
+        db.commit()
+        db.execute("PRAGMA wal_checkpoint(PASSIVE)")
     return result
 
 
