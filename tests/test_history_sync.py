@@ -307,7 +307,7 @@ def test_urn_collision_keeps_both_decrees_and_published_paths(tmp_path):
     git(tmp_path, "fsck", "--strict")
 
 
-@pytest.mark.parametrize("old_key", ["code", "urn"])
+@pytest.mark.parametrize("old_key", ["code", "urn", "urn,code"])
 def test_migration_preserves_rowids_and_rejects_duplicate_act(tmp_path, old_key):
     import sqlite3
     from italia_corpus.history import _schema
@@ -318,7 +318,7 @@ def test_migration_preserves_rowids_and_rejects_duplicate_act(tmp_path, old_key)
             source_sha256 TEXT, body_sha256 TEXT, markdown_sha256 TEXT, markdown BLOB,
             PRIMARY KEY (archive,member), UNIQUE (archive,{old_key},day,event))""")
         db.execute("""INSERT INTO versions(rowid,archive,member,code,urn,day,event,markdown)
-                      VALUES(42,'M','old','094G0047','urn:a','1994-07-16','versione',x'AB')""")
+                      VALUES(42,'M','1994-03-18_094G0047_VIGENZA_1994-07-16_V1.xml','094G0047','urn:a','1994-07-16','versione',x'AB')""")
         db.execute("CREATE TABLE plans (name TEXT PRIMARY KEY, plan TEXT)")
         db.execute("INSERT INTO plans VALUES ('old','obsolete')")
         _schema(db)
@@ -327,8 +327,8 @@ def test_migration_preserves_rowids_and_rejects_duplicate_act(tmp_path, old_key)
         _schema(db)
         assert db.execute("SELECT * FROM plans").fetchall() == [("new", "valid")]
         assert db.execute("SELECT rowid,markdown FROM versions").fetchone() == (42, b"\xab")
-        sql = """INSERT INTO versions(archive,member,code,urn,day,event)
-                 VALUES('M',?,'094G0047',?,'1994-07-16','versione')"""
+        sql = """INSERT INTO versions(archive,member,code,urn,day,event,publication)
+                 VALUES('M',?,'094G0047',?,'1994-07-16','versione','1994-03-18')"""
         db.execute(sql, ("new", "urn:b"))
         db.execute(sql.replace("094G0047", "094G0048"), ("other", "urn:a"))
         with pytest.raises(sqlite3.IntegrityError):
@@ -471,3 +471,70 @@ def test_shared_urn_cannot_hide_missing_editorial_code(tmp_path):
     with pytest.raises(QualityGateError, match="Different act inventories"):
         sync.sync_history(tmp_path, CUTOFF, archives={name: files})
     assert not (tmp_path / "state.json").exists()
+
+
+def test_shared_urn_and_code_preserve_publications_and_legacy_path(tmp_path):
+    from pathlib import Path
+    from italia_corpus.converter import ConversionReport, discover_candidate
+    from italia_corpus.law_history import snapshot_revisions
+
+    template = (Path(__file__).parent / "fixtures/first_version.akn").read_text()
+    collection = "Regi decreti"
+    path = tmp_path / f"{sync._key(collection)}-M.zip"
+    files = {collection: {"M": path}}
+    for day in ("1866-02-17", "1866-02-18"):
+        xml = (
+            template.replace("090G0294", "065U2753")
+            .replace("1990-08-18", day)
+            .replace("1990-09-02", "2010-12-16")
+            .replace("Testo iniziale", f"Atto {day}")
+        )
+        prefix = f"{day}_065U2753_"
+        name = prefix + "VIGENZA_2010-12-16_V1.xml"
+        final = xml.replace("Atto", "Versione")
+        with ZipFile(path, "a") as archive:
+            archive.writestr(prefix + "ORIGINALE_V0.xml", xml)
+            archive.writestr(name, final)
+        result = sync.sync_history(tmp_path, CUTOFF, archives=files)
+        assert result["added"] == 1
+        if day == "1866-02-17":
+            state = tmp_path / "state.json"
+            checkpoint = json.loads(state.read_text())
+            del checkpoint["publications"]
+            state.write_text(json.dumps(checkpoint))
+    assert result["acts"] == 2
+    assert "Versione 1866-02-17" in git(tmp_path, "show", "HEAD:atti/065U2753.md")
+    stems = json.loads((tmp_path / "state.json").read_text())["publications"]
+    assert sorted(stems.values()) == ["1866-02-17", "1866-02-18"]
+    second = next(stem for stem in stems if stems[stem] == "1866-02-18")
+    text = git(tmp_path, "show", f"HEAD:atti/{second}.md")
+    assert "Versione 1866-02-18" in text
+    assert sync.sync_history(tmp_path, CUTOFF, archives=files)["added"] == 0
+    candidate = discover_candidate(collection, "V", name, final.encode(), ConversionReport())
+    assert candidate
+    snapshot = tmp_path / "snapshot"
+    (snapshot / "atti").mkdir(parents=True)
+    (snapshot / candidate.repo_path).write_text(text)
+    revisions = snapshot_revisions(
+        [candidate], {}, tmp_path / "baseline", snapshot,
+        {"coverage_date": "1970-01-01", "files": {"old": "old"}},
+        {"coverage_date": str(CUTOFF), "files": {candidate.repo_path: "new"}},
+        lambda *_: pytest.fail("unexpected fetch"), history_root=tmp_path,
+    )
+    assert len(revisions) == 1 and "Versione 1866-02-18" in revisions[0].markdown
+
+
+def test_retroactive_baseline_requires_akn_evidence(tmp_path):
+    from pathlib import Path
+    from italia_corpus.history import _render
+
+    template = (Path(__file__).parent / "fixtures/first_version.akn").read_text()
+    xml = template.replace("1990-08-18", "1919-08-04").replace("1990-09-02", "1919-07-01")
+    name = "1919-08-04_090G0294_VIGENZA_1919-07-01_V1.xml"
+    path = tmp_path / "example-M.zip"
+    with ZipFile(path, "w") as archive:
+        archive.writestr(name, xml)
+        archive.writestr("bad/" + name, xml.replace("1919-07-01", "1919-07-02"))
+    assert _render((path, name, None))[4] == "1919-07-01"
+    with pytest.raises(QualityGateError, match="Unverified"):
+        _render((path, "bad/" + name, None))

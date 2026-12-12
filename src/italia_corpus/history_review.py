@@ -117,7 +117,8 @@ def review_penal(
             raise QualityGateError("No articles in reviewed text")
         archive = "direct" if source_day else "Codici-M+586"
         cursor = db.execute(
-            "INSERT OR REPLACE INTO versions VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT OR REPLACE INTO versions(archive,member,code,urn,day,event,articles,"
+            "source_sha256,body_sha256,markdown_sha256,markdown) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
             (
                 archive,
                 member,

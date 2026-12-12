@@ -47,7 +47,8 @@ def _identity(name: str) -> tuple[str, str, str | None]:
     if not match:
         raise QualityGateError(f"Unrecognized Normattiva member: {name}")
     publication, code, version = match.groups()
-    if date.fromisoformat(version or publication) < date.fromisoformat(publication):
+    published = date.fromisoformat(publication)
+    if version and date.fromisoformat(version) < published and published >= START:
         raise QualityGateError(f"Version precedes publication: {name}")
     return publication, code, version
 
@@ -59,31 +60,36 @@ def _members(archive: ZipFile) -> list[str]:
     return sorted(names)
 
 
-ActKey = tuple[str, str]  # URN, codice redazionale
+ActKey = tuple[str, str, str]  # URN, codice redazionale, data di pubblicazione
 Stems = dict[ActKey, str]
 
 
 def _stems(acts: set[ActKey]) -> Stems:
     """Disambiguate shared editorial codes without conflating acts sharing a URN."""
-    counts = Counter(code for _, code in acts)
-    return {
-        (urn, code): code
-        if counts[code] == 1
-        else f"{code}-{hashlib.sha256(urn.encode()).hexdigest()[:12]}"
-        for urn, code in acts
-    }
+    counts = Counter(code for _, code, _ in acts)
+    pairs = Counter((urn, code) for urn, code, _ in acts)
+    result = {}
+    for identity in acts:
+        urn, code, publication = identity
+        stem = code
+        if counts[code] > 1:
+            stem += "-" + hashlib.sha256(urn.encode()).hexdigest()[:12]
+        if pairs[urn, code] > 1:
+            stem += "-" + publication
+        result[identity] = stem
+    return result
 
 
 def _identities(path: Path) -> Stems:
     identities: set[ActKey] = set()
     with ZipFile(path) as archive:
         for name in _members(archive):
-            _, code, _ = _identity(name)
+            publication, code, _ = _identity(name)
             root = parse_akn_xml(_source_xml_text(archive.read(name)))
             fm = extract_frontmatter(root)
-            if not fm.urn or fm.codice_redazionale != code or (fm.urn, code) in identities:
+            if not fm.urn or fm.codice_redazionale != code or (fm.urn, code, publication) in identities:
                 raise QualityGateError(f"Ambiguous current identity: {name}")
-            identities.add((fm.urn, code))
+            identities.add((fm.urn, code, publication))
     return _stems(identities)
 
 
@@ -124,9 +130,9 @@ def _identities_urn_index(identities: Stems) -> dict[str, str]:
     if _WORKER_INDEX_CACHE is not None and _WORKER_INDEX_CACHE[0] == identities:
         return _WORKER_INDEX_CACHE[1]
     # A reference without an editorial code cannot select one of several acts.
-    counts = Counter(urn for urn, _ in identities)
+    counts = Counter(urn for urn, _, _ in identities)
     index = {
-        urn: f"atti/{stem}.md" for (urn, _), stem in identities.items() if counts[urn] == 1
+        urn: f"atti/{stem}.md" for (urn, _, _), stem in identities.items() if counts[urn] == 1
     }
     _add_date_number_aliases(index)
     _WORKER_INDEX_CACHE = (identities, index)
@@ -153,16 +159,28 @@ def _render(
         root = parse_akn_xml(_source_xml_text(raw))
     fm = extract_frontmatter(root, "V" if version else "O")
     published = _publication(fm.data_pubblicazione)
+    if version and version < publication:
+        # Only the pre-1970 baseline can contain retroactive dates. Require
+        # independent evidence from the expression or a lifecycle event.
+        from .akn import NS
+
+        if not path.stem.endswith("-M") or not (
+            fm.versione_data == version or any(
+                ref.get("date") == version
+                for ref in root.findall(".//akn:meta/akn:lifecycle/akn:eventRef", NS)
+            )
+        ):
+            raise QualityGateError(f"Unverified version before publication: {name}")
     if (
         fm.codice_redazionale != code
         or not fm.urn
-        or (identities is not None and (fm.urn, code) not in identities)
+        or (identities is not None and (fm.urn, code, publication) not in identities)
         or (fm.data_pubblicazione and (not published or str(published.date()) != publication))
     ):
         raise QualityGateError(f"Identity or publication mismatch: {name}")
     if identities is not None:
         index = _identities_urn_index(identities)
-        target = f"atti/{identities[fm.urn, code]}.md"
+        target = f"atti/{identities[fm.urn, code, publication]}.md"
     else:
         target = f"atti/{code}.md"
         index = {fm.urn: target}
@@ -206,6 +224,7 @@ def _render(
         exact,
         fm.entrata_in_vigore,
         fm.abrogazione_data,
+        publication,
     )
 
 
@@ -213,25 +232,28 @@ def _schema(db: sqlite3.Connection) -> None:
     schema = """CREATE TABLE IF NOT EXISTS versions (
         archive TEXT, member TEXT, code TEXT, urn TEXT, day TEXT, event TEXT, articles INTEGER,
         source_sha256 TEXT, body_sha256 TEXT, markdown_sha256 TEXT, markdown BLOB,
-        PRIMARY KEY (archive,member), UNIQUE (archive,urn,code,day,event))"""
+        publication TEXT NOT NULL DEFAULT '',
+        PRIMARY KEY (archive,member), UNIQUE (archive,urn,code,publication,day,event))"""
     db.execute(schema)
-    # Both legacy schemas used just one half of the identity. Preserve rowids
-    # (including gaps), completed archives and the per-member resume checkpoint.
-    if db.execute(
-        """SELECT 1 FROM pragma_index_list('versions') i
-           JOIN pragma_index_info(i.name) c WHERE i.origin='u'
-           GROUP BY i.name HAVING count(*) = 4 AND count(*) FILTER (
-               WHERE c.name IN ('urn','code')) = 1"""
+    if not db.execute(
+        "SELECT 1 FROM pragma_table_info('versions') WHERE name='publication'"
     ).fetchone():
-        logger.info("Migrating historical versions to URN and editorial code keys")
+        logger.info("Adding publication dates to historical act identities")
+
+        def publication_date(archive: str, member: str) -> str:
+            if archive in {"direct", "Codici-M+586"}:
+                return ""
+            return _identity(member)[0]
+
+        db.create_function("publication_date", 2, publication_date)
         db.execute("SAVEPOINT migrate_versions")
         try:
             db.execute("ALTER TABLE versions RENAME TO previous_versions")
             db.execute(schema)
             db.execute(
                 "INSERT INTO versions(rowid,archive,member,code,urn,day,event,articles,"
-                "source_sha256,body_sha256,markdown_sha256,markdown) "
-                "SELECT rowid,* FROM previous_versions"
+                "source_sha256,body_sha256,markdown_sha256,markdown,publication) "
+                "SELECT rowid,*,publication_date(archive,member) FROM previous_versions"
             )
             db.execute("DROP TABLE previous_versions")
             if db.execute("SELECT 1 FROM sqlite_master WHERE name='plans'").fetchone():
@@ -241,6 +263,7 @@ def _schema(db: sqlite3.Connection) -> None:
             raise
         finally:
             db.execute("RELEASE migrate_versions")
+            db.create_function("publication_date", 2, None)
     db.execute("CREATE TABLE IF NOT EXISTS sources (archive TEXT PRIMARY KEY, sha256 TEXT)")
 
     db.execute("""CREATE TABLE IF NOT EXISTS dates (
@@ -249,8 +272,8 @@ def _schema(db: sqlite3.Connection) -> None:
 
 
 def _insert(db: sqlite3.Connection, row: tuple) -> None:
-    db.execute("INSERT INTO versions VALUES (?,?,?,?,?,?,?,?,?,?,?)", row[:11])
-    db.execute("INSERT INTO dates VALUES (?,?,?,?,?)", (*row[:2], *row[11:]))
+    db.execute("INSERT INTO versions VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", (*row[:11], row[14]))
+    db.execute("INSERT INTO dates VALUES (?,?,?,?,?)", (*row[:2], *row[11:14]))
 
 
 def index_archives(root: Path, db: sqlite3.Connection, workers: int) -> None:
@@ -297,12 +320,12 @@ def _index_members(
         i += len(rows)
         if rows:
             db.executemany(
-                "INSERT INTO versions VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                (row[:11] for row in rows),
+                "INSERT INTO versions VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                ((*row[:11], row[14]) for row in rows),
             )
             db.executemany(
                 "INSERT INTO dates VALUES (?,?,?,?,?)",
-                ((*row[:2], *row[11:]) for row in rows),
+                ((*row[:2], *row[11:14]) for row in rows),
             )
         db.commit()
         if i % 256 == 0:
@@ -323,13 +346,12 @@ def _confirm_latest(
     """Resolve conflicting exports only with the same text on both requested dates."""
     latest = active[-1]
     day, code, event, multi_digest, _, _ = latest
-    expected_urn, editorial_code = identity
+    expected_urn, editorial_code, publication = identity
     current = db.execute(
         "SELECT member, body_sha256, rowid, markdown_sha256 FROM versions "
-        "WHERE archive=? AND urn=? AND code=?",
+        "WHERE archive=? AND urn=? AND code=? AND publication=?",
         (collection + "-V", *identity),
     ).fetchone()
-    publication, _, _ = _identity(current[0])
     if collection == "Codici":
         index = _identities_urn_index(stems)
     else:
@@ -420,19 +442,21 @@ def _timeline(
         if kind not in formats:
             return {}
         result: dict[ActKey, str] = {}
-        for urn, code, digest in db.execute(
-            "SELECT urn,code,body_sha256 FROM versions WHERE archive=?",
+        for urn, code, publication, digest in db.execute(
+            "SELECT urn,code,publication,body_sha256 FROM versions WHERE archive=?",
             (collection + "-" + kind,),
         ):
-            if (urn, code) in result:
+            if (urn, code, publication) in result:
                 raise QualityGateError(f"Ambiguous {collection}-{kind} export: {urn} {code}")
-            result[urn, code] = digest
+            result[urn, code, publication] = digest
         return result
 
     current = inventory("V")
     originals = inventory("O")
     base = collection + ("-M" if "M" in formats else "-O")
-    acts = set(db.execute("SELECT DISTINCT urn,code FROM versions WHERE archive=?", (base,)))
+    acts = set(db.execute(
+        "SELECT DISTINCT urn,code,publication FROM versions WHERE archive=?", (base,)
+    ))
     if stems is None:
         stems = _stems(acts)
     if (
@@ -446,8 +470,8 @@ def _timeline(
     ).fetchone()[0]
     compare_current = "V" in formats and until.isoformat() >= latest_export
     rows = db.execute(
-        """SELECT day, urn, code, event, body_sha256, rowid, markdown_sha256
-                         FROM versions WHERE archive=? ORDER BY urn,code,day,event""",
+        """SELECT day, urn, code, publication, event, body_sha256, rowid, markdown_sha256
+                         FROM versions WHERE archive=? ORDER BY urn,code,publication,day,event""",
         (base,),
     )
     events = []
@@ -459,9 +483,11 @@ def _timeline(
         "future_versions": 0,
         "unchanged_versions": 0,
     }
-    for identity, group in groupby(rows, key=lambda row: (row[1], row[2])):
+    for identity, group in groupby(rows, key=lambda row: (row[1], row[2], row[3])):
         code = stems[identity]
-        versions = [(v[0], code, *v[3:]) for v in group]
+        versions = [(v[0], code, *v[4:]) for v in group]
+        if versions[0][0] < identity[2]:
+            versions.sort(key=lambda v: (v[2] != "pubblicazione", v[0]))
         if versions[0][2] != "pubblicazione" or any(v[2] == "pubblicazione" for v in versions[1:]):
             raise QualityGateError(f"Missing or ambiguous original: {code}")
         active = [v for v in versions if v[0] <= until.isoformat()]
@@ -473,7 +499,8 @@ def _timeline(
             # One archive places "Capo I" in the heading, another in the number.
             # Accept only equivalent headings, with every other line identical.
             original = db.execute(
-                "SELECT rowid,markdown_sha256,markdown FROM versions WHERE urn=? AND code=? AND archive=?",
+                "SELECT rowid,markdown_sha256,markdown FROM versions "
+                "WHERE urn=? AND code=? AND publication=? AND archive=?",
                 (*identity, collection + "-O"),
             ).fetchone()
             multi = db.execute(

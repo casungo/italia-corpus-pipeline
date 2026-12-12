@@ -129,7 +129,7 @@ def _index(
     deadline_monotonic: float | None = None,
 ) -> dict[str, str]:
     _schema(db)
-    db.execute("CREATE INDEX IF NOT EXISTS versions_inventory ON versions(archive,urn,code)")
+    db.execute("CREATE INDEX IF NOT EXISTS versions_inventory ON versions(archive,urn,code,publication)")
     db.execute("CREATE INDEX IF NOT EXISTS versions_day ON versions(archive,day)")
     db.execute("CREATE INDEX IF NOT EXISTS dates_entry ON dates(archive,entry)")
     db.execute("CREATE TABLE IF NOT EXISTS plans (name TEXT PRIMARY KEY, plan TEXT)")
@@ -207,7 +207,7 @@ def _plan(
         acts: set[ActKey] = set()
         for kind in formats:
             archive = f"{key}-{kind}"
-            rows = db.execute("SELECT DISTINCT urn,code FROM versions WHERE archive=?", (archive,))
+            rows = db.execute("SELECT DISTINCT urn,code,publication FROM versions WHERE archive=?", (archive,))
             members = list(rows)
             count = fingerprints.get(archive, {}).get("numero_atti", 0)
             if count and (kind != "M" or formats == "M") and len(members) < count:
@@ -281,15 +281,17 @@ def _plan(
                 report["unresolved"].append(f"{name}/{code}")
         for day, code, event, rowid, digest in events:
             identity = identities[code]
-            urn, editorial_code = identity
+            urn, editorial_code, publication = identity
             if identity not in assigned:
                 if owners.setdefault(code, identity) != identity:
                     code = editorial_code + "-" + hashlib.sha256(urn.encode()).hexdigest()[:12]
                     if owners.setdefault(code, identity) != identity:
+                        code += "-" + publication
+                    if owners.setdefault(code, identity) != identity:
                         raise QualityGateError(f"Conflicting historical path: {code}")
                 assigned[identity] = code
             code = assigned[identity]
-            item = (day, code, event, rowid, digest, urn)
+            item = (day, code, event, rowid, digest, urn, publication)
             old = changes.setdefault((identity, day[:10]), item)
             if old != item and _text(db, old[3]) != _text(db, rowid):
                 raise QualityGateError(f"Conflicting collections for {urn} on {day}")
@@ -324,11 +326,16 @@ def _advance(
     records = {}
     new = []
     last = {}
-    for day, code, event, rowid, digest, urn in events:
+    publications = {}
+    for day, code, event, rowid, digest, urn, publication in events:
+        publications[code] = publication
         key = f"{code}/{day}/{event}"
         (body,) = db.execute("SELECT body_sha256 FROM versions WHERE rowid=?", (rowid,)).fetchone()
         if key in accepted:
-            if accepted[key][:2] != [urn, body]:
+            if (
+                accepted[key][:2] != [urn, body]
+                or previous.get("publications", {}).get(code, publication) != publication
+            ):
                 raise QualityGateError(f"Previously verified text changed: {key}")
             digest = accepted[key][2]
         else:
@@ -382,10 +389,16 @@ def _advance(
             if tree.get(f"atti/{code}.md") != f"100644 blob {oid}":
                 raise QualityGateError(f"Git tree mismatch: {code}")
         report.update(head=head, commits=report["commits"] + len(expected))
-        _save(pending, dict(head=head, events=records, last=last, commits=report["commits"]))
+        _save(pending, dict(
+            head=head, events=records, last=last, commits=report["commits"],
+            publications=publications,
+        ))
         git(["update-ref", REF, head, parent or "0" * 40], cwd)
         pending.replace(state)
         git(["update-ref", "-d", CANDIDATE, head], cwd)
+    elif previous.get("publications") != publications:
+        _save(state, {**previous, "publications": publications})
+    report["identity_version"] = 2
     _save(root / "report.json", report)
     return report
 
@@ -452,7 +465,8 @@ def _sync(
                     f"Previously verified archives disappeared: {sorted(missing)}"
                 )
             if (
-                previous.get("sources") == sources
+                previous.get("identity_version") == 2
+                and previous.get("sources") == sources
                 and previous.get("until", "") <= str(until)
                 and (not previous.get("next_due") or previous["next_due"] > str(until))
                 and (root / "state.json").exists()
@@ -474,9 +488,34 @@ def _sync(
                 state = root / "state.json"
                 assigned: Stems = {}
                 if state.exists():
-                    for key, record in json.loads(state.read_text())["events"].items():
+                    checkpoint = json.loads(state.read_text())
+                    publications = checkpoint.get("publications", {})
+                    if not publications:
+                        db.execute(
+                            "CREATE INDEX IF NOT EXISTS by_markdown ON versions(markdown_sha256)"
+                        )
+                    for key, record in checkpoint["events"].items():
                         stem = key.split("/", 1)[0]
-                        assigned[record[0], stem.split("-", 1)[0]] = stem
+                        code = stem.split("-", 1)[0]
+                        if stem not in publications:
+                            # Recover legacy paths from the verified Markdown digest.
+                            dates = db.execute(
+                                "SELECT DISTINCT publication FROM versions "
+                                "WHERE markdown_sha256=? AND urn=? AND code=? AND publication!=''",
+                                (record[2], record[0], code),
+                            ).fetchall()
+                            if not dates:
+                                # Reviewed exports can have a synthetic member name.
+                                dates = db.execute(
+                                    "SELECT DISTINCT publication FROM versions "
+                                    "WHERE urn=? AND code=? AND publication!='' LIMIT 2",
+                                    (record[0], code),
+                                ).fetchall()
+                            if len(dates) != 1:
+                                raise QualityGateError(f"Ambiguous verified publication: {stem}")
+                            publications[stem] = dates[0][0]
+                        assigned[record[0], code, publications[stem]] = stem
+                    del checkpoint
                 events, report = _plan(
                     db, archives, until, direct, download, fingerprints, assigned
                 )

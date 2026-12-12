@@ -334,7 +334,7 @@ def test_verify_streams_release_checksums_and_accepts_default_download(tmp_path,
     monkeypatch.setattr(snapshot, "sha256_file", stream_hash)
     monkeypatch.setattr(Path, "read_bytes", lambda self: pytest.fail(f"Read {self} into memory"))
     assert cli.main(["verify", str(tmp_path)]) == 0
-    assert hashed == files
+    assert sorted(hashed) == sorted(files)  # Hash workers may start in any order.
     sums.write_text("".join(checksums[1:]))
     assert cli.main(["verify", str(tmp_path)]) == 1
 

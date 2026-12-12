@@ -24,6 +24,7 @@ from .dataset import (
     document_record_from_akn, load_json, parquet_schema, write_json,
 )
 from .frontmatter import MissingFrontmatterError, ParseError, read_frontmatter
+from .gazzetta import normalize_gazzetta_xml
 
 CONFIGS = ("normattiva", "gazzetta", "eurlex")
 SPLITS = ("documents", "chunks")
@@ -161,7 +162,8 @@ def _build_gazzetta_record(
             continue
         if hashlib.sha256(content).hexdigest() != source["xml_sha256"]:
             continue
-        root = parse_akn_xml(content.decode("utf-8"))
+        # Older archives can contain control bytes copied from the original HTML.
+        root = parse_akn_xml(normalize_gazzetta_xml(content).decode("utf-8"))
         metadata = extract_frontmatter(root, "O")
         body, stats = body_to_markdown(root, RefContext({}, source["path"]))
         if metadata.urn != urn or metadata.fonte != "Gazzetta Ufficiale" or not stats.articles:

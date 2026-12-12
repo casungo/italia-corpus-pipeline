@@ -1,5 +1,6 @@
 import hashlib
 import json
+import xml.etree.ElementTree as ET
 from datetime import date
 from html.parser import HTMLParser
 
@@ -309,3 +310,45 @@ def test_acquire_act_checks_deadline_between_fallback_articles(tmp_path, monkeyp
     monkeypatch.setattr(collector, "request", fake_request)
     with pytest.raises(gazzetta.DeadlineReached):
         collector.acquire_act("/eli/id/2026/10/22/26A00001/sg", "sg", deadline_monotonic=5.0)
+
+
+def test_control_bytes_in_gu_tables_do_not_join_numbers_or_change_archived_xml(
+    tmp_path, monkeypatch,
+):
+    from italia_corpus.hf_publish import _build_gazzetta_record
+
+    collector = Collector(tmp_path)
+
+    def fetch(url):
+        if "caricaAlbero" in url:
+            return TREE.encode()
+        if "caricaArticolo?" in url:
+            return b"<pre>Art. 1\nImporto 105,00\x0f2</pre>"
+        return ACT.encode()
+
+    monkeypatch.setattr(collector, "get", fetch)
+    source = collector.acquire_act("/eli/id/2026/10/22/26A00001/sg", "sg")
+    xml = tmp_path / source["path"]
+    clean = xml.read_bytes()
+    assert b"105,00 2" in clean and source["xml_sha256"] == hashlib.sha256(clean).hexdigest()
+    parse_akn_xml(clean.decode())
+
+    # Older exports include the raw shift-in byte from the Gazzetta print view.
+    original = clean.replace(b"105,00 2", b"105,00\x0f2")
+    xml.write_bytes(original)
+    item = (str(tmp_path), source["urn"], [source])
+    with pytest.raises(ValueError, match="archived checksum"):
+        _build_gazzetta_record(item)
+    source["xml_sha256"] = hashlib.sha256(original).hexdigest()
+    record, _, _ = _build_gazzetta_record(item)
+    assert "105,00 2" in record["text"]
+    snapshot = tmp_path / "snapshot"
+    info = add_to_snapshot(snapshot, tmp_path, {"acts": {source["url"]: source}}, [])
+    assert "105,00 2" in (snapshot / info["files"][0]).read_text()
+    assert xml.read_bytes() == original
+
+    broken = original[:-10]
+    xml.write_bytes(broken)
+    source["xml_sha256"] = hashlib.sha256(broken).hexdigest()
+    with pytest.raises(ET.ParseError):
+        _build_gazzetta_record(item)

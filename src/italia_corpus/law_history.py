@@ -205,7 +205,7 @@ def _verified_revisions(
     db: sqlite3.Connection,
     events: list[tuple[str, str, str]],
     path: str,
-    identity: tuple[str, str],
+    identity: tuple[str, str, str],
     before_body: str | None,
     after_body: str,
     until: date,
@@ -219,7 +219,8 @@ def _verified_revisions(
         if when.date() > until:
             raise QualityGateError(f"{path}: history is newer than snapshot")
         row = db.execute(
-            "SELECT markdown FROM versions WHERE markdown_sha256=? AND urn=? AND code=?",
+            "SELECT markdown FROM versions WHERE markdown_sha256=? AND urn=? AND code=? "
+            "AND (publication=? OR archive IN ('direct','Codici-M+586'))",
             (digest, *identity),
         ).fetchone()
         if not row:
@@ -263,17 +264,29 @@ def snapshot_revisions(
             continue
         changed.append(candidate)
     revisions = []
-    verified: dict[tuple[str, str], list[tuple[str, str, str]]] = {}
+    verified: dict[tuple[str, str, str], list[tuple[str, str, str]]] = {}
     index = {}
     if history_root:
+        def act_key(candidate: Candidate) -> tuple[str, str, str]:
+            fm = candidate.metadata
+            published = _publication(fm.data_pubblicazione)
+            if published:
+                publication = published.date().isoformat()
+            else:
+                from .history import _identity
+
+                publication, _, _ = _identity(candidate.member_name or candidate.xml_path.name)
+            return (fm.urn or "", fm.codice_redazionale or "", publication)
+
         verified = {
-            (c.metadata.urn or "", c.metadata.codice_redazionale or ""): []
+            act_key(c): []
             for c in changed if c.metadata.fonte == "Normattiva"
         }
         state = json.loads((history_root / "state.json").read_text())
+        publications = state.get("publications", {})
         for key, (urn, _, digest) in state["events"].items():
             stem, day, event = key.split("/", 2)
-            identity = (urn, stem.split("-", 1)[0])
+            identity = (urn, stem.split("-", 1)[0], publications.get(stem, ""))
             if identity in verified:
                 verified[identity].append((day, event, digest))
         del state
@@ -299,7 +312,7 @@ def snapshot_revisions(
                     db.execute(
                         "CREATE INDEX IF NOT EXISTS by_markdown ON versions(markdown_sha256)"
                     )
-                identity = (candidate.metadata.urn or "", candidate.metadata.codice_redazionale or "")
+                identity = act_key(candidate)
                 revisions.extend(
                     _verified_revisions(
                         db,

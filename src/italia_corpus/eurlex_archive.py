@@ -519,18 +519,31 @@ class EurlexClient:
         self.session.mount("https://", HTTPAdapter(pool_connections=4, pool_maxsize=4, max_retries=retry))
         self.session.mount("http://", HTTPAdapter(pool_connections=4, pool_maxsize=4, max_retries=retry))
 
+        # Retry SPARQL at the window level so a slow query can be split.
+        self.session.mount(SPARQL_URL, HTTPAdapter(max_retries=0))
+
     def _sparql_bindings(self, query: str) -> list[dict]:
+        timeout = (15.0, 90.0)
+        if self.pacer is not None:
+            self.pacer.wait()
+            if self.pacer.deadline_monotonic is not None:
+                remaining = self.pacer.deadline_monotonic - time.monotonic()
+                if remaining <= 0:
+                    raise _DeadlineReached()
+                timeout = (min(15.0, remaining), min(90.0, remaining))
         response = self.session.post(
             SPARQL_URL,
             data={"query": query},
             headers={"Accept": "application/sparql-results+json"},
-            timeout=(15, 90),
+            timeout=timeout,
         )
         response.raise_for_status()
         payload = response.json()
         bindings = payload.get("results", {}).get("bindings")
         if not isinstance(bindings, list):
             raise ValueError("unexpected SPARQL response from EUR-Lex CELLAR")
+        if self.pacer is not None:
+            self.pacer.record_success()
         return bindings
 
     def discover_year(self, doc_type: str, year: int) -> list[dict]:
@@ -574,15 +587,46 @@ class EurlexClient:
             bindings = self._sparql_bindings(query)
             for row in bindings:
                 raw_year = (row.get("year") or {}).get("value", "")
-                if len(raw_year) < 4 or not raw_year[:4].isdigit():
-                    continue
+                if not raw_year[:4].isdigit() or int(raw_year[:4]) not in grouped:
+                    raise ValueError(f"Unexpected EUR-Lex year in SPARQL result: {raw_year!r}")
                 row_year = int(raw_year[:4])
-                if row_year in grouped:
-                    grouped[row_year].append(_parse_sparql_binding(row, doc_type, row_year))
+                grouped[row_year].append(_parse_sparql_binding(row, doc_type, row_year))
             if len(bindings) < SPARQL_PAGE_SIZE:
                 break
             offset += SPARQL_PAGE_SIZE
         return grouped
+
+    def _discover_windows(
+        self, doc_type: str, start_year: int, end_year: int,
+    ) -> dict[int, list[dict] | str]:
+        """Return complete year inventories or explicit errors, never partial pages."""
+        for attempt in range(2):
+            try:
+                grouped = self.discover_year_range(doc_type, start_year, end_year)
+                return {year: grouped[year] for year in range(start_year, end_year + 1)}
+            except (requests.RequestException, ValueError, KeyError) as exc:
+                response = exc.response if isinstance(exc, requests.HTTPError) else None
+                status = response.status_code if response is not None else None
+                timed_out = isinstance(exc, requests.Timeout) or status in (408, 504)
+                transient = timed_out or isinstance(exc, requests.ConnectionError) or status in (
+                    429, 500, 502, 503,
+                )
+                if transient and self.pacer is not None:
+                    retry_after = response.headers.get("Retry-After") if response is not None else None
+                    self.pacer.backoff(retry_after)
+                if timed_out and start_year < end_year:
+                    # Restart each half from offset zero. Pages from the larger
+                    # query may contain only part of a year's results.
+                    middle = (start_year + end_year) // 2
+                    logger.warning(
+                        "Splitting slow EUR-Lex query %s %s-%s", doc_type, start_year, end_year,
+                    )
+                    recent = self._discover_windows(doc_type, middle + 1, end_year)
+                    recent.update(self._discover_windows(doc_type, start_year, middle))
+                    return recent
+                if not transient or attempt:
+                    return {year: str(exc) for year in range(start_year, end_year + 1)}
+        raise AssertionError("EUR-Lex discovery retries exhausted without a result")
 
     def fetch_xhtml(
         self,
@@ -938,10 +982,12 @@ def archive(
             return time.monotonic()
 
         progress("initializing")
-        client = EurlexClient(destination)
+        discovery_pacer = EurlexRequestPacer(interval=0, deadline_monotonic=deadline_monotonic)
+        client = EurlexClient(destination, pacer=discovery_pacer)
         pacer = EurlexRequestPacer(deadline_monotonic=deadline_monotonic)
         db = _database(destination)
         stopped = False
+        discovery_failed = False
         stopped_by_deadline = False
         final_phase = "interrupted"
         window: dict[str, str | int] = {}
@@ -983,20 +1029,22 @@ def archive(
             )
             discovery_local = threading.local()
 
-            def _discover_chunk_worker(doc_type: str, start_year: int, end_year: int) -> dict[int, list[dict]]:
+            def _discover_chunk_worker(
+                doc_type: str, start_year: int, end_year: int,
+            ) -> dict[int, list[dict] | str]:
                 if not hasattr(discovery_local, "client"):
-                    worker_client = EurlexClient(destination)
+                    worker_client = EurlexClient(destination, pacer=discovery_pacer)
                     discovery_local.client = worker_client
                     with discovery_clients_lock:
                         discovery_clients.append(worker_client)
-                return discovery_local.client.discover_year_range(doc_type, start_year, end_year)
+                return discovery_local.client._discover_windows(doc_type, start_year, end_year)
 
             prefetch_pool: ThreadPoolExecutor | None = (
                 ThreadPoolExecutor(max_workers=min(SPARQL_DISCOVERY_WORKERS, len(chunks)))
                 if use_prefetch
                 else None
             )
-            prefetched: deque[tuple[str, list[int], Future[dict[int, list[dict]]]]] = deque()
+            prefetched: deque[Future[dict[int, list[dict] | str]]] = deque()
             next_chunk_idx = 0
 
             def _fill_prefetch() -> None:
@@ -1011,7 +1059,7 @@ def archive(
                     c_type, c_years = chunks[next_chunk_idx]
                     next_chunk_idx += 1
                     fut = prefetch_pool.submit(_discover_chunk_worker, c_type, c_years[-1], c_years[0])
-                    prefetched.append((c_type, c_years, fut))
+                    prefetched.append(fut)
 
             try:
                 chunk_idx = 0
@@ -1023,44 +1071,22 @@ def archive(
                     doc_type, chunk_years = chunks[chunk_idx]
                     window = {"doc_type": doc_type, "year": chunk_years[0]}
                     progress("discovery", **window)
-                    if prefetch_pool is not None:
-                        _fill_prefetch()
-                        if not prefetched:
-                            stopped = True
-                            stopped_by_deadline = True
-                            break
-                        _, _, future = prefetched.popleft()
-                        _fill_prefetch()
-                        try:
+                    try:
+                        if prefetch_pool is not None:
+                            _fill_prefetch()
+                            if not prefetched:
+                                raise _DeadlineReached()
+                            future = prefetched.popleft()
+                            _fill_prefetch()
                             grouped_entries = future.result()
-                        except Exception as exc:
-                            db.execute(
-                                "INSERT OR REPLACE INTO windows VALUES (?,?,'failed',?,?)",
-                                (doc_type, chunk_years[0], datetime.now(timezone.utc).isoformat(), str(exc)),
-                            )
-                            db.commit()
-                            logger.error(
-                                "EUR-Lex discovery %s %s-%s failed: %s",
-                                doc_type, chunk_years[-1], chunk_years[0], exc,
-                            )
-                            stopped = True
-                            break
-                    else:
-                        try:
-                            grouped_entries = client.discover_year_range(
+                        else:
+                            grouped_entries = client._discover_windows(
                                 doc_type, chunk_years[-1], chunk_years[0],
                             )
-                        except Exception as exc:
-                            db.execute(
-                                "INSERT OR REPLACE INTO windows VALUES (?,?,'failed',?,?)",
-                                (doc_type, chunk_years[0], datetime.now(timezone.utc).isoformat(), str(exc)),
-                            )
-                            db.commit()
-                            logger.error(
-                                "EUR-Lex window %s %s failed: %s", doc_type, chunk_years[0], exc,
-                            )
-                            stopped = True
-                            break
+                    except _DeadlineReached:
+                        stopped = True
+                        stopped_by_deadline = True
+                        break
                     chunk_idx += 1
 
                     for year in chunk_years:
@@ -1070,7 +1096,16 @@ def archive(
                             break
                         window = {"doc_type": doc_type, "year": year}
                         try:
-                            entries = grouped_entries.get(year, [])
+                            entries = grouped_entries[year]
+                            if isinstance(entries, str):
+                                discovery_failed = True
+                                db.execute(
+                                    "INSERT OR REPLACE INTO windows VALUES (?,?,'failed',?,?)",
+                                    (doc_type, year, datetime.now(timezone.utc).isoformat(), entries),
+                                )
+                                db.commit()
+                                logger.error("EUR-Lex discovery %s %s failed: %s", doc_type, year, entries)
+                                continue
                             db.execute(
                                 "INSERT OR REPLACE INTO windows VALUES (?,?,'pending',?,NULL)",
                                 (doc_type, year, datetime.now(timezone.utc).isoformat()),
@@ -1204,10 +1239,11 @@ def archive(
                         break
             finally:
                 if prefetch_pool is not None:
-                    for _, _, fut in prefetched:
+                    for fut in prefetched:
                         fut.cancel()
                     prefetch_pool.shutdown(wait=True, cancel_futures=True)
 
+            stopped = stopped or discovery_failed
             summary = {
                 "checked_at": datetime.now(timezone.utc).isoformat(),
                 "pid": os.getpid(),

@@ -758,3 +758,79 @@ def test_archive_checksums_span_buffers_and_reopen_only_damaged_windows(tmp_path
             }
     finally:
         db.close()
+
+
+def test_sparql_timeout_splits_range_and_restarts_pagination(tmp_path, monkeypatch):
+    queries = []
+    monkeypatch.setattr(el, "SPARQL_PAGE_SIZE", 1)
+    monkeypatch.setattr(el.EurlexRequestPacer, "backoff", lambda self, retry_after=None: None)
+
+    def fake_post(self, url, data, **kwargs):
+        query = data["query"]
+        queries.append(query)
+        if "FILTER(?year" in query:
+            if "OFFSET 1" in query:
+                raise requests.ReadTimeout("slow range")
+            bindings = [{"celex": {"value": "32013R0999"}, "year": {"value": "2013"}}]
+        elif '"2014"^^xsd:gYear' in query and "OFFSET 0" in query:
+            bindings = [{"celex": {"value": "32014R0001"}}]
+        else:
+            bindings = []
+        return _http_response(url, 200, json.dumps({"results": {"bindings": bindings}}).encode())
+
+    monkeypatch.setattr(requests.Session, "post", fake_post)
+    monkeypatch.setattr(el.EurlexClient, "fetch_xhtml", lambda self, celex: ELI_XHTML.encode())
+    monkeypatch.setattr(el.shutil, "disk_usage", lambda _: SimpleNamespace(free=50 * 1024 ** 3))
+    summary = el.archive(tmp_path, since_year=2013, until_year=2014, doc_types=("R",))
+    assert len(queries) == 5
+    assert summary["downloaded_this_run"] == 1
+    assert not summary["bounded_or_interrupted"]
+    with sqlite3.connect(tmp_path / "archive.sqlite") as db:
+        assert db.execute("SELECT celex FROM acts").fetchall() == [("32014R0001",)]
+        assert db.execute("SELECT count(*) FROM windows WHERE status='complete'").fetchone() == (2,)
+
+
+def test_failed_discovery_keeps_other_windows_and_retries_only_missing(tmp_path, monkeypatch):
+    attempts = []
+    monkeypatch.setattr(el.EurlexRequestPacer, "backoff", lambda self, retry_after=None: None)
+
+    def fake_post(self, url, data, **kwargs):
+        query = data["query"]
+        attempts.append(query)
+        if '"R"^^xsd:string' in query and '"2014"^^xsd:gYear' in query:
+            if "FILTER(?year" in query or len([q for q in attempts if "resource_legal_year \"2014\"" in q]) <= 2:
+                raise requests.ReadTimeout("slow year")
+        return _http_response(url, 200, b'{"results":{"bindings":[]}}')
+
+    monkeypatch.setattr(requests.Session, "post", fake_post)
+    summary = el.archive(tmp_path, since_year=2011, until_year=2014, doc_types=("R", "L"))
+    assert summary["bounded_or_interrupted"] and not summary["stopped_by_deadline"]
+    with sqlite3.connect(tmp_path / "archive.sqlite") as db:
+        assert db.execute("SELECT count(*) FROM windows WHERE status='complete'").fetchone() == (7,)
+        assert db.execute("SELECT doc_type, year, error FROM windows WHERE status='failed'").fetchall() == [
+            ("R", 2014, "slow year"),
+        ]
+    assert len([q for q in attempts if 'resource_legal_year "2014"' in q]) == 2
+    before = len(attempts)
+    resumed = el.archive(tmp_path, since_year=2011, until_year=2014, doc_types=("R", "L"))
+    assert not resumed["bounded_or_interrupted"]
+    assert len(attempts) == before + 1
+    assert 'resource_legal_year "2014"' in attempts[-1]
+
+
+def test_sparql_retry_after_respects_deadline_and_leaves_year_queued(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(el.time, "monotonic", lambda: 10.0)
+
+    def fake_post(self, url, timeout, **kwargs):
+        calls.append(timeout)
+        return _http_response(url, 429, headers={"Retry-After": "30"})
+
+    monkeypatch.setattr(requests.Session, "post", fake_post)
+    summary = el.archive(
+        tmp_path, since_year=2014, until_year=2014, doc_types=("R",), deadline_monotonic=15.0,
+    )
+    assert calls == [(5.0, 5.0)]
+    assert summary["bounded_or_interrupted"] and summary["stopped_by_deadline"]
+    with sqlite3.connect(tmp_path / "archive.sqlite") as db:
+        assert db.execute("SELECT status FROM windows").fetchone() == ("queued",)

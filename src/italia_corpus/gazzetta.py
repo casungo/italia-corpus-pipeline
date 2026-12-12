@@ -20,10 +20,12 @@ from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 from urllib3.util.ssl_ import create_urllib3_context
 
+from .converter import _ILLEGAL_XML10_BYTES
 from .dataset import load_json, write_json
 from .supplemental import _akn_document
 
 BASE = "https://www.gazzettaufficiale.it"
+_XML_CONTROL_SPACES = bytes.maketrans(_ILLEGAL_XML10_BYTES, b" " * len(_ILLEGAL_XML10_BYTES))
 SERIES = {"sg": "serie_generale", "s1": "corte_costituzionale",
           "s2": "unione_europea", "s3": "regioni", "s4": "concorsi",
           "s5": "contratti", "p2": "parte_seconda"}
@@ -51,6 +53,11 @@ _ARTICLE_HEADING_RE = re.compile(
     r"^\s*Art(?:icolo|\.)\s+([0-9]+(?:-[A-Za-z0-9]+)?)\s*\.?\s*$",
     re.IGNORECASE,
 )
+
+
+def normalize_gazzetta_xml(content: bytes) -> bytes:
+    """Keep adjacent numbers separate when a GU table uses XML-forbidden controls."""
+    return content.translate(_XML_CONTROL_SPACES)
 
 
 class DeadlineReached(RuntimeError):
@@ -523,7 +530,7 @@ class Collector:
         identity_source: str,
     ) -> dict:
         root = _akn_document(source, articles)
-        xml_data = ET.tostring(root, encoding="utf-8", xml_declaration=True)
+        xml_data = normalize_gazzetta_xml(ET.tostring(root, encoding="utf-8", xml_declaration=True))
         target = self.destination / "xml" / series / f"{source['publication_date']}-{source['code']}.xml"
         target.parent.mkdir(parents=True, exist_ok=True)
         temporary = target.with_suffix(f".{threading.get_ident()}.tmp")
@@ -818,10 +825,13 @@ def add_to_snapshot(snapshot: Path, destination: Path, inventory: dict, candidat
     files = []
     for source in inventory.get("acts", {}).values():
         xml = destination / source["path"]
-        if hashlib.sha256(xml.read_bytes()).hexdigest() != source["xml_sha256"]:
+        content = xml.read_bytes()
+        if hashlib.sha256(content).hexdigest() != source["xml_sha256"]:
             raise ValueError(f"Gazzetta XML checksum mismatch: {xml}")
         path = f"originals/{source['series']}/{source['publication_date']}-{source['code']}.md"
-        _, markdown, _ = akn_xml_to_markdown(xml.read_text(encoding="utf-8"), index, path, "O")
+        _, markdown, _ = akn_xml_to_markdown(
+            normalize_gazzetta_xml(content).decode("utf-8"), index, path, "O"
+        )
         target = snapshot / path
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(markdown, encoding="utf-8")
