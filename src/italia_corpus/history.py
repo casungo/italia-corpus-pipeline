@@ -22,6 +22,7 @@ from zipfile import BadZipFile, ZipFile
 from .akn import body_to_markdown, extract_frontmatter, format_frontmatter, parse_akn_xml
 from .config import logger
 from .converter import _add_date_number_aliases, _source_xml_text, worker_mp_context
+from .history_review import PENAL_MEMBER_SHA256, navigation_headings, review_penal
 from .law_history import ROME
 from .refs import RefContext
 from .snapshot import QualityGateError, safe_zip_members, sha256_file
@@ -152,11 +153,12 @@ def index_archives(root: Path, db: sqlite3.Connection, workers: int) -> None:
 def _confirm_latest(
     db: sqlite3.Connection,
     sources: Path,
-    latest: tuple,
+    active: list[tuple],
     until: date,
     download: bool,
 ) -> tuple[tuple, dict]:
     """Resolve conflicting exports only with the same text on both requested dates."""
+    latest = active[-1]
     day, code, event, multi_digest, _, _ = latest
     current = db.execute(
         "SELECT member, body_sha256, rowid, markdown_sha256 FROM versions "
@@ -168,9 +170,8 @@ def _confirm_latest(
         db.execute("SELECT urn, 'atti/' || code || '.md' FROM versions WHERE archive='Codici-V'")
     )
     _add_date_number_aliases(index)
-    evidence = {}
-    digests = set()
-    for query in sorted({day, until.isoformat()}):
+
+    def direct(query: str) -> tuple[str, str]:
         path = sources / f"{code}-{query}.xml"
         if path.is_file():
             raw = path.read_bytes()
@@ -195,13 +196,26 @@ def _confirm_latest(
         body, stats = body_to_markdown(root, RefContext(index, target))
         if not stats.articles:
             raise QualityGateError(f"Empty direct export: {path}")
-        digest = hashlib.sha256(body.encode()).hexdigest()
-        digests.add(digest)
-        evidence[path.name] = hashlib.sha256(raw).hexdigest()
         if not path.exists():
             temporary = path.with_suffix(".partial")
             temporary.write_bytes(raw)
             temporary.replace(path)
+        return body, hashlib.sha256(raw).hexdigest()
+
+    if code == "030U1398" and day == "2026-10-31" and until >= date(2026, 11, 18):
+        source_hash = db.execute(
+            "SELECT source_sha256 FROM versions WHERE rowid=?", (latest[4],)
+        ).fetchone()[0]
+        if source_hash == PENAL_MEMBER_SHA256:
+            resolution = review_penal(db, active, direct, current[1], until.isoformat())
+            return active[-1], resolution
+
+    evidence = {}
+    digests = set()
+    for query in sorted({day, until.isoformat()}):
+        body, sha = direct(query)
+        digests.add(hashlib.sha256(body.encode()).hexdigest())
+        evidence[f"{code}-{query}.xml"] = sha
     if digests == {multi_digest}:
         return latest, {"selected": "M", "direct": evidence}
     if digests == {current[1]}:
@@ -209,6 +223,11 @@ def _confirm_latest(
             "selected": "V",
             "direct": evidence,
         }
+    if code == "042U0327" and len(digests) == 1:
+        blob = db.execute("SELECT markdown FROM versions WHERE rowid=?", (latest[4],)).fetchone()[0]
+        previous = zlib.decompress(blob).decode().split("\n---\n", 1)[1][:-1]
+        if navigation_headings(previous) == navigation_headings(body):
+            return latest, {"selected": "M", "direct": evidence, "difference": "rubric separators"}
     logger.warning("Unresolved direct export for %s, retaining the archival text", code)
     return latest, {"selected": "M", "unresolved": True, "direct": evidence}
 
@@ -275,7 +294,7 @@ def _timeline(
         match = current[code] == active[-1][3] if compare_current else None
         resolution: dict = {}
         if match is False:
-            active[-1], resolution = _confirm_latest(db, sources, active[-1], until, download)
+            active[-1], resolution = _confirm_latest(db, sources, active, until, download)
         baseline = [v for v in active if v[0] <= START.isoformat()]
         previous = None
         for day, _, event, body, rowid, digest in active[max(0, len(baseline) - 1) :]:
@@ -309,6 +328,19 @@ def _import_commits(db: sqlite3.Connection, repo: Path, events: list[tuple]) -> 
         ["git", "fast-import", "--quiet"], cwd=repo, stdin=subprocess.PIPE
     ) as git:
         assert git.stdin
+        # fast-import compares consecutive blobs. Keep revisions of each act
+        # adjacent in the pack, then reference them from chronological commits.
+        marks = {}
+        for mark, (_, _, _, rowid, digest) in enumerate(
+            sorted(events, key=lambda e: (e[1], e[0])), 1
+        ):
+            blob = db.execute("SELECT markdown FROM versions WHERE rowid=?", (rowid,)).fetchone()[0]
+            markdown = zlib.decompress(blob)
+            if hashlib.sha256(markdown).hexdigest() != digest:
+                raise QualityGateError(f"Invalid cached Markdown: row {rowid}")
+            marks[rowid] = mark
+            git.stdin.write(f"blob\nmark :{mark}\ndata {len(markdown)}\n".encode())
+            git.stdin.write(markdown + b"\n")
         for i, (day, group) in enumerate(groupby(events, key=lambda e: e[0]), 1):
             if i % 250 == 0:
                 logger.info("Importing commit %d (%s)", i, day)
@@ -328,15 +360,8 @@ def _import_commits(db: sqlite3.Connection, repo: Path, events: list[tuple]) -> 
                 + message
                 + b"\n"
             )
-            for _, code, _, rowid, digest in changes:
-                blob = db.execute(
-                    "SELECT markdown FROM versions WHERE rowid=?", (rowid,)
-                ).fetchone()[0]
-                markdown = zlib.decompress(blob)
-                if hashlib.sha256(markdown).hexdigest() != digest:
-                    raise QualityGateError(f"Invalid cached Markdown: {code} {day}")
-                git.stdin.write(f"M 100644 inline atti/{code}.md\ndata {len(markdown)}\n".encode())
-                git.stdin.write(markdown + b"\n")
+            for _, code, _, rowid, _ in changes:
+                git.stdin.write(f"M 100644 :{marks[rowid]} atti/{code}.md\n".encode())
             git.stdin.write(b"\n")
         git.stdin.write(b"done\n")
         git.stdin.close()
@@ -362,6 +387,7 @@ def build_history(root: Path, until: date, workers: int, *, download: bool = Fal
     with closing(sqlite3.connect(root / "history.sqlite")) as db:
         index_archives(root, db, workers)
         events, report = _timeline(db, until, root / "sources", download)
+        db.commit()
         report["unresolved"] = [
             code for code, act in report["acts"].items() if act["resolution"].get("unresolved")
         ]

@@ -140,3 +140,80 @@ def test_module_history_uses_the_local_command(monkeypatch, tmp_path: Path) -> N
         )
     assert result.value.code == 0
     assert (tmp_path / "codici/.git").is_dir()
+
+
+def test_navigation_equivalence_preserves_every_word() -> None:
+    from italia_corpus.history_review import navigation_headings
+
+    archive = " (( (Titolo).))\n                                    ((Paragrafo.))"
+    direct = " (( (Titolo).)). \n \n ((Paragrafo.))"
+    assert navigation_headings(archive) == navigation_headings(direct)
+    for changed in [direct.replace("Titolo", "Altro"), direct.replace("Paragrafo.", "Paragrafo")]:
+        assert navigation_headings(archive) != navigation_headings(changed)
+
+
+def test_reviewed_versions_do_not_backdate_judgment(tmp_path: Path) -> None:
+    import hashlib
+    import zlib
+    from italia_corpus.history_review import before_note_404, review_penal
+
+    def digest(value):
+        return hashlib.sha256(value.encode()).hexdigest()
+
+    baseline = '<a id="art-586" data-akn-name="article"></a>\nfatto prevenuto come'
+    corrected = baseline.replace("prevenuto", "preveduto")
+    note = (
+        "\n------------\n\nAGGIORNAMENTO (404)\n\nSuccessivamente la Corte Costituzionale "
+        "con sentenza n. 196 (in G.U. 1ª s.s. 18/11/2026, n. 46) ha dichiarato...\n"
+    )
+
+    def annotated(text):
+        return corrected + "\n" + text + "\n (404) (355)\n" + note
+
+    september = before_note_404(annotated("A"))
+    current = before_note_404(annotated("C"))
+    assert "(404)" not in current and "(355)" in current
+    with pytest.raises(QualityGateError):
+        before_note_404(annotated("C").replace("18/11", "19/11"))
+    replies = {
+        "1970-01-01": corrected,
+        "2026-10-22": annotated("A"),
+        "2026-10-23": annotated("B"),
+        "2026-10-30": annotated("B"),
+        "2026-10-31": annotated("C"),
+        "2026-11-17": annotated("C"),
+        "2026-11-18": annotated("C"),
+        "2026-12-12": annotated("C"),
+    }
+
+    def direct(day):
+        return replies[day], digest(replies[day])
+
+    with sqlite3.connect(tmp_path / "events.sqlite") as db:
+        db.execute(
+            "CREATE TABLE versions (archive,member,code,urn,day,event,articles,source_sha256,body_sha256,markdown_sha256,markdown)"
+        )
+        active = []
+        for day in ("1969-12-11", "2026-09-30", "2026-10-23", "2026-10-31"):
+            body = baseline if day.startswith("1969") else september
+            md = "---\nurn: test\n---\n" + body + "\n"
+            row = db.execute(
+                "INSERT INTO versions VALUES ('Codici-M',?,'030U1398','test',?,'versione',1,'hash',?,?,?)",
+                (day + ".xml", day, digest(body), digest(md), zlib.compress(md.encode())),
+            )
+            active.append((day, "030U1398", "versione", digest(body), row.lastrowid, digest(md)))
+        replies["2026-10-30"] = annotated("unexpected")
+        with pytest.raises(QualityGateError):
+            review_penal(db, active, direct, digest(current), "2026-12-12")
+        replies["2026-10-30"] = annotated("B")
+        evidence = review_penal(db, active, direct, digest(current), "2026-12-12")
+        assert evidence["article_586_versions"] == 1
+        assert active[0][3] == digest(corrected)
+        assert active[-3][3] == digest(before_note_404(annotated("B")))
+        assert active[-2][3] == digest(current)
+        assert active[-1][:4] == (
+            "2026-11-18",
+            "030U1398",
+            "nota editoriale",
+            digest(annotated("C")),
+        )

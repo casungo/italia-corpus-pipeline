@@ -58,11 +58,40 @@ Se la data finale precede l'esportazione vigente, `current_match` resta nullo.
 Per le discordanze con il vigente, `--download` richiede il testo a Normattiva
 sia al giorno della versione sia alla data finale. Senza questa opzione servono
 le copie locali. Se le due risposte confermano lo stesso archivio, il rapporto
-indica quale testo è stato scelto. Altrimenti il pilota conserva il multivigente
-e segnala il codice in `unresolved`. Le annotazioni editoriali delle fonti possono
-essere posteriori alla data della versione. La cronologia riguarda i soli atti
-presenti nella collezione scaricata. Non certifica la copertura di tutta la
-legislazione in vigore nel 1970.
+indica quale testo è stato scelto. Per i casi non risolti il pilota conserva
+il multivigente e riporta il codice in `unresolved`. Le annotazioni editoriali
+possono essere posteriori alla data della versione. La collezione odierna
+non certifica la copertura di tutta la legislazione in vigore nel 1970.
+
+#### Verifiche sulle fonti discordanti
+
+Per il Codice della navigazione il confronto ammette una differenza nel
+separatore tra rubrica e primo paragrafo. Il testo in Git resta quello
+dell'archivio multivigente. Le altre differenze restano visibili nel rapporto.
+
+Per il Codice penale, [history_review.py](src/italia_corpus/history_review.py)
+riconosce tramite SHA-256 il file multivigente verificato nel pilota del
+12 dicembre 2026. La ricostruzione richiede anche le esportazioni del 1° gennaio
+1970 e delle date a cavallo dei cambiamenti di ottobre e novembre 2026.
+La verifica si interrompe se i testi non rispettano i confronti previsti.
+
+- L'articolo 586 usa la lezione «preveduto» dell'esportazione del 1970, riscontrabile
+  anche nella [Gazzetta del 1930](https://www.gazzettaufficiale.it/eli/gu/1930/10/26/251/sg/pdf#page=55).
+  La correzione vale solo per le versioni con l'intero articolo identico a quello iniziale.
+- Il 23 e il 31 ottobre sono ricostruiti dai testi diretti. La nota alla sentenza
+  196/2026 entra il [18 novembre, giorno di pubblicazione in Gazzetta](https://www.gazzettaufficiale.it/do/gazzetta/downloadPdf?dataPubblicazioneGazzetta=20261118&edizione=0&estensione=pdf&home=&numPagina=3&numeroGazzetta=46&numeroSupplemento=0&progressivo=0&tipoSerie=S1).
+  La data indica la pubblicazione della nota nel pilota, senza attribuire
+  quel giorno all'aggiornamento della banca dati.
+- Le righe derivate in SQLite usano `Codici-M+586` e `direct`. Le righe degli
+  archivi O, M e V conservano i testi ricevuti. Il campo `current_match`
+  confronta gli archivi iniziali. `resolution` descrive la scelta finale.
+
+#### Compressione Git
+
+L'importazione invia a Git le versioni dello stesso atto una dopo l'altra.
+I commit richiamano i contenuti per identificatore in ordine cronologico.
+In questo modo Git può comprimere le differenze tra versioni vicine senza
+cambiare l'ordine dei commit.
 
 ## Garanzie
 
