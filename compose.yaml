@@ -1,5 +1,5 @@
 services:
-  italia-corpus:
+  normattiva:
     build: .
     init: true
     restart: unless-stopped
@@ -26,7 +26,7 @@ services:
       - github_token
       # - hf_token
 
-  gazzetta-archive:
+  gazzetta:
     build: .
     profiles: ["gazzetta"]
     init: true
@@ -44,11 +44,41 @@ services:
       - -u
       - -m
       - italia_corpus
-      - gazzetta-archive
+      - gazzetta
       - /data/acquisition
       - --loop
     volumes:
       - ${GAZZETTA_ARCHIVE_DATA_DIR:-./gazzetta-data}:/data
+    healthcheck:
+      test: ["CMD", "python", "-m", "italia_corpus.healthcheck"]
+      interval: 1h
+      timeout: 10s
+      start_period: 5m
+      retries: 1
+
+  eurlex:
+    build: .
+    profiles: ["eurlex"]
+    init: true
+    restart: unless-stopped
+    cpus: 1.0
+    env_file: ${ITALIA_CORPUS_ENV_FILE:-.env}
+    environment:
+      GITHUB_TOKEN_FILE: ""
+      PUBLISH_TOKEN_FILE: ""
+      HF_TOKEN_FILE: ""
+      HEARTBEAT_FILE: /data/.heartbeat
+      RUNNER_STATE_FILE: /data/.runner-state.json
+    command:
+      - python
+      - -u
+      - -m
+      - italia_corpus
+      - eurlex
+      - /data/acquisition
+      - --loop
+    volumes:
+      - ${EURLEX_ARCHIVE_DATA_DIR:-./eurlex-data}:/data
     healthcheck:
       test: ["CMD", "python", "-m", "italia_corpus.healthcheck"]
       interval: 1h

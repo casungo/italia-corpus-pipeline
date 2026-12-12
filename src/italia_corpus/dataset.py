@@ -27,7 +27,8 @@ MARKDOWN_LINK = re.compile(r'\[([^\]]+)\]\([^)]+\)')
 VOLATILE_FIELDS = ("snapshot_date", "preserved", "preservation_reason", "acquisito_il")
 METADATA_FIELDS = tuple(field.name for field in fields(AknFrontmatter))
 DOCUMENT_FIELDS = METADATA_FIELDS + (
-    "schema_version", "vigente", "path", "canonical_urn", "text_complete", "text",
+    "schema_version", "vigente", "path", "canonical_urn", "covered_by_normattiva",
+    "text_complete", "text",
     "sha256", "collections", "snapshot_date", "preserved", "preservation_reason",
 )
 CHUNK_FIELDS = (
@@ -54,6 +55,7 @@ def document_record(
     *,
     collections: list[str] | None = None,
     canonical_urn: str | None = None,
+    covered_by_normattiva: bool | None = None,
     text_complete: bool | None = None,
     snapshot_date: str | None = None,
     fallback: dict | None = None,
@@ -67,6 +69,7 @@ def document_record(
     return metadata | {
         "schema_version": 5, "vigente": metadata.get("vigente") == "true",
         "urn": urn, "path": path, "canonical_urn": canonical_urn or urn,
+        "covered_by_normattiva": covered_by_normattiva,
         "text_complete": text_complete,
         "text": raw.split("\n---\n", 1)[-1].strip(),
         "sha256": hashlib.sha256(raw.encode()).hexdigest(),
@@ -89,14 +92,17 @@ def document_records(snapshot: Path, *, include_originals: bool = True) -> Itera
             memberships.setdefault(urn, []).append(collection["name"])
     preserved = {row["urn"]: row for row in manifest.get("fallbacks", []) if row.get("urn")}
     frozen = {row["collection"] for row in manifest.get("fallbacks", []) if not row.get("urn")}
-    aliases = load_json(snapshot / "source-aliases.json", {})
+    aliases_path = snapshot / "source-aliases.json"
+    has_aliases = aliases_path.is_file()
+    aliases = load_json(aliases_path, {})
     gazzetta = {s["urn"]: s for s in load_json(snapshot / "gazzetta-provenance.json", {}).get("acts", {}).values()}
     paths = sorted((snapshot / "atti").glob("*.md"))
     if include_originals:
         paths.extend(sorted((snapshot / "originals").rglob("*.md")))
     seen: dict[str, str] = {}
     for path in paths:
-        document = document_record(path.relative_to(snapshot).as_posix(),
+        relative = path.relative_to(snapshot)
+        document = document_record(relative.as_posix(),
                                    path.read_text(encoding="utf-8"))
         urn = document["urn"]
         body_hash = hashlib.sha256(document["text"].encode()).hexdigest()
@@ -109,8 +115,13 @@ def document_records(snapshot: Path, *, include_originals: bool = True) -> Itera
         fallback = preserved.get(urn)
         if not fallback and frozen.intersection(collections):
             fallback = {"reason": "collection fallback"}
+        covered: bool | None = (
+            True if document["fonte"] == "Normattiva"
+            else (urn in aliases if has_aliases and relative.parts[0] == "originals" else None)
+        )
         yield document | {
             "canonical_urn": aliases.get(urn, urn),
+            "covered_by_normattiva": covered,
             "text_complete": gazzetta.get(urn, {}).get("text_complete"),
             "collections": collections,
             "snapshot_date": manifest.get("coverage_date"),
@@ -216,7 +227,9 @@ def parquet_schema(keys: Iterable[str]):
 
     return pa.schema([
         (key, pa.list_(pa.string()) if key == "collections" else
-         pa.bool_() if key in {"vigente", "preserved", "temporal_known", "text_complete"} else
+         pa.bool_() if key in {
+             "vigente", "preserved", "temporal_known", "text_complete", "covered_by_normattiva",
+         } else
          pa.int64() if key in {"schema_version", "version", "part"} else pa.string())
         for key in keys
     ])

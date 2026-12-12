@@ -476,7 +476,9 @@ def _archive_documents(
     fallbacks = manifest.get("fallbacks", [])
     preserved = {row["urn"]: row.get("reason") for row in fallbacks if row.get("urn")}
     frozen = {row["collection"] for row in fallbacks if not row.get("urn")}
-    aliases = load_json(snapshot / "source-aliases.json", {})
+    aliases_path = snapshot / "source-aliases.json"
+    has_aliases = aliases_path.is_file()
+    aliases = load_json(aliases_path, {})
     provenance = load_json(snapshot / "gazzetta-provenance.json", {}).get("acts", {})
     text_complete = {row["urn"]: row.get("text_complete") for row in provenance.values()}
     seen: dict[str, str] = {}
@@ -507,8 +509,13 @@ def _archive_documents(
         collections = memberships.get(urn, [])
         reason = preserved.get(urn)
         collection_fallback = urn not in preserved and not frozen.isdisjoint(collections)
+        covered: bool | None = (
+            True if document["fonte"] == "Normattiva"
+            else (urn in aliases if has_aliases and original else None)
+        )
         yield document | {
             "canonical_urn": aliases.get(urn, urn),
+            "covered_by_normattiva": covered,
             "text_complete": text_complete.get(urn),
             "collections": collections,
             "snapshot_date": manifest.get("coverage_date"),

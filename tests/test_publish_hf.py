@@ -85,8 +85,8 @@ def test_dry_run_stages_two_loadable_configs_without_touching_hub(
     monkeypatch.setenv("HF_DATASET_REPO", "owner/dataset")
     destination = tmp_path / "stage"
     destination.mkdir()
-    assert cli.main(["publish-hf", str(destination), "--snapshot", str(snapshot),
-                     "--gazzetta-archive", str(archive), "--dry-run"]) == 0
+    assert cli.main(["publish-hf", str(destination), "--normattiva", str(snapshot),
+                     "--gazzetta", str(archive), "--dry-run"]) == 0
     result = json.loads(capsys.readouterr().out)
     assert set(result["configs"]) == {"normattiva", "gazzetta"}
     assert "commit_url" not in result
@@ -353,3 +353,127 @@ def test_env_token_has_precedence_and_missing_file_has_clear_error(tmp_path, mon
     monkeypatch.delenv("HF_TOKEN")
     with pytest.raises(ValueError, match="Cannot read HF_TOKEN_FILE"):
         hf_publish.hf_token()
+
+
+def test_gazzetta_reconciles_overlap_against_normattiva_snapshot_and_reference(tmp_path, archive):
+    import pyarrow.parquet as pq
+
+    normattiva_snap = tmp_path / "normattiva-snap"
+    (normattiva_snap / "atti").mkdir(parents=True)
+    # Exact match for Gazzetta act code="1", publication_date="2026-01-01"
+    (normattiva_snap / "atti" / "1.md").write_text("""---
+urn: urn:nir:stato:legge:2026-01-01;1
+codice_redazionale: 1
+data_pubblicazione: 2026-01-01
+fonte: Normattiva
+titolo: "Legge coincidente"
+---
+<a id="art-1" data-akn-name="article" data-valid-from="2026-01-01"></a>
+## Art. 1
+
+Testo consolidato.
+""")
+    # Ambiguous match: two Normattiva URNs sharing (code="3", pub_date="2026-01-01")
+    for idx in (1, 2):
+        (normattiva_snap / "atti" / f"3-{idx}.md").write_text(f"""---
+urn: urn:nir:stato:decreto:2026-01-01;3-{idx}
+codice_redazionale: 3
+data_pubblicazione: 2026-01-01
+fonte: Normattiva
+titolo: "Atto ambiguo {idx}"
+---
+<a id="art-1" data-akn-name="article" data-valid-from="2026-01-01"></a>
+## Art. 1
+
+Testo {idx}.
+""")
+    (normattiva_snap / "manifest.json").write_text('{"coverage_date":"2026-12-11"}')
+
+    # Case 1: combined stage (--normattiva + --gazzetta)
+    stage_both = tmp_path / "stage-both"
+    hf_publish.stage_hf(stage_both, snapshot=normattiva_snap, gazzetta_archive=archive)
+    gu_rows = {
+        row["urn"]: row
+        for row in pq.read_table(stage_both / "gazzetta" / "documents.parquet").to_pylist()
+    }
+    assert gu_rows["urn:gu:sg:2026-01-01;1"]["covered_by_normattiva"] is True
+    assert gu_rows["urn:gu:sg:2026-01-01;1"]["canonical_urn"] == "urn:nir:stato:legge:2026-01-01;1"
+    assert gu_rows["urn:gu:s1:2026-01-01;2"]["covered_by_normattiva"] is False
+    assert gu_rows["urn:gu:s1:2026-01-01;2"]["canonical_urn"] == "urn:gu:s1:2026-01-01;2"
+    assert gu_rows["urn:gu:s2:2026-01-01;3"]["covered_by_normattiva"] is True
+    assert gu_rows["urn:gu:s2:2026-01-01;3"]["canonical_urn"] == "urn:gu:s2:2026-01-01;3"
+    assert gu_rows["urn:gu:s3:2026-01-01;4"]["covered_by_normattiva"] is False
+    gu_meta = json.loads((stage_both / "gazzetta" / "dataset.json").read_text())
+    assert gu_meta["provenance"]["reconciled_against_normattiva"] is True
+    assert gu_meta["provenance"]["covered_by_normattiva"] == 2
+    assert gu_meta["provenance"]["gazzetta_only"] == 2
+    assert gu_meta["provenance"]["ambiguous_matches"] == 1
+
+    # Case 2: gazzetta-only export with --normattiva-reference
+    stage_ref = tmp_path / "stage-ref"
+    assert cli.main([
+        "publish-hf", str(stage_ref), "--gazzetta", str(archive),
+        "--normattiva-reference", str(normattiva_snap), "--dry-run",
+    ]) == 0
+    assert not (stage_ref / "normattiva").exists()
+    ref_rows = {
+        row["urn"]: row
+        for row in pq.read_table(stage_ref / "gazzetta" / "documents.parquet").to_pylist()
+    }
+    assert ref_rows["urn:gu:sg:2026-01-01;1"]["covered_by_normattiva"] is True
+    assert ref_rows["urn:gu:sg:2026-01-01;1"]["canonical_urn"] == "urn:nir:stato:legge:2026-01-01;1"
+
+
+def test_eurlex_hf_staging_and_checksum_validation(snapshot, archive, tmp_path):
+    import pyarrow.parquet as pq
+    from italia_corpus import eurlex_archive as el
+
+    eurlex_dir = tmp_path / "eurlex"
+    (eurlex_dir / "xml" / "R" / "2024").mkdir(parents=True)
+    xml_root = el._build_eurlex_akn(
+        {
+            "celex": "32024R1689", "urn": "urn:eurlex:celex:32024R1689",
+            "type": "REGOLAMENTO UE", "number": "1689", "doc_date": "2024-06-13",
+            "publication_date": "2024-07-12", "entry_into_force": "2024-08-01",
+            "consolidated_date": "2024-08-01", "title": "AI Act",
+            "url": "http://data.europa.eu/eli/reg/2024/1689/oj",
+            "acquired_at": "2026-01-03T00:00:00+00:00",
+        },
+        [("1", "Oggetto del regolamento sull'intelligenza artificiale.")],
+    )
+    xml_path = eurlex_dir / "xml" / "R" / "2024" / "32024R1689.xml"
+    ET.ElementTree(xml_root).write(xml_path, encoding="utf-8", xml_declaration=True)
+    record = {
+        "celex": "32024R1689", "urn": "urn:eurlex:celex:32024R1689",
+        "doc_type": "R", "year": 2024, "target_celex": "02024R1689-20240801",
+        "source_format": "V", "consolidated_date": "2024-08-01",
+        "path": xml_path.relative_to(eurlex_dir).as_posix(),
+        "xml_sha256": hashlib.sha256(xml_path.read_bytes()).hexdigest(),
+    }
+    with el._database(eurlex_dir) as db:
+        db.execute(
+            "INSERT INTO acts VALUES ('32024R1689','R',2024,'02024R1689-20240801','2024-08-01','complete',?,NULL)",
+            (json.dumps(record),),
+        )
+        db.commit()
+
+    stage = tmp_path / "stage-all"
+    configs = hf_publish.stage_hf(
+        stage, snapshot=snapshot, gazzetta_archive=archive, eurlex_archive=eurlex_dir,
+    )
+    assert set(configs) == {"normattiva", "gazzetta", "eurlex"}
+    card = (stage / "README.md").read_text(encoding="utf-8")
+    assert "config_name: eurlex" in card
+    assert "path: eurlex/documents.parquet" in card
+    docs = pq.read_table(stage / "eurlex" / "documents.parquet").to_pylist()
+    assert len(docs) == 1
+    assert docs[0]["urn"] == "urn:eurlex:celex:32024R1689"
+    assert docs[0]["fonte"] == "EUR-Lex"
+    assert docs[0]["fonte_versione"] == "vigente"
+    assert docs[0]["covered_by_normattiva"] is False
+    assert docs[0]["collections"] == ["R"]
+
+    # Corrupt XML is rejected fail-closed.
+    xml_path.write_text("corrupt", encoding="utf-8")
+    with pytest.raises(ValueError, match="checksum mismatch"):
+        hf_publish.stage_hf(tmp_path / "stage-corrupt", eurlex_archive=eurlex_dir)

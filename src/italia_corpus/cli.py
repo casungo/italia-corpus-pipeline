@@ -209,8 +209,22 @@ def build_parser() -> argparse.ArgumentParser:
 
     publish = sub.add_parser("publish-hf", help="stage or publish Parquet datasets on Hugging Face")
     publish.add_argument("destination", type=Path, help="staging directory (empty for a new export)")
-    publish.add_argument("--snapshot", type=Path, help="validated Italia Corpus Git snapshot")
-    publish.add_argument("--gazzetta-archive", type=Path, help="Gazzetta text archive directory")
+    publish.add_argument(
+        "--normattiva", dest="snapshot", type=Path,
+        help="validated Normattiva Git snapshot",
+    )
+    publish.add_argument(
+        "--gazzetta", dest="gazzetta_archive", type=Path,
+        help="Gazzetta Ufficiale text archive directory",
+    )
+    publish.add_argument(
+        "--eurlex", dest="eurlex_archive", type=Path,
+        help="EUR-Lex Italian archive directory",
+    )
+    publish.add_argument(
+        "--normattiva-reference", type=Path,
+        help="Normattiva snapshot used only to reconcile Gazzetta overlap without exporting normattiva",
+    )
     publish.add_argument("--max-chars", type=int, default=1200)
     publish.add_argument("--repo-id", help="Hugging Face dataset owner/name (or HF_DATASET_REPO)")
     publish.add_argument("--dry-run", action="store_true", help="build and verify files locally")
@@ -229,9 +243,17 @@ def build_parser() -> argparse.ArgumentParser:
     gazette.add_argument("--until")
     gazette.add_argument("--series", nargs="+", default=["sg"])
     gazette.set_defaults(handler=_gazzetta)
-    archive = sub.add_parser("gazzetta-archive", help="resume historical fascicles and act acquisition; never publishes")
+    normattiva = sub.add_parser(
+        "normattiva", help="run the Normattiva snapshot pipeline (forwards all options)",
+    )
+    normattiva.add_argument("pipeline_args", nargs=argparse.REMAINDER)
+    normattiva.set_defaults(handler=_normattiva)
+    archive = sub.add_parser(
+        "gazzetta",
+        help="resume Gazzetta Ufficiale fascicles and act acquisition; never publishes to Git",
+    )
     archive.add_argument("destination", type=Path)
-    archive.add_argument("--since-year", type=int, default=1861)
+    archive.add_argument("--since-year", type=int, default=2000)
     archive.add_argument("--until-year", type=int)
     archive.add_argument("--kinds", nargs="+", choices=["pdf", "text"], default=["text"])
     archive.add_argument("--sources", nargs="+", default=[])
@@ -241,6 +263,18 @@ def build_parser() -> argparse.ArgumentParser:
     archive.add_argument("--loop", action="store_true", help="continuously backfill and re-check on schedule")
     archive.add_argument("--ipv4-only", action="store_true", help="disable IPv6 in this process for urllib3 connections")
     archive.set_defaults(handler=_gazzetta_archive)
+    eurlex = sub.add_parser(
+        "eurlex",
+        help="resume in-force EU secondary legislation in Italian from EUR-Lex CELLAR",
+    )
+    eurlex.add_argument("destination", type=Path)
+    eurlex.add_argument("--since-year", type=int, default=1952)
+    eurlex.add_argument("--until-year", type=int)
+    eurlex.add_argument("--types", nargs="+", choices=["R", "L", "D"], default=["R", "L", "D"])
+    eurlex.add_argument("--max-downloads", type=int)
+    eurlex.add_argument("--verify", action="store_true", help="check archived XML hashes and requeue damaged acts")
+    eurlex.add_argument("--loop", action="store_true", help="continuously backfill and re-check on schedule")
+    eurlex.set_defaults(handler=_eurlex_archive)
     act = sub.add_parser("gazzetta-act", help="acquire one original act, including historical acts")
     act.add_argument("url")
     act.add_argument("destination", type=Path)
@@ -297,8 +331,14 @@ def _publish_hf(args: argparse.Namespace) -> int:
 
     try:
         result = publish_hf(
-            args.destination, snapshot=args.snapshot, gazzetta_archive=args.gazzetta_archive,
-            max_chars=args.max_chars, dry_run=args.dry_run, reuse_stage=args.reuse_stage,
+            args.destination,
+            snapshot=args.snapshot,
+            gazzetta_archive=args.gazzetta_archive,
+            eurlex_archive=args.eurlex_archive,
+            normattiva_reference=args.normattiva_reference,
+            max_chars=args.max_chars,
+            dry_run=args.dry_run,
+            reuse_stage=args.reuse_stage,
             repo_id=args.repo_id or os.getenv("HF_DATASET_REPO", "").strip(),
         )
     except InvalidHfStage as exc:
@@ -311,6 +351,13 @@ def _publish_hf(args: argparse.Namespace) -> int:
 def _sample(args):
     from .dataset import prepare_benchmark_sample
     _print(prepare_benchmark_sample(args.snapshot, args.questions, args.destination), True)
+    return 0
+
+
+def _normattiva(args: argparse.Namespace) -> int:
+    from .__main__ import main as pipeline_main
+
+    pipeline_main(list(args.pipeline_args))
     return 0
 
 
@@ -345,6 +392,33 @@ def _gazzetta_archive(args):
     result = archive(args.destination, since_year=args.since_year, until_year=args.until_year,
                      kinds=tuple(args.kinds), source_filter=tuple(args.sources), max_downloads=args.max_downloads,
                      verify=args.verify, pdf_workers=args.pdf_workers)
+    _print(result, True)
+    return 1 if any(row["status"] in {"failed", "partial"} for row in result["windows"]) else 0
+
+
+def _eurlex_archive(args):
+    if args.loop:
+        from .runner import run_eurlex_archive_loop
+
+        run_eurlex_archive_loop(
+            args.destination,
+            since_year=args.since_year,
+            until_year=args.until_year,
+            doc_types=tuple(args.types),
+            max_downloads=args.max_downloads,
+            verify=args.verify,
+        )
+        return 0
+    from .eurlex_archive import archive
+
+    result = archive(
+        args.destination,
+        since_year=args.since_year,
+        until_year=args.until_year,
+        doc_types=tuple(args.types),
+        max_downloads=args.max_downloads,
+        verify=args.verify,
+    )
     _print(result, True)
     return 1 if any(row["status"] in {"failed", "partial"} for row in result["windows"]) else 0
 

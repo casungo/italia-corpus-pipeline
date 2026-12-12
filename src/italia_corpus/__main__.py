@@ -9,14 +9,17 @@ extract_and_push = None
 upstream_collections_are_cached = None
 
 
-def main() -> None:
-    if len(sys.argv) > 1 and sys.argv[1] in {
-        "get", "search", "verify", "download", "prepare", "gazzetta-sync", "gazzetta-act",
-        "embed", "retrieve", "benchmark", "benchmark-sample", "compare", "gazzetta-archive",
-        "publish-hf",
+def main(argv: list[str] | None = None) -> None:
+    args_in = sys.argv[1:] if argv is None else list(argv)
+    if args_in and args_in[0] == "normattiva":
+        args_in = args_in[1:]
+    elif args_in and args_in[0] in {
+        "get", "search", "verify", "download", "prepare", "gazzetta", "gazzetta-sync",
+        "gazzetta-act", "embed", "retrieve", "benchmark", "benchmark-sample", "compare",
+        "eurlex", "publish-hf",
     }:
         from .cli import main as cli_main
-        raise SystemExit(cli_main())
+        raise SystemExit(cli_main(args_in))
     parser = argparse.ArgumentParser(
         description="Scarica e converte le collezioni Normattiva in uno snapshot verificato.",
     )
@@ -63,7 +66,7 @@ def main() -> None:
         nargs="?",
         help="Cartella di lavoro temporanea. Se omessa usa ROOT_PATH o chiede in console.",
     )
-    args = parser.parse_args()
+    args = parser.parse_args(args_in)
     if args.smoke_test and not args.dry_run:
         parser.error("--smoke-test richiede --dry-run")
     if args.smoke_test and args.baseline:

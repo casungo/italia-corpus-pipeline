@@ -20,10 +20,12 @@ from .dataset import (
     CHUNK_FIELDS, DOCUMENT_FIELDS, chunk_records, document_record, document_records,
     load_json, parquet_schema, write_json,
 )
+from .frontmatter import MissingFrontmatterError, ParseError, read_frontmatter
 
-CONFIGS = ("normattiva", "gazzetta")
+CONFIGS = ("normattiva", "gazzetta", "eurlex")
 SPLITS = ("documents", "chunks")
 GAZZETTA_SERIES = ("sg", "s1", "s2", "s3")  # The two Serie Generale catalogs share sg.
+EURLEX_TYPES = ("R", "L", "D")
 SOURCE_CONDITIONS = "SOURCE_CONDITIONS.md"
 BATCH_TEXT_BYTES = 64 * 1024 * 1024
 INVALID_STAGE_EXIT_CODE = 3
@@ -44,9 +46,39 @@ def hf_token() -> str:
     return ""
 
 
-def gazzetta_records(archive: Path) -> Iterator[dict]:
+def normattiva_identity_index(snapshot: Path) -> dict[tuple[str, str], set[str]]:
+    """Index Normattiva acts by (codice_redazionale, data_pubblicazione) -> set of urn:nir."""
+    if not (snapshot / "atti").is_dir():
+        raise ValueError("Normattiva reference snapshot must contain atti/")
+    identities: dict[tuple[str, str], set[str]] = {}
+    for path in sorted((snapshot / "atti").glob("*.md")):
+        try:
+            fm = read_frontmatter(path)
+        except (MissingFrontmatterError, ParseError):
+            continue
+        urn = fm.get("urn")
+        code = fm.get("codice_redazionale")
+        pub_date = fm.get("data_pubblicazione")
+        fonte = fm.get("fonte") or "Normattiva"
+        if (
+            urn and urn != "null" and urn.startswith("urn:nir:")
+            and code and code != "null"
+            and pub_date and pub_date != "null"
+            and fonte == "Normattiva"
+        ):
+            identities.setdefault((code, pub_date), set()).add(urn)
+    return identities
+
+
+def gazzetta_records(
+    archive: Path,
+    *,
+    normattiva_identities: dict[tuple[str, str], set[str]] | None = None,
+    reconciliation_stats: dict[str, int] | None = None,
+) -> Iterator[dict]:
     archive = archive.resolve()
     database = (archive / "archive.sqlite").as_uri() + "?mode=ro"
+    reconcile_enabled = bool(normattiva_identities)
     with closing(sqlite3.connect(database, uri=True)) as db:
         columns = {row[1] for row in db.execute("PRAGMA table_info(acts)")}
         if {"series", "articles", "urn"} <= columns and db.execute("""
@@ -86,13 +118,72 @@ def gazzetta_records(archive: Path) -> Iterator[dict]:
                 )
                 if metadata.urn != urn or metadata.fonte != "Gazzetta Ufficiale" or not stats.articles:
                     raise ValueError(f"Gazzetta XML identity or text mismatch for {urn}")
+                canonical_urn: str | None = None
+                covered: bool | None = None
+                if reconcile_enabled and normattiva_identities is not None:
+                    matches = normattiva_identities.get(
+                        (source.get("code", ""), source.get("publication_date", "")), set(),
+                    )
+                    if len(matches) == 1:
+                        canonical_urn = next(iter(matches))
+                        covered = True
+                        if reconciliation_stats is not None:
+                            reconciliation_stats["covered_by_normattiva"] += 1
+                    elif len(matches) > 1:
+                        covered = True
+                        if reconciliation_stats is not None:
+                            reconciliation_stats["covered_by_normattiva"] += 1
+                            reconciliation_stats["ambiguous_matches"] += 1
+                    else:
+                        covered = False
+                        if reconciliation_stats is not None:
+                            reconciliation_stats["gazzetta_only"] += 1
                 yield document_record(
                     source["path"], markdown, collections=[source["series"]],
+                    canonical_urn=canonical_urn,
+                    covered_by_normattiva=covered,
                     text_complete=source.get("text_complete"),
                 )
                 break
             else:
                 raise ValueError(f"No Gazzetta XML matches the archived checksum for {urn}")
+
+
+def eurlex_records(archive: Path) -> Iterator[dict]:
+    archive = archive.resolve()
+    database = (archive / "archive.sqlite").as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(database, uri=True)) as db:
+        rows = db.execute(
+            """
+            SELECT record FROM acts
+            WHERE status='complete' AND doc_type IN (?, ?, ?)
+            ORDER BY celex
+            """,
+            EURLEX_TYPES,
+        )
+        for (raw_record,) in rows:
+            source = json.loads(raw_record)
+            urn = source["urn"]
+            xml = (archive / source["path"]).resolve()
+            if not xml.is_relative_to(archive):
+                raise ValueError(f"EUR-Lex XML path escapes the archive for {urn}")
+            try:
+                content = xml.read_bytes()
+            except FileNotFoundError as exc:
+                raise ValueError(f"Missing EUR-Lex XML for {urn}") from exc
+            if hashlib.sha256(content).hexdigest() != source["xml_sha256"]:
+                raise ValueError(f"EUR-Lex XML checksum mismatch for {urn}")
+            source_format = source.get("source_format") or "O"
+            metadata, markdown, stats = akn_xml_to_markdown(
+                content.decode("utf-8"), {}, source["path"], source_format
+            )
+            if metadata.urn != urn or metadata.fonte != "EUR-Lex" or not stats.articles:
+                raise ValueError(f"EUR-Lex XML identity or text mismatch for {urn}")
+            yield document_record(
+                source["path"], markdown, collections=[source["doc_type"]],
+                covered_by_normattiva=False,
+                text_complete=True,
+            )
 
 
 def _verify_parquet(destination: Path, counts: dict) -> None:
@@ -194,7 +285,17 @@ def _card(configs: set[str]) -> str:
             "and the four text catalogs for Serie Generale, Corte costituzionale, Unione europea "
             "and Regioni. The [manifest summary](gazzetta/dataset.json) describes the export. "
             "Rows reflect acts available in the archive and can have incomplete text. "
-            "The archive and snapshot can be updated independently.",
+            "When reconciled against a Normattiva snapshot, `covered_by_normattiva` flags overlap "
+            "and `canonical_urn` links unique `(codice_redazionale, data_pubblicazione)` matches "
+            "to their `urn:nir:` act. The archive and snapshot can be updated independently.",
+        ]
+    if "eurlex" in configs:
+        lines += [
+            "- `eurlex` contains in-force EU secondary legislation (Regulations `R`, Directives "
+            "`L`, Decisions `D`) in Italian from EUR-Lex CELLAR, preferring the latest "
+            "consolidated version (`fonte_versione: vigente`) with fallback to the original "
+            "Official Journal text (`originale`). Its [manifest summary](eurlex/dataset.json) "
+            "describes the export.",
         ]
     return "\n".join(lines) + """
 
@@ -204,27 +305,34 @@ def _card(configs: set[str]) -> str:
 - `chunks` has bounded text passages. `document_urn` links to the act, and `id`,
   `anchor`, `version` and `part` identify the passage. Passage-specific fields are
   null in `documents`.
-- `fonte`, `fonte_url`, `acquisito_il` and checksums record provenance. In the Gazzetta
-  config, `collections` identifies the series and `text_complete` tracks extraction.
+- `fonte`, `fonte_url`, `acquisito_il`, `canonical_urn`, `covered_by_normattiva` and
+  checksums record provenance and overlap across sources. In the Gazzetta config,
+  `collections` identifies the series and `text_complete` tracks extraction.
 - `valid_from` and `valid_to` are ISO dates where the source supports them. Consult
   `temporal_known` before using a passage for point-in-time queries.
 
 ## Source conditions
 
-This freely available dataset reproduces non-authentic electronic texts from Normattiva
-and Gazzetta Ufficiale. It is an unofficial informational transformation. The printed
-Gazzetta Ufficiale prevails in case of discrepancies. Preserve attribution and this
-notice when redistributing the data. See [source conditions](SOURCE_CONDITIONS.md).
+This freely available dataset reproduces non-authentic electronic texts from Normattiva,
+Gazzetta Ufficiale and EUR-Lex. It is an unofficial informational transformation. The
+printed Official Journal / Gazzetta Ufficiale prevails in case of discrepancies. Preserve
+attribution and this notice when redistributing the data. See
+[source conditions](SOURCE_CONDITIONS.md).
 The project's MIT code license is separate from the conditions of the legal texts.
 """
 
 
 def stage_hf(
-    destination: Path, *, snapshot: Path | None = None, gazzetta_archive: Path | None = None,
+    destination: Path,
+    *,
+    snapshot: Path | None = None,
+    gazzetta_archive: Path | None = None,
+    eurlex_archive: Path | None = None,
+    normattiva_reference: Path | None = None,
     max_chars: int = 1200,
 ) -> dict:
-    if snapshot is None and gazzetta_archive is None:
-        raise ValueError("Provide --snapshot or --gazzetta-archive")
+    if snapshot is None and gazzetta_archive is None and eurlex_archive is None:
+        raise ValueError("Provide --normattiva, --gazzetta, or --eurlex")
     if max_chars < 100:
         raise ValueError("max_chars must be at least 100")
     if destination.is_symlink() or (destination.exists() and (
@@ -233,6 +341,7 @@ def stage_hf(
         raise ValueError("Hugging Face staging destination must be empty or absent")
     destination.parent.mkdir(parents=True, exist_ok=True)
     configs: dict[str, dict] = {}
+    normattiva_identities: dict[tuple[str, str], set[str]] = {}
     with TemporaryDirectory(prefix=".hf-stage-", dir=destination.parent) as temporary:
         stage = Path(temporary)
         if snapshot is not None:
@@ -240,17 +349,56 @@ def stage_hf(
                 raise ValueError("snapshot must contain atti/")
             manifest_path = snapshot / "manifest.json"
             manifest = load_json(manifest_path, {})
+
+            def tracked_normattiva() -> Iterator[dict]:
+                for document in document_records(snapshot, include_originals=False):
+                    if (
+                        gazzetta_archive is not None
+                        and document.get("fonte") == "Normattiva"
+                        and (urn := document.get("urn")) and urn.startswith("urn:nir:")
+                        and (code := document.get("codice_redazionale"))
+                        and (pub_date := document.get("data_pubblicazione"))
+                    ):
+                        normattiva_identities.setdefault((code, pub_date), set()).add(urn)
+                    yield document
+
             configs["normattiva"] = _write_config(
-                stage / "normattiva", document_records(snapshot, include_originals=False),
+                stage / "normattiva", tracked_normattiva(),
                 {"source": "Normattiva snapshot", "snapshot_date": manifest.get("coverage_date"),
                  "manifest_sha256": hashlib.sha256(manifest_path.read_bytes()).hexdigest()
                  if manifest_path.is_file() else None},
                 max_chars,
             )
         if gazzetta_archive is not None:
+            if not normattiva_identities and normattiva_reference is not None:
+                normattiva_identities = normattiva_identity_index(normattiva_reference)
+            reconciled = bool(normattiva_identities)
+            reconciliation_stats = {
+                "covered_by_normattiva": 0, "gazzetta_only": 0, "ambiguous_matches": 0,
+            }
+            provenance: dict[str, object] = {
+                "source": "Gazzetta Ufficiale text archive",
+                "series": list(GAZZETTA_SERIES),
+                "reconciled_against_normattiva": reconciled,
+            }
             configs["gazzetta"] = _write_config(
-                stage / "gazzetta", gazzetta_records(gazzetta_archive),
-                {"source": "Gazzetta Ufficiale text archive", "series": list(GAZZETTA_SERIES)},
+                stage / "gazzetta",
+                gazzetta_records(
+                    gazzetta_archive,
+                    normattiva_identities=normattiva_identities if reconciled else None,
+                    reconciliation_stats=reconciliation_stats if reconciled else None,
+                ),
+                provenance,
+                max_chars,
+            )
+            if reconciled:
+                provenance.update(reconciliation_stats)
+                write_json(stage / "gazzetta" / "dataset.json", configs["gazzetta"])
+        if eurlex_archive is not None:
+            configs["eurlex"] = _write_config(
+                stage / "eurlex", eurlex_records(eurlex_archive),
+                {"source": "EUR-Lex CELLAR Italian secondary legislation",
+                 "doc_types": list(EURLEX_TYPES)},
                 max_chars,
             )
         conditions = files("italia_corpus").joinpath(SOURCE_CONDITIONS)
@@ -339,8 +487,16 @@ def _upload(destination: Path, configs: set[str], repo_id: str, token: str) -> s
 
 
 def publish_hf(
-    destination: Path, *, snapshot: Path | None = None, gazzetta_archive: Path | None = None,
-    max_chars: int = 1200, dry_run: bool = False, repo_id: str = "", token: str = "",
+    destination: Path,
+    *,
+    snapshot: Path | None = None,
+    gazzetta_archive: Path | None = None,
+    eurlex_archive: Path | None = None,
+    normattiva_reference: Path | None = None,
+    max_chars: int = 1200,
+    dry_run: bool = False,
+    repo_id: str = "",
+    token: str = "",
     reuse_stage: bool = False,
 ) -> dict:
     if not dry_run:
@@ -351,12 +507,25 @@ def publish_hf(
             raise ValueError("Set HF_TOKEN or HF_TOKEN_FILE for upload")
     started = time.monotonic()
     if reuse_stage:
-        if snapshot is not None or gazzetta_archive is not None:
-            raise ValueError("--reuse-stage does not take --snapshot or --gazzetta-archive")
+        if (
+            snapshot is not None
+            or gazzetta_archive is not None
+            or eurlex_archive is not None
+            or normattiva_reference is not None
+        ):
+            raise ValueError(
+                "--reuse-stage does not take --normattiva, --gazzetta, "
+                "--eurlex, or --normattiva-reference"
+            )
         configs = _verify_stage(destination)
     else:
         configs = stage_hf(
-            destination, snapshot=snapshot, gazzetta_archive=gazzetta_archive, max_chars=max_chars
+            destination,
+            snapshot=snapshot,
+            gazzetta_archive=gazzetta_archive,
+            eurlex_archive=eurlex_archive,
+            normattiva_reference=normattiva_reference,
+            max_chars=max_chars,
         )
     stage_files = ["README.md", SOURCE_CONDITIONS]
     for config in configs:

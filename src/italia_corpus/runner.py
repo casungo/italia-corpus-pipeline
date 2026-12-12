@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
 import os
 import re
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
 from functools import partial
@@ -37,8 +39,10 @@ DEFAULT_CHECK_INTERVAL_SECONDS = 86400
 DEFAULT_FULL_RUN_INTERVAL_SECONDS = 2592000
 DEFAULT_RETRY_DELAY_SECONDS = 3600
 DEFAULT_GAZZETTA_RETRY_DELAY_SECONDS = 900
+DEFAULT_EURLEX_RETRY_DELAY_SECONDS = 900
 DEFAULT_LAST_FULL_RUN_FILE = "/data/last-full-run"
 GIT_COMMIT = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+ARCHIVE_WATERMARK = re.compile(r"[0-9a-f]{64}")
 
 
 @dataclass
@@ -49,6 +53,16 @@ class HfPublication:
     staging_dir: str | None = None
     last_error: str | None = None
     alerted_commit: str | None = None
+
+
+@dataclass
+class ArchiveHfPublication:
+    repo_id: str
+    pending_watermark: str | None = None
+    published_watermark: str | None = None
+    staging_dir: str | None = None
+    last_error: str | None = None
+    alerted_watermark: str | None = None
 
 
 def _run_days(raw: str) -> set[int]:
@@ -122,6 +136,22 @@ def _report_abnormal_stop() -> Iterator[None]:
         raise
 
 
+def _validate_hf_environment(repo_id: str | None = None) -> None:
+    target = os.getenv("HF_DATASET_REPO", "").strip() if repo_id is None else repo_id.strip()
+    if target:
+        try:
+            _hf_publish_token()
+            import_module("huggingface_hub")
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from None
+        except ImportError:
+            raise SystemExit(
+                "Install the Hugging Face extra: pip install 'italia-corpus[hf]'"
+            ) from None
+        if _seconds("HF_UPLOAD_TIMEOUT_SECONDS", "3600") < 1:
+            raise SystemExit("HF_UPLOAD_TIMEOUT_SECONDS must be positive")
+
+
 def validate_publish_environment() -> None:
     """Fail before the first snapshot when the publish configuration is incomplete."""
     if PUBLISH_TARGET == "github":
@@ -137,18 +167,7 @@ def validate_publish_environment() -> None:
             logger.warning("GIT_TARGET_TOKEN is empty; only ssh:// remotes will authenticate")
     else:
         raise SystemExit("PUBLISH_TARGET must be github or git")
-    if os.getenv("HF_DATASET_REPO", "").strip():
-        try:
-            _hf_publish_token()
-            import_module("huggingface_hub")
-        except ValueError as exc:
-            raise SystemExit(str(exc)) from None
-        except ImportError:
-            raise SystemExit(
-                "Install the Hugging Face extra: pip install 'italia-corpus[hf]'"
-            ) from None
-        if _seconds("HF_UPLOAD_TIMEOUT_SECONDS", "3600") < 1:
-            raise SystemExit("HF_UPLOAD_TIMEOUT_SECONDS must be positive")
+    _validate_hf_environment()
 
 
 def _hf_publish_token() -> str:
@@ -201,7 +220,7 @@ def _remove_hf_stage(stage: Path) -> None:
 
 
 def _run_hf_publish(stage: Path, repo_id: str, snapshot: Path | None = None) -> None:
-    source = ["--reuse-stage"] if snapshot is None else ["--snapshot", str(snapshot)]
+    source = ["--reuse-stage"] if snapshot is None else ["--normattiva", str(snapshot)]
     # Keep Arrow and Hub upload threads out of the process that forks snapshot workers.
     subprocess.run(
         [sys.executable, "-m", "italia_corpus", "publish-hf",
@@ -450,11 +469,256 @@ def _csv_env(name: str) -> tuple[str, ...]:
     return tuple(item.strip() for item in raw.split(",") if item.strip())
 
 
+def _year_env(name: str, default: int, *, minimum: int) -> int:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    if not (raw.isascii() and raw.isdigit()) or int(raw) < minimum:
+        raise SystemExit(f"{name} must be an integer >= {minimum}, got {raw!r}")
+    return int(raw)
+
+
+def _archive_hf_watermark(archive_dir: Path, config_name: str) -> str | None:
+    db_path = archive_dir / "archive.sqlite"
+    if not db_path.is_file():
+        return None
+    digest = hashlib.sha256()
+    count = 0
+    with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True)) as db:
+        if config_name == "gazzetta":
+            columns = {row[1] for row in db.execute("PRAGMA table_info(acts)")}
+            if {"series", "articles", "urn"} <= columns:
+                rows = db.execute(
+                    """
+                    SELECT urn, url, json_extract(record, '$.xml_sha256')
+                    FROM acts
+                    WHERE status='complete' AND series IN ('sg','s1','s2','s3') AND articles > 0
+                    ORDER BY urn, url
+                    """
+                )
+            else:
+                rows = db.execute(
+                    """
+                    SELECT json_extract(record, '$.urn'), url, json_extract(record, '$.xml_sha256')
+                    FROM acts
+                    WHERE status='complete'
+                      AND json_extract(record, '$.series') IN ('sg','s1','s2','s3')
+                      AND json_extract(record, '$.articles') > 0
+                    ORDER BY json_extract(record, '$.urn'), url
+                    """
+                )
+            for urn, url, sha in rows:
+                digest.update(f"{urn}\0{url}\0{sha}\n".encode("utf-8"))
+                count += 1
+        elif config_name == "eurlex":
+            rows = db.execute(
+                """
+                SELECT celex, target_celex, json_extract(record, '$.xml_sha256')
+                FROM acts
+                WHERE status='complete' AND doc_type IN ('R','L','D')
+                ORDER BY celex
+                """
+            )
+            for celex, target_celex, sha in rows:
+                digest.update(f"{celex}\0{target_celex}\0{sha}\n".encode("utf-8"))
+                count += 1
+        else:
+            raise ValueError(f"unsupported archive HF config: {config_name}")
+    return digest.hexdigest() if count else None
+
+
+def _read_archive_hf_publication(path: Path, repo_id: str) -> ArchiveHfPublication:
+    try:
+        data = load_json(path)
+        if data is not None:
+            publication = ArchiveHfPublication(**data)
+            for wm in (publication.pending_watermark, publication.published_watermark):
+                if wm is not None and not ARCHIVE_WATERMARK.fullmatch(wm):
+                    raise ValueError("Invalid archive watermark")
+            return publication
+    except (OSError, TypeError, ValueError) as exc:
+        logger.warning("Cannot read archive Hugging Face state (%s)", type(exc).__name__)
+    return ArchiveHfPublication(repo_id)
+
+
+def _run_archive_hf_publish(
+    stage: Path,
+    repo_id: str,
+    *,
+    source_flag: str | None = None,
+    archive_dir: Path | None = None,
+    normattiva_reference: Path | None = None,
+) -> None:
+    if source_flag is None or archive_dir is None:
+        source_args = ["--reuse-stage"]
+    else:
+        source_args = [source_flag, str(archive_dir)]
+        if normattiva_reference is not None:
+            source_args.extend(["--normattiva-reference", str(normattiva_reference)])
+    subprocess.run(
+        [
+            sys.executable, "-m", "italia_corpus", "publish-hf",
+            str(stage), *source_args, f"--repo-id={repo_id}",
+        ],
+        env=os.environ | {"HF_TOKEN": _hf_publish_token()},
+        check=True,
+        timeout=_seconds("HF_UPLOAD_TIMEOUT_SECONDS", "3600"),
+    )
+
+
+def _attempt_archive_hf_publication(
+    path: Path,
+    publication: ArchiveHfPublication,
+    archive_dir: Path,
+    source_flag: str,
+    config_name: str,
+    *,
+    normattiva_reference: Path | None = None,
+) -> None:
+    watermark = publication.pending_watermark
+    assert watermark is not None
+    stage = _hf_stage(path, watermark)
+    try:
+        reuse_stage = stage.exists()
+        if reuse_stage:
+            try:
+                _run_archive_hf_publish(stage, publication.repo_id)
+            except subprocess.CalledProcessError as exc:
+                if exc.returncode != INVALID_STAGE_EXIT_CODE:
+                    raise
+                reuse_stage = False
+        if not reuse_stage:
+            _remove_hf_stage(stage)
+            _run_archive_hf_publish(
+                stage,
+                publication.repo_id,
+                source_flag=source_flag,
+                archive_dir=archive_dir,
+                normattiva_reference=normattiva_reference,
+            )
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+        if not stage.exists():
+            _remove_hf_stage(stage)
+        publication.last_error = type(exc).__name__
+        alert = publication.alerted_watermark != watermark
+        if alert:
+            publication.alerted_watermark = watermark
+        write_runner_state(path, asdict(publication))
+        logger.warning("Archive Hugging Face publication failed (%s)", type(exc).__name__)
+        if alert:
+            send_alert(
+                "hf_publish_failed",
+                "warning",
+                f"Italia Corpus {config_name} Hugging Face publication failed",
+                f"Upload of {config_name} archive {watermark[:12]} to {publication.repo_id} will be retried.",
+                details={
+                    "config": config_name,
+                    "watermark": watermark,
+                    "repo_id": publication.repo_id,
+                    "exception": publication.last_error,
+                },
+            )
+    else:
+        publication.published_watermark = watermark
+        publication.pending_watermark = publication.staging_dir = publication.last_error = None
+        write_runner_state(path, asdict(publication))
+        _remove_hf_stage(stage)
+
+
+def _archive_hf_repo_id(prefix: str) -> str:
+    explicit = os.getenv(f"{prefix}_HF_DATASET_REPO", "").strip()
+    if explicit:
+        return explicit
+    if _truthy_env(f"{prefix}_PUBLISH_HF"):
+        repo_id = os.getenv("HF_DATASET_REPO", "").strip()
+        if not repo_id:
+            raise SystemExit(
+                f"{prefix}_PUBLISH_HF is enabled without HF_DATASET_REPO or {prefix}_HF_DATASET_REPO"
+            )
+        return repo_id
+    return ""
+
+
+def _publish_archive_to_hf(
+    archive_dir: Path,
+    heartbeat: Path,
+    *,
+    repo_id: str,
+    config_name: str,
+    source_flag: str,
+    normattiva_reference: Path | None = None,
+) -> None:
+    if not repo_id:
+        return
+    try:
+        watermark = _archive_hf_watermark(archive_dir, config_name)
+        if watermark is None:
+            return
+        path = heartbeat.with_name(".hf-state.json")
+        publication = _read_archive_hf_publication(path, repo_id)
+        previous_pending = publication.pending_watermark
+        if publication.repo_id != repo_id:
+            publication = ArchiveHfPublication(repo_id)
+        if publication.published_watermark == watermark:
+            return
+        publication.pending_watermark = watermark
+        publication.staging_dir = str(_hf_stage(path, watermark))
+        if previous_pending != watermark:
+            publication.last_error = None
+        write_runner_state(path, asdict(publication))
+        if previous_pending is not None and previous_pending != watermark:
+            _remove_hf_stage(_hf_stage(path, previous_pending))
+        _attempt_archive_hf_publication(
+            path, publication, archive_dir, source_flag, config_name,
+            normattiva_reference=normattiva_reference,
+        )
+    except (OSError, sqlite3.Error, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+        logger.warning("Archive Hugging Face publication failed (%s)", type(exc).__name__)
+
+
+def _retry_archive_hf_publication(
+    archive_dir: Path,
+    heartbeat: Path,
+    *,
+    repo_id: str,
+    config_name: str,
+    source_flag: str,
+    normattiva_reference: Path | None = None,
+) -> None:
+    if not repo_id:
+        return
+    path = heartbeat.with_name(".hf-state.json")
+    publication = _read_archive_hf_publication(path, repo_id)
+    if publication.repo_id != repo_id:
+        return
+    try:
+        if publication.published_watermark is not None:
+            _remove_hf_stage(_hf_stage(path, publication.published_watermark))
+        if (
+            publication.pending_watermark
+            and publication.pending_watermark != publication.published_watermark
+        ):
+            _attempt_archive_hf_publication(
+                path, publication, archive_dir, source_flag, config_name,
+                normattiva_reference=normattiva_reference,
+            )
+    except (OSError, ValueError) as exc:
+        logger.warning("Cannot update archive Hugging Face state (%s)", type(exc).__name__)
+
+
+def _normattiva_reference_path() -> Path | None:
+    raw = os.getenv("NORMATTIVA_REFERENCE_PATH", "").strip()
+    if not raw:
+        return None
+    path = Path(raw)
+    return path if (path / "atti").is_dir() else None
+
+
 @_report_abnormal_stop()
 def run_gazzetta_archive_loop(
     destination: Path,
     *,
-    since_year: int = 1861,
+    since_year: int = 2000,
     until_year: int | None = None,
     kinds: tuple[str, ...] = ("text",),
     source_filter: tuple[str, ...] = (),
@@ -467,12 +731,15 @@ def run_gazzetta_archive_loop(
     from . import gazzetta_archive
 
     _install_sigterm_handler()
+    hf_repo_id = _archive_hf_repo_id("GAZZETTA")
+    _validate_hf_environment(hf_repo_id)
     check_interval = _seconds(
         "GAZZETTA_CHECK_INTERVAL_SECONDS", str(DEFAULT_CHECK_INTERVAL_SECONDS)
     )
     retry_delay = _seconds(
         "GAZZETTA_RETRY_DELAY_SECONDS", str(DEFAULT_GAZZETTA_RETRY_DELAY_SECONDS)
     )
+    effective_since_year = _year_env("GAZZETTA_SINCE_YEAR", since_year, minimum=1861)
     run_at = os.getenv("GAZZETTA_RUN_AT", "").strip()
     raw_days = os.getenv("GAZZETTA_RUN_DAYS", "").strip()
     days = _run_days(raw_days) if raw_days else None
@@ -530,10 +797,19 @@ def run_gazzetta_archive_loop(
 
     while True:
         _touch_heartbeat(heartbeat)
+        _retry_archive_hf_publication(
+            destination,
+            heartbeat,
+            repo_id=hf_repo_id,
+            config_name="gazzetta",
+            source_flag="--gazzetta",
+            normattiva_reference=_normattiva_reference_path(),
+        )
+        _touch_heartbeat(heartbeat)
         try:
             result = gazzetta_archive.archive(
                 destination,
-                since_year=since_year,
+                since_year=effective_since_year,
                 until_year=until_year,
                 kinds=effective_kinds,
                 source_filter=effective_sources,
@@ -572,5 +848,145 @@ def run_gazzetta_archive_loop(
             continue
 
         reset_failures()
+        _publish_archive_to_hf(
+            destination,
+            heartbeat,
+            repo_id=hf_repo_id,
+            config_name="gazzetta",
+            source_flag="--gazzetta",
+            normattiva_reference=_normattiva_reference_path(),
+        )
         logger.info("Gazzetta archive cycle complete (%d new downloads).", downloaded)
+        wait_for_next_check()
+
+
+@_report_abnormal_stop()
+def run_eurlex_archive_loop(
+    destination: Path,
+    *,
+    since_year: int = 1952,
+    until_year: int | None = None,
+    doc_types: tuple[str, ...] = ("R", "L", "D"),
+    max_downloads: int | None = None,
+    verify: bool = False,
+) -> None:
+    """Continuously backfill and incrementally update the local EUR-Lex Italian archive."""
+    from . import eurlex_archive
+
+    _install_sigterm_handler()
+    hf_repo_id = _archive_hf_repo_id("EURLEX")
+    _validate_hf_environment(hf_repo_id)
+    check_interval = _seconds(
+        "EURLEX_CHECK_INTERVAL_SECONDS", str(DEFAULT_CHECK_INTERVAL_SECONDS)
+    )
+    retry_delay = _seconds(
+        "EURLEX_RETRY_DELAY_SECONDS", str(DEFAULT_EURLEX_RETRY_DELAY_SECONDS)
+    )
+    effective_since_year = _year_env("EURLEX_SINCE_YEAR", since_year, minimum=eurlex_archive.MIN_YEAR)
+    run_at = os.getenv("EURLEX_RUN_AT", "").strip()
+    raw_days = os.getenv("EURLEX_RUN_DAYS", "").strip()
+    days = _run_days(raw_days) if raw_days else None
+    if days and not run_at:
+        raise SystemExit("EURLEX_RUN_DAYS requires EURLEX_RUN_AT")
+    if run_at:
+        _seconds_until(run_at, days=days)
+
+    effective_types = doc_types
+    if env_types := _csv_env("EURLEX_TYPES"):
+        effective_types = tuple(value.upper() for value in env_types)
+
+    heartbeat = heartbeat_path()
+    state = state_path(heartbeat)
+    destination.mkdir(parents=True, exist_ok=True)
+
+    def wait(seconds: int) -> None:
+        deadline = time.monotonic() + seconds
+        while True:
+            _touch_heartbeat(heartbeat)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            time.sleep(min(remaining, 3600))
+
+    def wait_for_next_check() -> None:
+        delay = _seconds_until(run_at, days=days) if run_at else check_interval
+        logger.info(
+            "Next EUR-Lex archive check at %s",
+            time.strftime("%Y-%m-%d %H:%M:%S %Z", time.localtime(time.time() + delay)),
+        )
+        wait(delay)
+
+    def record_failure() -> int:
+        try:
+            count = read_failures(state) + 1
+            write_failures(state, count)
+            return count
+        except (OSError, ValueError) as state_error:
+            logger.warning("Cannot update runner state %s: %s", state, state_error)
+            return 0
+
+    def reset_failures() -> None:
+        try:
+            write_failures(state, 0)
+        except OSError as state_error:
+            logger.warning("Cannot reset runner state %s: %s", state, state_error)
+
+    while True:
+        _touch_heartbeat(heartbeat)
+        _retry_archive_hf_publication(
+            destination,
+            heartbeat,
+            repo_id=hf_repo_id,
+            config_name="eurlex",
+            source_flag="--eurlex",
+        )
+        _touch_heartbeat(heartbeat)
+        try:
+            result = eurlex_archive.archive(
+                destination,
+                since_year=effective_since_year,
+                until_year=until_year,
+                doc_types=effective_types,
+                max_downloads=max_downloads,
+                verify=verify,
+                on_progress=lambda: _touch_heartbeat(heartbeat),
+            )
+        except Exception as exc:
+            count = record_failure()
+            logger.error("EUR-Lex archive run failed (%s): %s", type(exc).__name__, exc)
+            send_alert(
+                "eurlex_archive_failed",
+                "error",
+                "Italia Corpus EUR-Lex archive failed",
+                type(exc).__name__,
+                details={"exception": type(exc).__name__, "consecutive_failures": count},
+            )
+            logger.warning("Retrying EUR-Lex archive in %ds.", retry_delay)
+            wait(retry_delay)
+            continue
+
+        _touch_heartbeat(heartbeat)
+        downloaded = int(result.get("downloaded_this_run", 0) or 0)
+        if result.get("bounded_or_interrupted"):
+            if downloaded > 0:
+                reset_failures()
+            else:
+                record_failure()
+            logger.warning(
+                "EUR-Lex archive paused after %d downloads; resuming in %ds.",
+                downloaded,
+                retry_delay,
+            )
+            wait(retry_delay)
+            continue
+
+        reset_failures()
+        _publish_archive_to_hf(
+            destination,
+            heartbeat,
+            repo_id=hf_repo_id,
+            config_name="eurlex",
+            source_flag="--eurlex",
+        )
+        logger.info("EUR-Lex archive cycle complete (%d new downloads).", downloaded)
         wait_for_next_check()

@@ -465,7 +465,7 @@ def test_automatic_hf_publish_is_opt_in(monkeypatch, tmp_path, configured, token
     if configured:
         command, actual_token, check, timeout = events[1]
         assert command[:4] == [sys.executable, "-m", "italia_corpus", "publish-hf"]
-        assert command[5:] == ["--snapshot", str(snapshot), "--repo-id=owner/dataset"]
+        assert command[5:] == ["--normattiva", str(snapshot), "--repo-id=owner/dataset"]
         assert (actual_token, check, timeout) == (token, True, 3600)
     else:
         assert len(events) == 1
@@ -546,7 +546,7 @@ def test_pending_hf_retries_on_unchanged_upstream(monkeypatch, tmp_path, stage_s
             assert "--reuse-stage" in command
             raise subprocess.TimeoutExpired(command, kwargs["timeout"])
         if stage_status != "verified":
-            assert "--snapshot" in command
+            assert "--normattiva" in command
             assert command[6] == git_calls[-1][1]
             stage.mkdir(parents=True)
         else:
@@ -690,3 +690,130 @@ def test_gazzetta_archive_loop_retries_after_interrupted_or_failed_run(
     assert sleeps == [45, 45, 45]
     assert observed_failures == [0, 1, 2]
     assert not healthcheck.is_healthy()
+
+
+def test_gazzetta_archive_defaults_to_year_2000_and_supports_opt_in_hf_publish(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    import sqlite3
+    from italia_corpus import cli, gazzetta_archive
+
+    parsed = cli.build_parser().parse_args(["gazzetta", str(tmp_path)])
+    assert parsed.since_year == 2000
+    assert cli.build_parser().parse_args(["eurlex", str(tmp_path)]).since_year == 1952
+
+    heartbeat = tmp_path / "heartbeat"
+    acq = tmp_path / "acquisition"
+    acq.mkdir()
+    ref = tmp_path / "normattiva-ref"
+    (ref / "atti").mkdir(parents=True)
+    with sqlite3.connect(acq / "archive.sqlite") as db:
+        db.execute("CREATE TABLE acts (url TEXT, status TEXT, record TEXT)")
+        rec = {"urn": "urn:gu:sg:2024-01-01;1", "series": "sg", "articles": 1, "xml_sha256": "a" * 64}
+        db.execute("INSERT INTO acts VALUES ('https://www.gazzettaufficiale.it/1','complete',?)",
+                   (json.dumps(rec),))
+        db.commit()
+
+    monkeypatch.setenv("HEARTBEAT_FILE", str(heartbeat))
+    monkeypatch.delenv("RUNNER_STATE_FILE", raising=False)
+    monkeypatch.setenv("GAZZETTA_CHECK_INTERVAL_SECONDS", "60")
+    monkeypatch.setenv("GAZZETTA_RETRY_DELAY_SECONDS", "10")
+    monkeypatch.setenv("GAZZETTA_RUN_AT", "")
+    monkeypatch.setenv("GAZZETTA_RUN_DAYS", "")
+    monkeypatch.setenv("GAZZETTA_SINCE_YEAR", "2005")
+    monkeypatch.setenv("GAZZETTA_PUBLISH_HF", "true")
+    monkeypatch.setenv("HF_DATASET_REPO", "owner/dataset")
+    monkeypatch.setenv("NORMATTIVA_REFERENCE_PATH", str(ref))
+    monkeypatch.setattr(runner, "hf_token", lambda: "test-token")
+
+    seen_since: list[int] = []
+    uploads: list[list[str]] = []
+
+    def fake_archive(destination: Path, **kwargs: object) -> dict[str, object]:
+        seen_since.append(int(kwargs["since_year"]))  # type: ignore[arg-type]
+        return {"downloaded_this_run": 1, "bounded_or_interrupted": False, "windows": []}
+
+    def fake_run(command: list[str], **kwargs: object) -> None:
+        uploads.append(command)
+
+    monkeypatch.setattr(gazzetta_archive, "archive", fake_archive)
+    monkeypatch.setattr(runner.subprocess, "run", fake_run)
+    monkeypatch.setattr(runner.time, "monotonic", lambda: 0.0)
+    sleeps = _interrupt_on_sleep(monkeypatch)
+
+    with pytest.raises(KeyboardInterrupt):
+        runner.run_gazzetta_archive_loop(acq)
+
+    assert seen_since == [2005]
+    assert sleeps == [60]
+    assert len(uploads) == 1
+    assert "--gazzetta" in uploads[0]
+    assert "--normattiva-reference" in uploads[0]
+    assert str(ref) in uploads[0]
+    hf_state = json.loads(heartbeat.with_name(".hf-state.json").read_text())
+    assert hf_state["published_watermark"] and hf_state["pending_watermark"] is None
+
+
+def test_eurlex_archive_loop_handles_backfill_failures_and_opt_in_hf(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from italia_corpus import eurlex_archive
+
+    heartbeat = tmp_path / "heartbeat"
+    acq = tmp_path / "eurlex"
+    acq.mkdir()
+    with eurlex_archive._database(acq) as db:
+        db.execute(
+            "INSERT INTO acts VALUES ('32024R0001','R',2024,'32024R0001',NULL,'complete',?,NULL)",
+            (json.dumps({"xml_sha256": "b" * 64}),),
+        )
+        db.commit()
+
+    monkeypatch.setenv("HEARTBEAT_FILE", str(heartbeat))
+    monkeypatch.delenv("RUNNER_STATE_FILE", raising=False)
+    monkeypatch.setenv("EURLEX_CHECK_INTERVAL_SECONDS", "300")
+    monkeypatch.setenv("EURLEX_RETRY_DELAY_SECONDS", "20")
+    monkeypatch.setenv("EURLEX_RUN_AT", "")
+    monkeypatch.setenv("EURLEX_RUN_DAYS", "")
+    monkeypatch.setenv("EURLEX_TYPES", "R,L")
+    monkeypatch.delenv("EURLEX_SINCE_YEAR", raising=False)
+    monkeypatch.setenv("EURLEX_PUBLISH_HF", "true")
+    monkeypatch.setenv("HF_DATASET_REPO", "owner/dataset")
+    monkeypatch.setattr(runner, "hf_token", lambda: "test-token")
+
+    outcomes: list[object] = [
+        {"downloaded_this_run": 5, "bounded_or_interrupted": True, "windows": []},
+        {"downloaded_this_run": 2, "bounded_or_interrupted": False, "windows": []},
+    ]
+    calls: list[dict[str, object]] = []
+    uploads: list[list[str]] = []
+    sleeps: list[float] = []
+    clock = [0.0]
+
+    def fake_archive(destination: Path, **kwargs: object) -> dict[str, object]:
+        calls.append({"destination": destination, **kwargs})
+        outcome = outcomes.pop(0)
+        assert isinstance(outcome, dict)
+        return outcome
+
+    def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        clock[0] += seconds
+        if not outcomes:
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(eurlex_archive, "archive", fake_archive)
+    monkeypatch.setattr(runner.subprocess, "run", lambda cmd, **kw: uploads.append(cmd))
+    monkeypatch.setattr(runner.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(runner.time, "sleep", fake_sleep)
+
+    with pytest.raises(KeyboardInterrupt):
+        runner.run_eurlex_archive_loop(acq)
+
+    assert len(calls) == 2
+    assert calls[0]["doc_types"] == ("R", "L")
+    assert calls[0]["since_year"] == 1952
+    assert sleeps == [20, 300]
+    assert len(uploads) == 1
+    assert "--eurlex" in uploads[0]
+    assert healthcheck.read_failures(healthcheck.state_path(heartbeat)) == 0

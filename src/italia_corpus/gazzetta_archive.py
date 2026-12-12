@@ -30,6 +30,8 @@ from .gazzetta import BASE, SERIES, Collector, Page, official_url, reject_error_
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_SINCE_YEAR = 2000
+
 NORMATIVE_TEXT_SOURCES = (
     "atto-serie_generale-originario",
     "testuale-serie_generale",
@@ -600,7 +602,7 @@ def acquire_issue(collector: Collector, db: sqlite3.Connection, url: str, series
     return {"acts": len(acts), "issue_pages": sorted(visited)}
 
 
-def archive(destination: Path, *, since_year: int = 1861, until_year: int | None = None,
+def archive(destination: Path, *, since_year: int = DEFAULT_SINCE_YEAR, until_year: int | None = None,
             kinds: tuple[str, ...] = ("text",), source_filter: tuple[str, ...] = (),
             max_downloads: int | None = None, verify: bool = False, pdf_workers: int = 2,
             on_progress: Callable[[], None] | None = None) -> dict:
