@@ -1,10 +1,12 @@
-# italia-corpus-script
+# Italia Corpus Pipeline
 
-Aggiornato il 2026-12-11.
+**Italian law as Git history.**
+
+Aggiornato il 2026-12-12.
 
 ## Priorità
 
-1. Distribuire il dataset pubblico su GitHub (Markdown e snapshot) e Hugging Face (Parquet).
+1. Rendere leggibili in Git le modifiche alla normativa italiana, con un file Markdown per atto e commit datati secondo le fonti.
 2. Preservare i testi originali e la provenienza delle fonti.
 3. Valutare un servizio RAG/MCP quando il dataset e la preservazione sono consolidati.
 
@@ -39,6 +41,11 @@ Corte costituzionale, Unione europea e Regioni. I fascicoli PDF storici e l’OC
 fuori dal perimetro. L’archivio testuale riprende dai checkpoint SQLite e alimenta
 la configurazione `gazzetta` di Hugging Face con cadenza indipendente da Normattiva.
 [Archivio storico](docs/gazzetta-archive.md)
+
+## EUR-Lex
+
+La pipeline `eurlex` acquisisce regolamenti, direttive e decisioni UE in italiano.
+Esporta i testi nella configurazione Hugging Face `eurlex`.
 
 ## Dataset e ricerca
 

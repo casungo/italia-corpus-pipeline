@@ -9,10 +9,13 @@ import re
 import shutil
 import subprocess
 from datetime import date
+from itertools import groupby
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from .config import logger
 from .github_client import primary_token
+from .law_history import ActRevision
 from .snapshot import QualityGateError, sha256_file
 
 
@@ -24,8 +27,10 @@ def redact(text: str) -> str:
 def git(
     args: list[str], cwd: str, check: bool = True, github_auth: bool = False,
     auth_token: str = "", auth_username: str = "x-access-token",
+    *, stdin: str | None = None, extra_env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess:
     env = os.environ.copy()
+    env.update(extra_env or {})
     if github_auth and (token := primary_token()):
         credential = base64.b64encode(f"x-access-token:{token}".encode()).decode()
         env.update({
@@ -41,7 +46,7 @@ def git(
             "GIT_CONFIG_VALUE_0": f"Authorization: Basic {credential}",
         })
     logger.debug("git %s (cwd=%s)", redact(" ".join(args)), cwd)
-    result = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, env=env)
+    result = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, env=env, input=stdin)
     if check and result.returncode:
         raise RuntimeError(f"git {redact(' '.join(args))} failed: {redact(result.stderr)}")
     return result
@@ -129,8 +134,36 @@ def _only_markdown_link_changes(clone: Path) -> bool:
     return True
 
 
-def stage_snapshot(snapshot: Path, clone_dir: Path, collection_dirs: list[str]) -> tuple[str, str] | None:
-    """Replace generated paths and create one local commit and tag."""
+def _commit_revisions(
+    cwd: str, parent: str, revisions: list[ActRevision], index: str,
+) -> str:
+    """Build intermediate trees without touching the validated snapshot index."""
+    env = {"GIT_INDEX_FILE": index}
+    git(["read-tree", parent], cwd, extra_env=env)
+    for when, group in groupby(revisions, key=lambda revision: revision.when):
+        entries = []
+        descriptions = []
+        for revision in group:
+            blob = git(["hash-object", "-w", "--stdin"], cwd, stdin=revision.markdown).stdout.strip()
+            entries.append(f"100644 {blob}\t{revision.path}\0")
+            descriptions.append(f"{revision.stamp} {revision.event} {revision.urn}")
+        git(["update-index", "-z", "--index-info"], cwd, stdin="".join(entries), extra_env=env)
+        tree = git(["write-tree"], cwd, extra_env=env).stdout.strip()
+        title = descriptions[0] if len(entries) == 1 else f"{when.date()} · {len(entries)} atti"
+        message = f"atti: {title}"
+        if len(entries) > 1:
+            message += "\n\n" + "\n".join(descriptions)
+        dates = {"GIT_AUTHOR_DATE": when.isoformat(), "GIT_COMMITTER_DATE": when.isoformat()}
+        parent = git(["commit-tree", tree, "-p", parent], cwd, stdin=message + "\n",
+                     extra_env=dates).stdout.strip()
+    return parent
+
+
+def stage_snapshot(
+    snapshot: Path, clone_dir: Path, collection_dirs: list[str],
+    revisions: list[ActRevision] | None = None,
+) -> tuple[str, str] | None:
+    """Stage dated revisions and tag only the complete validated snapshot."""
     previous_sha = git(["rev-parse", "HEAD"], str(clone_dir)).stdout.strip()
     source_paths = [
         "delta.json", "SOURCE_CONDITIONS.md", "originals", "source-aliases.json",
@@ -169,7 +202,16 @@ def stage_snapshot(snapshot: Path, clone_dir: Path, collection_dirs: list[str]) 
     if _only_markdown_link_changes(clone_dir):
         raise QualityGateError("refusing a snapshot made only of Markdown link-target changes")
     tag = f"snapshot-{date.today().isoformat()}"
-    git(["commit", "-m", f"snapshot: {date.today().isoformat()}"], str(clone_dir))
+    cwd = str(clone_dir)
+    message = f"snapshot: {date.today().isoformat()}"
+    if revisions:
+        tree = git(["write-tree"], cwd).stdout.strip()
+        with TemporaryDirectory() as directory:
+            parent = _commit_revisions(cwd, previous_sha, revisions, str(Path(directory) / "index"))
+        commit = git(["commit-tree", tree, "-p", parent, "-m", message], cwd).stdout.strip()
+        git(["update-ref", "HEAD", commit, previous_sha], cwd)
+    else:
+        git(["commit", "-m", message], cwd)
     git(["tag", "-a", tag, "-m", tag], str(clone_dir))
     return tag, previous_sha
 

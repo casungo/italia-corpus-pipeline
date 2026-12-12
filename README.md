@@ -1,6 +1,34 @@
-# italia-corpus-script
+# Italia Corpus Pipeline
 
-Pipeline fail-closed che scarica le collezioni Akoma Ntoso di Normattiva e pubblica snapshot verificati di [Italia Corpus](https://github.com/ahmeabd/italia-corpus).
+**Italian law as Git history.**
+
+[Italia Corpus](https://github.com/casungo/italia-corpus) conserva gli atti in Markdown.
+La pipeline `normattiva` ricostruisce le versioni degli atti e pubblica gli snapshot Git.
+Le pipeline `gazzetta` ed `eurlex` acquisiscono rispettivamente i testi originali della
+Gazzetta Ufficiale e la normativa europea in italiano. Le tre configurazioni di Hugging
+Face usano gli stessi identificatori.
+
+## Cronologia Git
+
+Per ogni atto cambiato rispetto allo snapshot precedente, la pipeline usa la data
+di pubblicazione per il testo originario e la data della versione AKN per il testo
+consolidato. Se la versione è successiva all'ultimo controllo, interroga Normattiva
+per il giorno precedente a quella versione e risale alle versioni intermedie.
+Controlla URN, codice redazionale, pubblicazione, data e articoli di ogni risposta.
+Un'esportazione storica incoerente interrompe la pubblicazione.
+
+Anche i testi originali della Gazzetta inclusi nello snapshot Git ricevono la data di pubblicazione.
+I commit `atti:` raggruppano le modifiche con la stessa data e ora. Git registra
+la data della fonte sia per l'autore sia per il commit. Quando la fonte indica solo
+il giorno, la mezzanotte di Roma è una convenzione tecnica. Non si creano commit
+vuoti nei giorni senza modifiche. Un nuovo testo privo di data verificabile, un
+cambio di formato o una correzione senza nuova versione restano nello snapshot.
+
+Il commit `snapshot:` registra la sincronizzazione, aggiorna manifest, indici e delta
+e riceve il tag. I commit intermedi contengono le modifiche agli atti e conservano
+gli indici dello snapshot precedente. La prima importazione stabilisce la base.
+La procedura non riscrive i commit esistenti. Con `--dry-run --baseline` puoi leggere
+gli eventi ricostruiti in `history.json` nella directory di lavoro, se presenti.
 
 ## Garanzie
 
@@ -12,7 +40,7 @@ Ogni esecuzione completa tutte le collezioni prima di modificare il repository:
 4. costruisce l'indice globale e renderizza `atti/<codice_redazionale>.md`, aggiungendo un
    suffisso stabile derivato dalla URN quando Normattiva riutilizza lo stesso codice;
 5. genera manifest, indici, delta e artifact;
-6. applica i quality gate e pubblica un solo commit, tag e release.
+6. applica i quality gate e pubblica i commit e il tag con un push atomico, poi rende disponibile la release.
 
 XML scartati, metadati obbligatori mancanti, documenti scomparsi, regressioni nei conteggi o nei link interrompono la pubblicazione. I link esterni (riferimenti ad atti fuori dal corpus) possono crescere solo se i link interni crescono almeno quanto loro: un aumento alimentato da espansione organica passa, un aumento esterno-dominato no. **Fallback per collezione in regressione**: se l'edizione nuova di una collezione copre meno atti di quella pubblicata (es. Normattiva ritira il formato VIGENTE e pubblica solo gli ORIGINALI), la collezione non viene aggiornata — lo snapshot mantiene il suo ultimo contenuto valido, il resto si aggiorna, e il manifest lo marca nel campo `fallbacks` con un errore nei log. Le regressioni sull'insieme totale (atti, articoli, link complessivi) restano fail-closed. Le eccezioni intenzionali devono essere registrate in `quality-exceptions.json` con `metric`, `collection`, `expected_value`, `reason` ed `expires`: un valore diverso resta fail-closed.
 
@@ -91,7 +119,7 @@ Per pubblicare nel tuo corpus, lascia nell'`.env`:
 ```dotenv
 GITHUB_USERNAME=your-github-username
 GITHUB_TARGET_REPO=italia-corpus
-ITALIA_CORPUS_DATA_DIR=/mnt/storage/DATA/italia-corpus-runner
+NORMATTIVA_DATA_DIR=/mnt/storage/DATA/italia-corpus-runner
 CHECK_INTERVAL_SECONDS=86400
 FULL_RUN_INTERVAL_SECONDS=2592000
 TZ=Europe/Rome
@@ -116,7 +144,7 @@ Cache e download parziali rimangono nel volume. Per una prova manuale immediata,
 che ignora il calendario:
 
 ```bash
-docker compose run --rm italia-corpus --once
+docker compose run --rm normattiva --once
 ```
 
 `WORKER_PROCESSES` limita i processi di discovery e rendering, i thread di compressione
@@ -173,10 +201,10 @@ Richiede Python 3.13 e Git.
 ```bash
 python -m pip install -e '.[dev]'
 cp .env.example .env
-italia-corpus-pipeline /percorso/con-spazio-sufficiente
-italia-corpus-pipeline --dry-run --baseline /percorso/snapshot-precedente /percorso/con-spazio-sufficiente
-italia-corpus-pipeline --dry-run --smoke-test /percorso/con-spazio-sufficiente
-italia-corpus-pipeline --dry-run --download-cache /percorso/cache /percorso/con-spazio-sufficiente
+italia-corpus normattiva /percorso/con-spazio-sufficiente
+italia-corpus normattiva --dry-run --baseline /percorso/snapshot-precedente /percorso/con-spazio-sufficiente
+italia-corpus normattiva --dry-run --smoke-test /percorso/con-spazio-sufficiente
+italia-corpus normattiva --dry-run --download-cache /percorso/cache /percorso/con-spazio-sufficiente
 ```
 
 Variabili obbligatorie: `GITHUB_USERNAME`, `GITHUB_TARGET_REPO` e un token tra `GITHUB_TOKEN_1` …
@@ -197,6 +225,9 @@ quindi solo pacchetti integri della medesima edizione; `--download-cache` permet
 esplicitamente questa cache fuori dalla directory di lavoro. Il container conserva la cache anche
 dopo un tentativo fallito e ripete il full run in autonomia. I log riportano avanzamento per
 collezione, formato effettivo, cache hit/miss, XML letti e tempi.
+
+Il comando storico `italia-corpus-pipeline` resta disponibile per Normattiva.
+Compose usa `NORMATTIVA_DATA_DIR` e, se manca, legge ancora `ITALIA_CORPUS_DATA_DIR`.
 
 ## CLI per gli utenti
 

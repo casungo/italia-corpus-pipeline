@@ -1,0 +1,253 @@
+"""Reconstruct dated versions between two validated Git snapshots."""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import date, datetime, time, timedelta
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+from .akn import NS, _iso_date, akn_xml_to_markdown, parse_akn_xml
+from .config import logger
+from .converter import Candidate, ConversionReport, discover_candidate
+from .frontmatter import parse_frontmatter
+from .snapshot import QualityGateError
+
+ROME = ZoneInfo("Europe/Rome")
+
+
+@dataclass(frozen=True)
+class ActRevision:
+    when: datetime
+    event: str
+    path: str
+    urn: str
+    markdown: str
+    day_only: bool = True
+
+    @property
+    def stamp(self) -> str:
+        return self.when.date().isoformat() if self.day_only else self.when.isoformat()
+
+
+def _publication(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    if _iso_date(value):
+        return datetime.combine(date.fromisoformat(value), time.min, ROME)
+    try:
+        stamp = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return stamp.astimezone(ROME) if stamp.tzinfo else None
+
+
+def _body(markdown: str) -> str:
+    # Frontmatter, anchor attributes and link destinations can change on a re-render.
+    body = markdown.partition("\n---\n")[2]
+    return re.sub(r"\]\([^)]+\)", "]", re.sub(r"<a [^>]+></a>", "", body)).strip()
+
+
+def _starts_on_entry(
+    candidate: Candidate, day: date, fetch: Callable[[str, str], bytes], published: date
+) -> bool:
+    """Check the official preface when the lifecycle omits entryIntoForce."""
+    source = f"{published}_{candidate.metadata.codice_redazionale}_V.xml"
+    raw = fetch(source, day.isoformat())
+    direct = discover_candidate(candidate.collection, "V", source, raw, ConversionReport())
+    if (
+        not direct
+        or not direct.content
+        or direct.metadata.urn != candidate.metadata.urn
+        or direct.metadata.codice_redazionale != candidate.metadata.codice_redazionale
+        or direct.metadata.data_pubblicazione != published.isoformat()
+        or direct.metadata.versione_data != day.isoformat()
+    ):
+        return False
+    root = parse_akn_xml(direct.content)
+    for note in root.findall("./akn:act/akn:preface//akn:authorialNote", NS):
+        text = " ".join("".join(note.itertext()).split())
+        if re.fullmatch(
+            rf"Entrata in vigore [^:]+: 0?{day.day}[-/]0?{day.month}[-/]{day.year}\.?",
+            text,
+            re.IGNORECASE,
+        ):
+            return True
+    return False
+
+
+def _historical_version(
+    candidate: Candidate,
+    published: date,
+    query: date,
+    urn_index: dict[str, str],
+    fetch: Callable[[str, str], bytes],
+) -> tuple[date, str]:
+    fm = candidate.metadata
+    path = candidate.repo_path
+    source = f"{published}_{fm.codice_redazionale}_V.xml"
+    raw = fetch(source, query.isoformat())
+    prior = discover_candidate(candidate.collection, "V", source, raw, ConversionReport())
+    if (
+        not prior
+        or not prior.content
+        or prior.metadata.urn != fm.urn
+        or (
+            prior.metadata.codice_redazionale != fm.codice_redazionale
+            or prior.metadata.data_pubblicazione != published.isoformat()
+            or not prior.metadata.versione_data
+            or not prior.source_articles
+        )
+    ):
+        raise QualityGateError(f"{path}: invalid historical AKN for {query}")
+    day = date.fromisoformat(prior.metadata.versione_data)
+    if not published <= day <= query:
+        raise QualityGateError(f"{path}: inconsistent version {day} for {query}")
+    _, markdown, stats = akn_xml_to_markdown(prior.content, urn_index, path, "V")
+    if stats.articles != prior.source_articles or not _body(markdown):
+        raise QualityGateError(f"{path}: incomplete historical render for {day}")
+    return day, markdown
+
+
+def act_revisions(
+    candidate: Candidate,
+    before: str,
+    after: str,
+    since: date,
+    until: date,
+    urn_index: dict[str, str],
+    fetch: Callable[[str, str], bytes],
+) -> list[ActRevision]:
+    fm = candidate.metadata
+    path = candidate.repo_path
+    urn = fm.urn
+    if not urn or fm.fonte != "Normattiva":
+        return []
+    previous = parse_frontmatter(before, path) if before else {}
+    if before and previous.get("urn") != urn:
+        return []
+    old_version = _iso_date(previous.get("versione_data"))
+    version = _iso_date(fm.versione_data)
+    same_text = _body(before) == _body(after)
+    if same_text and not (old_version and version and version > old_version):
+        return []
+    publication = _publication(fm.data_pubblicazione)
+    day_only = not publication or bool(_iso_date(fm.data_pubblicazione))
+    if not publication:
+        # The ZIP member encodes the Gazzetta date. Never infer it from the act date.
+        prefix = Path(candidate.source).name.split("_")
+        if len(prefix) >= 3 and prefix[1] == fm.codice_redazionale:
+            publication = _publication(prefix[0])
+    published = publication.date() if publication else None
+    if candidate.source_format == "O" and not before and publication:
+        if since <= publication.date() <= until:
+            return [ActRevision(publication, "pubblicazione", path, urn, after, day_only)]
+        return []
+    if candidate.source_format != "V":
+        return []
+    if version:
+        day = date.fromisoformat(version)
+    elif published and published <= until and (before or published >= since):
+        day, direct = _historical_version(candidate, published, until, urn_index, fetch)
+        if _body(direct) != _body(after):
+            logger.warning("%s: undated snapshot differs from direct export", path)
+            return []
+    else:
+        return []
+    if old_version:
+        # A collection may deliver an update after the previous synchronization.
+        since = min(since, date.fromisoformat(old_version) + timedelta(days=1))
+    if day > until or day < since or (old_version and day.isoformat() <= old_version):
+        return []
+
+    revisions = []
+    markdown = after
+    while day >= since:
+        if published and day < published:
+            raise QualityGateError(f"{path}: version precedes publication")
+        if not before and publication and day == published:
+            revisions.append(
+                ActRevision(publication, "pubblicazione", path, urn, markdown, day_only)
+            )
+            break
+        revisions.append(
+            ActRevision(datetime.combine(day, time.min, ROME), "versione", path, urn, markdown)
+        )
+        if day == since or not published:
+            break
+        # Asking for the preceding day jumps directly to the preceding version.
+        query = day - timedelta(days=1)
+        if query < published or (old_version and query.isoformat() <= old_version):
+            break
+        if not before and (
+            fm.entrata_in_vigore == day.isoformat()
+            or (not fm.entrata_in_vigore and _starts_on_entry(candidate, day, fetch, published))
+        ):
+            break
+        day, markdown = _historical_version(candidate, published, query, urn_index, fetch)
+        if day < since or (old_version and day.isoformat() <= old_version):
+            break
+        if not old_version and _body(markdown) == _body(before):
+            break
+    if same_text and all(_body(r.markdown) == _body(before) for r in revisions):
+        return []
+    return list(reversed(revisions))
+
+
+def snapshot_revisions(
+    canonical: list[Candidate],
+    carried: dict[str, str],
+    baseline: Path,
+    snapshot: Path,
+    previous: dict | None,
+    manifest: dict,
+    fetch: Callable[[str, str], bytes],
+) -> list[ActRevision]:
+    if not previous or not previous.get("coverage_date") or not previous.get("files"):
+        return []
+    since = date.fromisoformat(previous["coverage_date"])
+    until = date.fromisoformat(manifest["coverage_date"])
+    index = {c.metadata.urn or "": c.repo_path for c in canonical}
+    index.update(carried)
+    revisions = []
+    preserved = set(carried.values())
+    for candidate in canonical:
+        path = candidate.repo_path
+        if path in preserved or previous["files"].get(path) == manifest["files"].get(path):
+            continue
+        old = baseline / path
+        before = old.read_text(encoding="utf-8") if old.exists() else ""
+        after = (snapshot / path).read_text(encoding="utf-8")
+        revisions.extend(act_revisions(candidate, before, after, since, until, index, fetch))
+    # Only originals that the pipeline already includes in Git belong in this history.
+    for path in manifest.get("gazzetta", {}).get("files", []):
+        relative = Path(path)
+        if not relative.is_relative_to("originals") or ".." in relative.parts:
+            raise QualityGateError(f"invalid Gazzetta path: {path}")
+        if (baseline / path).exists():
+            continue
+        markdown = (snapshot / path).read_text(encoding="utf-8")
+        metadata = parse_frontmatter(markdown, path)
+        value = metadata.get("data_pubblicazione")
+        publication = _publication(value)
+        if (
+            publication
+            and since <= publication.date() <= until
+            and metadata.get("fonte") == "Gazzetta Ufficiale"
+            and metadata.get("fonte_versione") == "originale"
+            and metadata.get("urn", "").startswith("urn:gu:")
+        ):
+            revisions.append(
+                ActRevision(
+                    publication,
+                    "pubblicazione",
+                    path,
+                    metadata["urn"],
+                    markdown,
+                    bool(_iso_date(value)),
+                )
+            )
+    logger.info("Reconstructed %d dated act revisions", len(revisions))
+    return sorted(revisions, key=lambda revision: (revision.when, revision.path))

@@ -108,11 +108,11 @@ def test_run_once_creates_directories_and_runs_snapshot(
     _configure_git_target(monkeypatch, tmp_path)
     calls: list[tuple[str, Path]] = []
     monkeypatch.setattr(
-        runner, "run_full_snapshot", lambda root, cache: calls.append((root, cache))
+        runner, "run_normattiva_snapshot", lambda root, cache: calls.append((root, cache))
     )
     root = tmp_path / "nested" / "work"
     cache = tmp_path / "nested" / "cache"
-    runner.run_once(str(root), cache)
+    runner.run_normattiva_once(str(root), cache)
     assert root.is_dir() and cache.is_dir()
     assert calls == [(str(root), cache)]
 
@@ -123,10 +123,10 @@ def test_run_loop_records_state_and_sleeps_after_snapshot(
     _configure_git_target(monkeypatch, tmp_path)
     sleeps = _interrupt_on_sleep(monkeypatch)
     calls: list[str] = []
-    monkeypatch.setattr(runner, "run_full_snapshot", lambda root, cache: calls.append(root))
+    monkeypatch.setattr(runner, "run_normattiva_snapshot", lambda root, cache: calls.append(root))
     root = tmp_path / "work"
     with pytest.raises(KeyboardInterrupt):
-        runner.run_loop(str(root), tmp_path / "cache")
+        runner.run_normattiva_loop(str(root), tmp_path / "cache")
     assert calls == [str(root)]
     assert sleeps == [3600]
     state = tmp_path / "state" / "last-full-run"
@@ -144,9 +144,9 @@ def test_run_loop_skips_snapshot_when_upstream_is_cached(
     sleeps = _interrupt_on_sleep(monkeypatch)
     monkeypatch.setattr(runner, "upstream_collections_are_cached", lambda cache: True)
     calls: list[str] = []
-    monkeypatch.setattr(runner, "run_full_snapshot", lambda root, cache: calls.append(root))
+    monkeypatch.setattr(runner, "run_normattiva_snapshot", lambda root, cache: calls.append(root))
     with pytest.raises(KeyboardInterrupt):
-        runner.run_loop(str(tmp_path / "work"), tmp_path / "cache")
+        runner.run_normattiva_loop(str(tmp_path / "work"), tmp_path / "cache")
     assert calls == []
     assert sleeps == [3600]
 
@@ -159,7 +159,7 @@ def test_interval_wait_refreshes_heartbeat_hourly(monkeypatch, tmp_path):
     sleeps = []
     monkeypatch.setattr(runner.time, "monotonic", lambda: clock[0])
     monkeypatch.setattr(runner, "_touch_heartbeat", lambda path: touches.append(clock[0]))
-    monkeypatch.setattr(runner, "run_full_snapshot", lambda root, cache: None)
+    monkeypatch.setattr(runner, "run_normattiva_snapshot", lambda root, cache: None)
 
     def sleep(seconds):
         sleeps.append(seconds)
@@ -170,7 +170,7 @@ def test_interval_wait_refreshes_heartbeat_hourly(monkeypatch, tmp_path):
     monkeypatch.setattr(runner.time, "sleep", sleep)
     monkeypatch.setattr(runner, "_upstream_fresh", lambda cache: True)
     with pytest.raises(KeyboardInterrupt):
-        runner.run_loop(str(tmp_path / "work"), tmp_path / "cache")
+        runner.run_normattiva_loop(str(tmp_path / "work"), tmp_path / "cache")
     assert sleeps[:3] == [3600, 3600, 900]
     assert sorted(set(touches)) == [0, 3600, 7200, 8100]
 
@@ -189,9 +189,9 @@ def test_run_loop_runs_snapshot_when_upstream_check_fails(
 
     monkeypatch.setattr(runner, "upstream_collections_are_cached", failing_check)
     calls: list[str] = []
-    monkeypatch.setattr(runner, "run_full_snapshot", lambda root, cache: calls.append(root))
+    monkeypatch.setattr(runner, "run_normattiva_snapshot", lambda root, cache: calls.append(root))
     with pytest.raises(KeyboardInterrupt):
-        runner.run_loop(str(tmp_path / "work"), tmp_path / "cache")
+        runner.run_normattiva_loop(str(tmp_path / "work"), tmp_path / "cache")
     assert calls == [str(tmp_path / "work")]
 
 
@@ -206,9 +206,9 @@ def test_run_loop_runs_snapshot_when_interval_expired(
     _interrupt_on_sleep(monkeypatch)
     monkeypatch.setattr(runner, "upstream_collections_are_cached", lambda cache: True)
     calls: list[str] = []
-    monkeypatch.setattr(runner, "run_full_snapshot", lambda root, cache: calls.append(root))
+    monkeypatch.setattr(runner, "run_normattiva_snapshot", lambda root, cache: calls.append(root))
     with pytest.raises(KeyboardInterrupt):
-        runner.run_loop(str(tmp_path / "work"), tmp_path / "cache")
+        runner.run_normattiva_loop(str(tmp_path / "work"), tmp_path / "cache")
     assert calls == [str(tmp_path / "work")]
 
 
@@ -222,10 +222,10 @@ def test_run_loop_retries_after_failure(
     def failing_snapshot(root: str, cache: Path) -> None:
         raise RuntimeError("boom")
 
-    monkeypatch.setattr(runner, "run_full_snapshot", failing_snapshot)
+    monkeypatch.setattr(runner, "run_normattiva_snapshot", failing_snapshot)
     heartbeat = tmp_path / "state" / "heartbeat"
     with pytest.raises(KeyboardInterrupt):
-        runner.run_loop(str(tmp_path / "work"), tmp_path / "cache")
+        runner.run_normattiva_loop(str(tmp_path / "work"), tmp_path / "cache")
     assert sleeps == [3600]
     assert heartbeat.is_file()
     assert healthcheck.read_failures(healthcheck.state_path(heartbeat)) == 1
@@ -239,18 +239,18 @@ def test_snapshot_failures_survive_restarts_and_reset_on_success(monkeypatch, tm
     def failing_snapshot(root, cache):
         raise QualityGateError("coverage decreased")
 
-    monkeypatch.setattr(runner, "run_full_snapshot", failing_snapshot)
+    monkeypatch.setattr(runner, "run_normattiva_snapshot", failing_snapshot)
     for expected in [1, 2]:
         with pytest.raises(QualityGateError):
-            runner.run_once(str(tmp_path / "work"), tmp_path / "cache")
+            runner.run_normattiva_once(str(tmp_path / "work"), tmp_path / "cache")
         path = healthcheck.state_path(healthcheck.heartbeat_path())
         assert healthcheck.read_failures(path) == expected
         assert healthcheck.is_healthy() is (expected == 1)
     assert [call[0][0] for call in events] == ["snapshot_gate_failed"] * 2
     assert events[-1][1]["details"]["consecutive_failures"] == 2
 
-    monkeypatch.setattr(runner, "run_full_snapshot", lambda root, cache: None)
-    runner.run_once(str(tmp_path / "work"), tmp_path / "cache")
+    monkeypatch.setattr(runner, "run_normattiva_snapshot", lambda root, cache: None)
+    runner.run_normattiva_once(str(tmp_path / "work"), tmp_path / "cache")
     assert healthcheck.read_failures(path) == 0
     assert healthcheck.is_healthy()
 
@@ -261,7 +261,7 @@ def test_abnormal_stop_alert_preserves_exit_code(monkeypatch, tmp_path):
     events = []
     monkeypatch.setattr(runner, "send_alert", lambda *args: events.append(args))
     with pytest.raises(SystemExit, match="RUN_AT"):
-        runner.run_loop(str(tmp_path / "work"), tmp_path / "cache")
+        runner.run_normattiva_loop(str(tmp_path / "work"), tmp_path / "cache")
     assert [call[0] for call in events] == ["runner_abnormal_stop"]
 
 
@@ -271,10 +271,10 @@ def test_orderly_shutdown_does_not_alert(monkeypatch, tmp_path):
     def stop(*args):
         raise SystemExit(143)
 
-    monkeypatch.setattr(runner, "run_full_snapshot", stop)
+    monkeypatch.setattr(runner, "run_normattiva_snapshot", stop)
     monkeypatch.setattr(runner, "send_alert", lambda *args: pytest.fail("Unexpected alert"))
     with pytest.raises(SystemExit) as exc:
-        runner.run_loop(str(tmp_path / "work"), tmp_path / "cache")
+        runner.run_normattiva_loop(str(tmp_path / "work"), tmp_path / "cache")
     assert exc.value.code == 143
     assert healthcheck.is_healthy()
 
@@ -285,7 +285,7 @@ def test_run_loop_rejects_non_numeric_legacy_interval(
     _configure_git_target(monkeypatch, tmp_path)
     monkeypatch.setenv("RUN_INTERVAL_SECONDS", "mensile")
     with pytest.raises(SystemExit, match="FULL_RUN_INTERVAL_SECONDS"):
-        runner.run_loop(str(tmp_path / "work"), tmp_path / "cache")
+        runner.run_normattiva_loop(str(tmp_path / "work"), tmp_path / "cache")
 
 
 def test_seconds_until_computes_delay_to_next_anchor() -> None:
@@ -317,9 +317,9 @@ def test_run_loop_anchors_sleeps_to_run_at(
     sleeps = _interrupt_on_sleep(monkeypatch)
     monkeypatch.setattr(runner, "upstream_collections_are_cached", lambda cache: True)
     calls: list[str] = []
-    monkeypatch.setattr(runner, "run_full_snapshot", lambda root, cache: calls.append(root))
+    monkeypatch.setattr(runner, "run_normattiva_snapshot", lambda root, cache: calls.append(root))
     with pytest.raises(KeyboardInterrupt):
-        runner.run_loop(str(tmp_path / "work"), tmp_path / "cache")
+        runner.run_normattiva_loop(str(tmp_path / "work"), tmp_path / "cache")
     assert calls == []
     assert len(sleeps) == 1
     # Il primo sleep arriva al prossimo anchor 11:00: meno di 24h, e non deve
@@ -333,7 +333,7 @@ def test_run_loop_rejects_malformed_run_at(
     _configure_git_target(monkeypatch, tmp_path)
     monkeypatch.setenv("RUN_AT", "ventitre")
     with pytest.raises(SystemExit, match="RUN_AT"):
-        runner.run_loop(str(tmp_path / "work"), tmp_path / "cache")
+        runner.run_normattiva_loop(str(tmp_path / "work"), tmp_path / "cache")
 
 
 @pytest.mark.parametrize("raw", ["monday", "mon,", "", "0,3", "mon,funday"])
@@ -385,10 +385,10 @@ def test_default_schedule_waits_before_any_upstream_work(
     def unexpected(*args: object) -> None:
         pytest.fail("Upstream work started before the scheduled time")
 
-    monkeypatch.setattr(runner, "run_full_snapshot", unexpected)
+    monkeypatch.setattr(runner, "run_normattiva_snapshot", unexpected)
     monkeypatch.setattr(runner, "_upstream_fresh", unexpected)
     with pytest.raises(KeyboardInterrupt):
-        runner.run_loop(str(tmp_path / "work"), tmp_path / "cache")
+        runner.run_normattiva_loop(str(tmp_path / "work"), tmp_path / "cache")
     assert 0 < sleeps[0] <= 3600
     assert (tmp_path / "state" / "heartbeat").is_file()
 
@@ -417,10 +417,10 @@ def test_scheduled_run_and_retry_wait_for_the_next_slot(
         clock[0] += seconds
 
     monkeypatch.setattr(runner.time, "sleep", sleep)
-    monkeypatch.setattr(runner, "run_full_snapshot", snapshot)
+    monkeypatch.setattr(runner, "run_normattiva_snapshot", snapshot)
     monkeypatch.setattr(runner, "_upstream_fresh", lambda cache: False)
     with pytest.raises(KeyboardInterrupt):
-        runner.run_loop(str(tmp_path / "work"), tmp_path / "cache")
+        runner.run_normattiva_loop(str(tmp_path / "work"), tmp_path / "cache")
     assert calls == [(2026, 10, 21, 9, 0, 0), (2026, 10, 22, 9, 0, 0)]
     state = tmp_path / "state" / "last-full-run"
     assert state.exists() is not fails
@@ -430,7 +430,7 @@ def test_weekdays_require_a_time(monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     _configure_git_target(monkeypatch, tmp_path)
     monkeypatch.setenv("RUN_DAYS", "mon")
     with pytest.raises(SystemExit, match="RUN_DAYS requires RUN_AT"):
-        runner.run_loop(str(tmp_path / "work"), tmp_path / "cache")
+        runner.run_normattiva_loop(str(tmp_path / "work"), tmp_path / "cache")
 @pytest.mark.parametrize("configured", [False, True])
 @pytest.mark.parametrize("token", ["", "test-token"])
 def test_automatic_hf_publish_is_opt_in(monkeypatch, tmp_path, configured, token):
@@ -452,15 +452,15 @@ def test_automatic_hf_publish_is_opt_in(monkeypatch, tmp_path, configured, token
         assert configured
         return token
 
-    monkeypatch.setattr(runner, "extract_and_push", extract)
+    monkeypatch.setattr(runner, "publish_normattiva_snapshot", extract)
     monkeypatch.setattr(runner, "hf_token", read_token)
     monkeypatch.setattr(runner.subprocess, "run", publish)
     if configured and not token:
         with pytest.raises(SystemExit, match="HF_DATASET_REPO is set without a token"):
-            runner.run_once(str(tmp_path / "work"), tmp_path / "cache")
+            runner.run_normattiva_once(str(tmp_path / "work"), tmp_path / "cache")
         assert events == []
         return
-    runner.run_once(str(tmp_path / "work"), tmp_path / "cache")
+    runner.run_normattiva_once(str(tmp_path / "work"), tmp_path / "cache")
     assert events[0] == "validated Git snapshot"
     if configured:
         command, actual_token, check, timeout = events[1]
@@ -495,11 +495,11 @@ def test_failed_hf_upload_does_not_count_as_snapshot_failure(monkeypatch, tmp_pa
     def failing_upload(command, **kwargs):
         raise subprocess.CalledProcessError(2, command, stderr="sensitive upload details")
 
-    monkeypatch.setattr(runner, "extract_and_push", extract)
+    monkeypatch.setattr(runner, "publish_normattiva_snapshot", extract)
     monkeypatch.setattr(runner.subprocess, "run", failing_upload)
     state = healthcheck.state_path(healthcheck.heartbeat_path())
     healthcheck.write_failures(state, 1)
-    runner.run_once(str(tmp_path / "work"), tmp_path / "cache")
+    runner.run_normattiva_once(str(tmp_path / "work"), tmp_path / "cache")
     assert healthcheck.read_failures(state) == 0
     assert "Hugging Face publication failed (CalledProcessError)" in caplog.text
     assert "sensitive upload details" not in caplog.text
@@ -553,10 +553,10 @@ def test_pending_hf_retries_on_unchanged_upstream(monkeypatch, tmp_path, stage_s
             assert "--reuse-stage" in command
 
     monkeypatch.setattr(runner, "git", git)
-    monkeypatch.setattr(runner, "extract_and_push", extract)
+    monkeypatch.setattr(runner, "publish_normattiva_snapshot", extract)
     monkeypatch.setattr(runner.subprocess, "run", upload)
     monkeypatch.setattr(runner, "send_alert", lambda *args, **kwargs: alerts.append(args))
-    runner.run_once(str(tmp_path / "work"), tmp_path / "cache")
+    runner.run_normattiva_once(str(tmp_path / "work"), tmp_path / "cache")
     pending = json.loads(hf_state.read_text())
     assert pending == {
         "repo_id": "owner/dataset", "pending_commit": commit, "published_commit": None,
@@ -578,7 +578,7 @@ def test_pending_hf_retries_on_unchanged_upstream(monkeypatch, tmp_path, stage_s
     monkeypatch.setattr(runner.time, "sleep", sleep)
     heartbeat.with_name("last-full-run").write_text(str(int(time.time())), encoding="ascii")
     with pytest.raises(KeyboardInterrupt):
-        runner.run_loop(str(tmp_path / "work"), tmp_path / "cache")
+        runner.run_normattiva_loop(str(tmp_path / "work"), tmp_path / "cache")
     assert len(snapshots) == 1
     assert [alert[:2] for alert in alerts] == [("hf_publish_failed", "warning")]
     assert healthcheck.read_failures(healthcheck.state_path(heartbeat)) == 0

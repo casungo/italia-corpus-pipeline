@@ -32,7 +32,7 @@ from .healthcheck import (
     heartbeat_path, read_failures, state_path, write_failures, write_runner_state,
 )
 from .hf_publish import INVALID_STAGE_EXIT_CODE, hf_token
-from .pipeline import extract_and_push, upstream_collections_are_cached
+from .normattiva_pipeline import publish_normattiva_snapshot, upstream_collections_are_cached
 from .snapshot import QualityGateError
 
 DEFAULT_CHECK_INTERVAL_SECONDS = 86400
@@ -124,15 +124,15 @@ def _install_sigterm_handler() -> None:
 
 
 @contextmanager
-def _report_abnormal_stop() -> Iterator[None]:
+def _report_abnormal_stop(source: str = "Normattiva") -> Iterator[None]:
     try:
         yield
     except SystemExit as exc:
         if exc.code not in (0, None, 143):
-            send_alert("runner_abnormal_stop", "error", "Italia Corpus stopped", str(exc))
+            send_alert("runner_abnormal_stop", "error", f"Italia Corpus · {source} stopped", str(exc))
         raise
     except Exception as exc:
-        send_alert("runner_abnormal_stop", "error", "Italia Corpus stopped", type(exc).__name__)
+        send_alert("runner_abnormal_stop", "error", f"Italia Corpus · {source} stopped", type(exc).__name__)
         raise
 
 
@@ -177,19 +177,19 @@ def _hf_publish_token() -> str:
     return token
 
 
-def run_full_snapshot(root_path: str, download_cache: Path) -> None:
+def run_normattiva_snapshot(root_path: str, download_cache: Path) -> None:
     """Run one complete snapshot for the configured publish target."""
     gh = None
     if PUBLISH_TARGET == "github":
         gh = github_client()
         verify_github_session(gh)
     if repo_id := os.getenv("HF_DATASET_REPO", "").strip():
-        extract_and_push(
+        publish_normattiva_snapshot(
             root_path, gh, download_cache=download_cache,
             on_success=partial(_publish_snapshot_to_hf, repo_id=repo_id),
         )
     else:
-        extract_and_push(root_path, gh, download_cache=download_cache)
+        publish_normattiva_snapshot(root_path, gh, download_cache=download_cache)
 
 
 def _read_hf_publication(path: Path, repo_id: str) -> HfPublication:
@@ -284,7 +284,7 @@ def _attempt_hf_publication(
         logger.warning("Hugging Face publication failed (%s)", type(exc).__name__)
         if alert:
             send_alert(
-                "hf_publish_failed", "warning", "Italia Corpus Hugging Face publication failed",
+                "hf_publish_failed", "warning", "Italia Corpus · Normattiva Hugging Face publication failed",
                 f"Upload of Git commit {commit} to {publication.repo_id} will be retried.",
                 details={"commit": commit, "repo_id": publication.repo_id,
                          "exception": publication.last_error},
@@ -348,7 +348,7 @@ def _snapshot_attempt(root_path: str, download_cache: Path, heartbeat: Path) -> 
     state = state_path(heartbeat)
     _touch_heartbeat(heartbeat)
     try:
-        run_full_snapshot(root_path, download_cache)
+        run_normattiva_snapshot(root_path, download_cache)
     except Exception as exc:
         details: dict[str, object] = {"exception": type(exc).__name__}
         try:
@@ -358,10 +358,10 @@ def _snapshot_attempt(root_path: str, download_cache: Path, heartbeat: Path) -> 
         except (OSError, ValueError) as state_error:
             logger.warning("Cannot update runner state %s: %s", state, state_error)
         if isinstance(exc, QualityGateError):
-            send_alert("snapshot_gate_failed", "error", "Italia Corpus quality gate failed",
+            send_alert("snapshot_gate_failed", "error", "Italia Corpus · Normattiva quality gate failed",
                        str(exc), details=details)
         else:
-            send_alert("snapshot_failed", "error", "Italia Corpus snapshot failed",
+            send_alert("snapshot_failed", "error", "Italia Corpus · Normattiva snapshot failed",
                        type(exc).__name__, details=details)
         raise
     else:
@@ -382,7 +382,7 @@ def _upstream_fresh(download_cache: Path) -> bool:
         return False
 
 
-def run_once(root_path: str, download_cache: Path) -> None:
+def run_normattiva_once(root_path: str, download_cache: Path) -> None:
     """Validate configuration, run one full snapshot, and return."""
     with _report_abnormal_stop():
         _install_sigterm_handler()
@@ -393,7 +393,7 @@ def run_once(root_path: str, download_cache: Path) -> None:
 
 
 @_report_abnormal_stop()
-def run_loop(root_path: str, download_cache: Path) -> None:
+def run_normattiva_loop(root_path: str, download_cache: Path) -> None:
     """Check Normattiva on the configured schedule and run a snapshot when needed."""
     _install_sigterm_handler()
     validate_publish_environment()
@@ -609,7 +609,7 @@ def _attempt_archive_hf_publication(
             send_alert(
                 "hf_publish_failed",
                 "warning",
-                f"Italia Corpus {config_name} Hugging Face publication failed",
+                f"Italia Corpus · {config_name} Hugging Face publication failed",
                 f"Upload of {config_name} archive {watermark[:12]} to {publication.repo_id} will be retried.",
                 details={
                     "config": config_name,
@@ -714,7 +714,7 @@ def _normattiva_reference_path() -> Path | None:
     return path if (path / "atti").is_dir() else None
 
 
-@_report_abnormal_stop()
+@_report_abnormal_stop("Gazzetta Ufficiale")
 def run_gazzetta_archive_loop(
     destination: Path,
     *,
@@ -824,7 +824,7 @@ def run_gazzetta_archive_loop(
             send_alert(
                 "gazzetta_archive_failed",
                 "error",
-                "Italia Corpus Gazzetta archive failed",
+                "Italia Corpus · Gazzetta Ufficiale archive failed",
                 type(exc).__name__,
                 details={"exception": type(exc).__name__, "consecutive_failures": count},
             )
@@ -860,7 +860,7 @@ def run_gazzetta_archive_loop(
         wait_for_next_check()
 
 
-@_report_abnormal_stop()
+@_report_abnormal_stop("EUR-Lex")
 def run_eurlex_archive_loop(
     destination: Path,
     *,
@@ -957,7 +957,7 @@ def run_eurlex_archive_loop(
             send_alert(
                 "eurlex_archive_failed",
                 "error",
-                "Italia Corpus EUR-Lex archive failed",
+                "Italia Corpus · EUR-Lex archive failed",
                 type(exc).__name__,
                 details={"exception": type(exc).__name__, "consecutive_failures": count},
             )

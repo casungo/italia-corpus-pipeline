@@ -24,7 +24,7 @@ from italia_corpus.converter import (
 from italia_corpus.cli import main as cli_main
 from italia_corpus import __main__ as pipeline_cli
 from italia_corpus import git_ops
-from italia_corpus import pipeline
+from italia_corpus import normattiva_pipeline as pipeline
 from italia_corpus.snapshot import (
     QualityGateError, SCHEMA_VERSION, build_legacy_archive, build_sqlite, safe_extract_zip,
     validate_report,
@@ -475,7 +475,7 @@ def test_dry_run_cli_does_not_initialize_github(tmp_path: Path, monkeypatch) -> 
     monkeypatch.setattr(pipeline_cli, "github_client", lambda: pytest.fail("GitHub initialized"))
     monkeypatch.setattr(
         pipeline_cli,
-        "extract_and_push",
+        "publish_normattiva_snapshot",
         lambda root, gh, **options: calls.append((root, gh, options)) or tmp_path,
     )
     pipeline_cli.main()
@@ -658,7 +658,7 @@ def test_discovery_cache_hit_restores_missing_zip_without_rediscovery(
     collection, calls, _ = collection_download
     cache = tmp_path / "cache"
     work = tmp_path / "work"
-    pipeline.extract_and_push(str(work), None, dry_run=True, download_cache=cache)
+    pipeline.publish_normattiva_snapshot(str(work), None, dry_run=True, download_cache=cache)
     archive = cache / pipeline._archive_cache_name(
         collection, pipeline.collection_download_params(collection)
     )
@@ -667,7 +667,7 @@ def test_discovery_cache_hit_restores_missing_zip_without_rediscovery(
         pipeline, "ProcessPoolExecutor", lambda **kwargs: pytest.fail("rediscovered matching ZIP")
     )
 
-    pipeline.extract_and_push(str(work), None, dry_run=True, download_cache=cache)
+    pipeline.publish_normattiva_snapshot(str(work), None, dry_run=True, download_cache=cache)
 
     assert calls == ["V", "V"]
     assert archive.is_file()
@@ -715,7 +715,7 @@ def test_smoke_test_never_writes_or_reuses_discovery_checkpoint(
     monkeypatch.setattr(pipeline, "SMOKE_XML_PER_COLLECTION", 1)
 
     def run(*, smoke_test):
-        output = pipeline.extract_and_push(
+        output = pipeline.publish_normattiva_snapshot(
             str(work), None, dry_run=True, smoke_test=smoke_test, download_cache=cache
         )
         return json.loads((output / "snapshot" / "manifest.json").read_text())["counts"]["acts"]
@@ -739,14 +739,14 @@ def test_format_fallback_checkpoint_leaves_preferred_format_eligible(
     preferred = pipeline._discovery_cache_path(cache, collection)
     fallback = pipeline._discovery_cache_path(cache, collection, "O")
     for _ in range(2):
-        pipeline.extract_and_push(str(work), None, dry_run=True, download_cache=cache)
+        pipeline.publish_normattiva_snapshot(str(work), None, dry_run=True, download_cache=cache)
 
     assert calls == ["V", "O", "V"]
     assert not preferred.exists()
     restored = pipeline._restore_discovery(fallback)
     assert restored is not None and restored.source_format == "O"
     unavailable.clear()
-    pipeline.extract_and_push(str(work), None, dry_run=True, download_cache=cache)
+    pipeline.publish_normattiva_snapshot(str(work), None, dry_run=True, download_cache=cache)
 
     assert calls == ["V", "O", "V", "V"]
     restored = pipeline._restore_discovery(preferred)
@@ -1504,7 +1504,7 @@ def test_pipeline_carries_overlapping_fallbacks_without_order_loss(
         events.append("callback")
 
     def run_pipeline():
-        return pipeline.extract_and_push(
+        return pipeline.publish_normattiva_snapshot(
             str(tmp_path / "work"), None, dry_run=mode == "dry_run",
             baseline=source, on_success=after_publish,
         )
@@ -1953,11 +1953,11 @@ def test_github_artifacts_follow_staging_and_rollback_follows_push(
     monkeypatch.setattr(pipeline, "push_snapshot", push)
     monkeypatch.setattr(pipeline, "_stage_release", stage_release)
     if failure == "no_change":
-        pipeline.extract_and_push(str(tmp_path), object())
+        pipeline.publish_normattiva_snapshot(str(tmp_path), object())
         assert events == ["stage"]
     else:
         with pytest.raises(RuntimeError, match=f"{failure} failed"):
-            pipeline.extract_and_push(str(tmp_path), object())
+            pipeline.publish_normattiva_snapshot(str(tmp_path), object())
         expected = ["stage", "artifacts", "draft", "push"]
         if failure == "publish":
             expected.extend(["publish", "rollback"])

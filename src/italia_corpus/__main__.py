@@ -5,7 +5,7 @@ from pathlib import Path
 
 github_client = None
 verify_github_session = None
-extract_and_push = None
+publish_normattiva_snapshot = None
 upstream_collections_are_cached = None
 
 
@@ -21,8 +21,15 @@ def main(argv: list[str] | None = None) -> None:
         from .cli import main as cli_main
         raise SystemExit(cli_main(args_in))
     parser = argparse.ArgumentParser(
+        prog="italia-corpus normattiva",
         description="Scarica e converte le collezioni Normattiva in uno snapshot verificato.",
     )
+    configure_normattiva(parser)
+    run_normattiva(parser.parse_args(args_in))
+
+
+def configure_normattiva(parser: argparse.ArgumentParser) -> None:
+    parser.set_defaults(handler=run_normattiva, normattiva_parser=parser)
     parser.add_argument(
         "--dry-run",
         action="store_true",
@@ -64,9 +71,12 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "root_path",
         nargs="?",
-        help="Cartella di lavoro temporanea. Se omessa usa ROOT_PATH o chiede in console.",
+        help="Cartella di lavoro temporanea. Se omessa usa ROOT_PATH o EXTRACTION_BUFFER_PATH.",
     )
-    args = parser.parse_args(args_in)
+
+
+def run_normattiva(args: argparse.Namespace) -> int:
+    parser = args.normattiva_parser
     if args.smoke_test and not args.dry_run:
         parser.error("--smoke-test richiede --dry-run")
     if args.smoke_test and args.baseline:
@@ -88,21 +98,21 @@ def main(argv: list[str] | None = None) -> None:
     if not root_path:
         parser.error("Specifica root_path o imposta ROOT_PATH / EXTRACTION_BUFFER_PATH.")
     if args.check_upstream:
-        from .pipeline import upstream_collections_are_cached as check_cache
+        from .normattiva_pipeline import upstream_collections_are_cached as check_cache
 
         cache_root = args.download_cache or Path(root_path) / "download-cache"
         raise SystemExit(0 if (upstream_collections_are_cached or check_cache)(cache_root) else 1)
     if args.once or args.loop:
-        from .runner import run_loop, run_once
+        from .runner import run_normattiva_loop, run_normattiva_once
 
         cache_root = args.download_cache or Path(
             os.getenv("DOWNLOAD_CACHE_PATH") or (Path(root_path) / "download-cache")
         )
         if args.loop:
-            run_loop(root_path, cache_root)
+            run_normattiva_loop(root_path, cache_root)
         else:
-            run_once(root_path, cache_root)
-        return
+            run_normattiva_once(root_path, cache_root)
+        return 0
 
     logger.info("Root path: %s", root_path)
     gh = None
@@ -111,9 +121,9 @@ def main(argv: list[str] | None = None) -> None:
 
         gh = (github_client or connect)()
         (verify_github_session or verify_session)(gh)
-    from .pipeline import extract_and_push as publish_snapshot
+    from .normattiva_pipeline import publish_normattiva_snapshot as publish_snapshot
 
-    output = (extract_and_push or publish_snapshot)(
+    output = (publish_normattiva_snapshot or publish_snapshot)(
         root_path,
         gh,
         dry_run=args.dry_run,
@@ -124,6 +134,7 @@ def main(argv: list[str] | None = None) -> None:
     if args.dry_run:
         logger.info("Snapshot e artifact conservati in %s", output)
     logger.info("Done")
+    return 0
 
 
 if __name__ == "__main__":

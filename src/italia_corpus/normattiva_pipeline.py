@@ -34,6 +34,7 @@ from .converter import (
 from .filename import collection_subdir_name, safe_repo_name
 from .git_ops import git, push_snapshot, rollback_snapshot, stage_snapshot
 from .github_client import get_or_create_repo
+from .law_history import snapshot_revisions
 from .normattiva import collection_download_params, fetch_predefined_collections, merge_collections_by_name
 from .snapshot import (
     QualityGateError, build_artifacts, build_legacy_archive, safe_zip_members, validate_report,
@@ -681,7 +682,7 @@ def _recover_truncated_member(
 
 
 def _stage_release(repo, tag: str, artifacts: list[Path]):
-    release = repo.create_git_release(tag=tag, name=tag, message="Validated Italia Corpus snapshot", draft=True)
+    release = repo.create_git_release(tag=tag, name=tag, message="Italia Corpus · Validated Normattiva snapshot", draft=True)
     try:
         for artifact in artifacts:
             release.upload_asset(str(artifact), label=artifact.name)
@@ -862,7 +863,7 @@ def _carry_previous_collection(
     return carried
 
 
-def extract_and_push(
+def publish_normattiva_snapshot(
     root_path: str,
     gh: Github | None,
     *,
@@ -961,7 +962,7 @@ def extract_and_push(
             if run_fingerprints is not None and source_format != preferred:
                 run_fingerprints.pop(name, None)
                 send_alert(
-                    "collection_format_fallback", "warning", f"Italia Corpus fallback: {name}",
+                    "collection_format_fallback", "warning", f"Italia Corpus · Normattiva fallback: {name}",
                     f"Using source format {source_format} because {preferred} was unavailable.",
                     details={"collection": name, "preferred_format": preferred,
                              "selected_format": source_format},
@@ -1157,7 +1158,7 @@ def extract_and_push(
                 )
                 if not dry_run:
                     send_alert(
-                        "collection_fallback", "warning", f"Italia Corpus fallback: {name}",
+                        "collection_fallback", "warning", f"Italia Corpus · Normattiva fallback: {name}",
                         "The new collection lost coverage. Previously published acts were kept.",
                         details=info | {"upstream_acts": per_collection_urns.get(name, 0)},
                     )
@@ -1225,6 +1226,17 @@ def extract_and_push(
             manifest["gazzetta"] = {**previous["gazzetta"], "refreshed": False}
             write_json(snapshot / "manifest.json", manifest)
         write_delta(previous, manifest, snapshot)
+        with requests.Session() as session:
+            revisions = snapshot_revisions(
+                canonical, carried_index, source_dir, snapshot, previous, manifest,
+                lambda source, day: _fetch_direct_akn(session, source, day),
+            )
+        if dry_run and revisions:
+            (root / "history.json").write_text(json.dumps([
+                {"date": r.stamp,
+                 "event": r.event, "path": r.path, "urn": r.urn}
+                for r in revisions
+            ], indent=2) + "\n", encoding="utf-8")
         if dry_run:
             build_artifacts(snapshot, root / "artifacts")
             shutil.rmtree(root / "sources", ignore_errors=True)
@@ -1239,7 +1251,7 @@ def extract_and_push(
                 if (clone / name).is_dir():
                     legacy_root.mkdir(exist_ok=True)
                     (clone / name).replace(legacy_root / name)
-        staged = stage_snapshot(snapshot, clone, legacy_dirs)
+        staged = stage_snapshot(snapshot, clone, legacy_dirs, revisions)
         if staged:
             tag, previous_sha = staged
             if using_github:
@@ -1252,7 +1264,7 @@ def extract_and_push(
                 try:
                     push_snapshot(clone, branch, tag)
                     pushed = True
-                    release.update_release(name=tag, message="Validated Italia Corpus snapshot", draft=False)
+                    release.update_release(name=tag, message="Italia Corpus · Validated Normattiva snapshot", draft=False)
                 except Exception:
                     try:
                         if pushed:

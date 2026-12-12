@@ -243,11 +243,9 @@ def build_parser() -> argparse.ArgumentParser:
     gazette.add_argument("--until")
     gazette.add_argument("--series", nargs="+", default=["sg"])
     gazette.set_defaults(handler=_gazzetta)
-    normattiva = sub.add_parser(
-        "normattiva", help="run the Normattiva snapshot pipeline (forwards all options)",
-    )
-    normattiva.add_argument("pipeline_args", nargs=argparse.REMAINDER)
-    normattiva.set_defaults(handler=_normattiva)
+    from .__main__ import configure_normattiva
+
+    configure_normattiva(sub.add_parser("normattiva", help="run the Normattiva snapshot pipeline"))
     archive = sub.add_parser(
         "gazzetta",
         help="resume Gazzetta Ufficiale fascicles and act acquisition; never publishes to Git",
@@ -351,13 +349,6 @@ def _publish_hf(args: argparse.Namespace) -> int:
 def _sample(args):
     from .dataset import prepare_benchmark_sample
     _print(prepare_benchmark_sample(args.snapshot, args.questions, args.destination), True)
-    return 0
-
-
-def _normattiva(args: argparse.Namespace) -> int:
-    from .__main__ import main as pipeline_main
-
-    pipeline_main(list(args.pipeline_args))
     return 0
 
 

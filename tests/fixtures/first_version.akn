@@ -1,0 +1,14 @@
+<akomaNtoso xmlns="http://docs.oasis-open.org/legaldocml/ns/akn/3.0" xmlns:eli="http://data.europa.eu/eli/ontology#">
+  <act>
+    <meta>
+      <identification>
+        <FRBRWork><FRBRalias name="urn:nir" value="urn:nir:stato:legge:1990-08-07;241"/></FRBRWork>
+        <FRBRExpression><FRBRdate date="1990-09-02"/></FRBRExpression>
+      </identification>
+      <publication date="1990-08-18"/>
+      <proprietary><eli:id_local>090G0294</eli:id_local></proprietary>
+    </meta>
+    <preface><p><authorialNote placement="bottom"><p>Entrata in vigore della legge: 2-9-1990</p></authorialNote></p></preface>
+    <body><article eId="art_1"><num>Art. 1</num><paragraph><content><p>Testo iniziale.</p></content></paragraph></article></body>
+  </act>
+</akomaNtoso>

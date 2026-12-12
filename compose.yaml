@@ -7,7 +7,7 @@ services:
     cpus: 2.5
     env_file: ${ITALIA_CORPUS_ENV_FILE:-.env}
     volumes:
-      - ${ITALIA_CORPUS_DATA_DIR:-./data}:/data
+      - ${NORMATTIVA_DATA_DIR:-${ITALIA_CORPUS_DATA_DIR:-./data}}:/data
     # /data/work non contiene solo uno spool effimero: ci finiscono snapshot renderizzato,
     # artifact e l'archivio della collezione in corso. Misurato su uno smoke run: ~2 GB per
     # 11k atti; un run completo scala oltre i 10 GB, più della RAM di un host tipico.

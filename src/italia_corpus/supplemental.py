@@ -110,7 +110,7 @@ def _akn_document(source: dict[str, str], articles: list[tuple[str, str]]) -> ET
 
 def _fetch_normattiva(source: dict[str, str]) -> ET.Element:
     if source["code"] == "047U0001":
-        from .pipeline import _fetch_direct_akn
+        from .normattiva_pipeline import _fetch_direct_akn
         from .converter import _source_xml_text
         from .akn import count_akn_articles, extract_frontmatter
 

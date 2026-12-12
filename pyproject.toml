@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "italia-corpus"
 version = "2.0.1"
-description = "Verified Italian legislation snapshots from Normattiva"
+description = "Italian law as Git history. Pipelines for Normattiva, Gazzetta Ufficiale and EUR-Lex"
 requires-python = ">=3.13"
 dependencies = [
   "PyGithub==2.11.0",
