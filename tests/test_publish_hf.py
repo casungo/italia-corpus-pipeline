@@ -477,3 +477,23 @@ def test_eurlex_hf_staging_and_checksum_validation(snapshot, archive, tmp_path):
     xml_path.write_text("corrupt", encoding="utf-8")
     with pytest.raises(ValueError, match="checksum mismatch"):
         hf_publish.stage_hf(tmp_path / "stage-corrupt", eurlex_archive=eurlex_dir)
+
+
+def test_normattiva_identity_index_uses_sqlite_fast_path(tmp_path):
+    snapshot = tmp_path / "snap"
+    snapshot.mkdir()
+    with sqlite3.connect(snapshot / "corpus.sqlite") as db:
+        db.execute(
+            "CREATE TABLE documents "
+            "(urn TEXT, codice_redazionale TEXT, data_pubblicazione TEXT, fonte TEXT)"
+        )
+        db.executemany(
+            "INSERT INTO documents VALUES (?,?,?,?)",
+            [
+                ("urn:nir:stato:legge:2026-01-01;1", "26G00001", "2026-01-02", "Normattiva"),
+                ("urn:gu:sg:2026-01-01;2", "26A00002", "2026-01-02", "Gazzetta Ufficiale"),
+            ],
+        )
+        db.commit()
+    index = hf_publish.normattiva_identity_index(snapshot)
+    assert index == {("26G00001", "2026-01-02"): {"urn:nir:stato:legge:2026-01-01;1"}}

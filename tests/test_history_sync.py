@@ -187,6 +187,7 @@ def test_local_runner_starts_before_schedule_without_credentials(tmp_path, monke
     monkeypatch.setenv("HISTORY_COLLECTIONS", "Codici")
     monkeypatch.setenv("HEARTBEAT_FILE", str(tmp_path / "heartbeat"))
     monkeypatch.setenv("LAST_FULL_RUN_FILE", str(tmp_path / "last"))
+    monkeypatch.delenv("NORMATTIVA_STOP_AT", raising=False)
     monkeypatch.setenv("RUN_AT", "09:00")
     monkeypatch.setenv("RUN_DAYS", "mon")
     monkeypatch.setattr(runner, "_seconds_until", lambda *a, **k: 60)
@@ -297,3 +298,38 @@ def test_migration_preserves_rowids_and_rejects_duplicate_urn(tmp_path):
         db.execute(sql, ("new", "urn:b"))
         with pytest.raises(sqlite3.IntegrityError):
             db.execute(sql, ("another", "urn:a"))
+
+
+def test_sync_history_pauses_cleanly_at_deadline_without_failure_json(tmp_path):
+    from italia_corpus.converter import SnapshotDeadlineReached
+
+    archives(tmp_path)
+    files = inputs(tmp_path)
+    with pytest.raises(SnapshotDeadlineReached) as exc_info:
+        sync.sync_history(tmp_path, CUTOFF, archives=files, deadline_monotonic=0.0)
+    assert exc_info.value.phase == "history_index"
+    assert not (tmp_path / "failure.json").exists()
+    result = sync.sync_history(tmp_path, CUTOFF, archives=files)
+    assert result["acts"] == 2 and result["added"] == 5
+
+
+def test_history_render_recovers_truncated_1mib_xml_from_recovery_cache(tmp_path):
+    import hashlib
+    from pathlib import Path
+    from italia_corpus.history import TRUNCATED_XML_SIZE, _render
+
+    template = (Path(__file__).parent / "fixtures/first_version.akn").read_bytes()
+    truncated = template[:200] + b" " * (TRUNCATED_XML_SIZE - 200)
+    assert len(truncated) == TRUNCATED_XML_SIZE
+    member = "1990-08-18_090G0294_VIGENZA_1990-08-18_V0.xml"
+    archive_path = tmp_path / "test-M.zip"
+    with ZipFile(archive_path, "w") as zf:
+        zf.writestr(member, truncated)
+    recovery_dir = tmp_path / "recovery"
+    recovery_dir.mkdir()
+    digest = hashlib.sha256(f"{archive_path.stem}:{member}".encode()).hexdigest()
+    (recovery_dir / f"{digest}.xml").write_bytes(template)
+
+    row = _render((archive_path, member, None, recovery_dir))
+    assert row[2] == "090G0294"
+    assert row[3] == "urn:nir:stato:legge:1990-08-07;241"

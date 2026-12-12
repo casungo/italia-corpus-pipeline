@@ -7,18 +7,21 @@ import json
 import os
 import sqlite3
 import time
-from collections.abc import Iterator
+from collections import deque
+from collections.abc import Callable, Iterable, Iterator
+from concurrent.futures import Future, ProcessPoolExecutor
 from contextlib import closing
 from importlib.resources import files
-from itertools import groupby
+from itertools import batched, groupby
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from .akn import akn_xml_to_markdown
+from .akn import RefContext, body_to_markdown, extract_frontmatter, parse_akn_xml
 from .config import WORKER_PROCESSES, logger
+from .converter import worker_mp_context
 from .dataset import (
-    CHUNK_FIELDS, DOCUMENT_FIELDS, chunk_records, document_record, document_records,
-    load_json, parquet_schema, write_json,
+    CHUNK_FIELDS, DOCUMENT_FIELDS, append_chunks_columnar, document_record,
+    document_record_from_akn, load_json, parquet_schema, write_json,
 )
 from .frontmatter import MissingFrontmatterError, ParseError, read_frontmatter
 
@@ -28,6 +31,9 @@ GAZZETTA_SERIES = ("sg", "s1", "s2", "s3")  # The two Serie Generale catalogs sh
 EURLEX_TYPES = ("R", "L", "D")
 SOURCE_CONDITIONS = "SOURCE_CONDITIONS.md"
 BATCH_TEXT_BYTES = 64 * 1024 * 1024
+PARALLEL_XML_BATCH = 32
+PARALLEL_XML_THRESHOLD = 32
+ALL_FIELDS = DOCUMENT_FIELDS + CHUNK_FIELDS
 INVALID_STAGE_EXIT_CODE = 3
 
 
@@ -48,9 +54,27 @@ def hf_token() -> str:
 
 def normattiva_identity_index(snapshot: Path) -> dict[tuple[str, str], set[str]]:
     """Index Normattiva acts by (codice_redazionale, data_pubblicazione) -> set of urn:nir."""
+    identities: dict[tuple[str, str], set[str]] = {}
+    sqlite_path = snapshot / "corpus.sqlite"
+    if sqlite_path.is_file():
+        with closing(sqlite3.connect(sqlite_path.as_uri() + "?mode=ro", uri=True)) as db:
+            columns = {row[1] for row in db.execute("PRAGMA table_info(documents)")}
+            if {"urn", "codice_redazionale", "data_pubblicazione", "fonte"} <= columns:
+                rows = db.execute(
+                    """
+                    SELECT urn, codice_redazionale, data_pubblicazione
+                    FROM documents
+                    WHERE fonte = 'Normattiva'
+                      AND urn LIKE 'urn:nir:%'
+                      AND codice_redazionale IS NOT NULL AND codice_redazionale != ''
+                      AND data_pubblicazione IS NOT NULL AND data_pubblicazione != ''
+                    """
+                )
+                for urn, code, pub_date in rows:
+                    identities.setdefault((code, pub_date), set()).add(urn)
+                return identities
     if not (snapshot / "atti").is_dir():
         raise ValueError("Normattiva reference snapshot must contain atti/")
-    identities: dict[tuple[str, str], set[str]] = {}
     for path in sorted((snapshot / "atti").glob("*.md")):
         try:
             fm = read_frontmatter(path)
@@ -70,6 +94,258 @@ def normattiva_identity_index(snapshot: Path) -> dict[tuple[str, str], set[str]]
     return identities
 
 
+def _empty_columns() -> dict[str, list]:
+    return {field: [] for field in ALL_FIELDS}
+
+
+def _append_doc_columnar(doc_columns: dict[str, list], document: dict) -> int:
+    for field in DOCUMENT_FIELDS:
+        doc_columns[field].append(document.get(field))
+    for field in CHUNK_FIELDS:
+        doc_columns[field].append(None)
+    return len(document["text"].encode("utf-8"))
+
+
+def _stream_parallel_batches(
+    worker_fn: Callable,
+    batches: Iterable,
+    *,
+    workers: int,
+    parallel_threshold: int = 2,
+) -> Iterator:
+    """Stream worker_fn(batch) in input order with bounded prefetch and no batch barriers."""
+    if workers <= 1:
+        for batch in batches:
+            yield worker_fn(batch)
+        return
+    it = iter(batches)
+    head: list = []
+    for _ in range(parallel_threshold):
+        try:
+            head.append(next(it))
+        except StopIteration:
+            for batch in head:
+                yield worker_fn(batch)
+            return
+    max_in_flight = max(workers * 4, parallel_threshold)
+    in_flight: deque[Future] = deque()
+    with ProcessPoolExecutor(max_workers=workers, mp_context=worker_mp_context()) as pool:
+        for batch in head:
+            in_flight.append(pool.submit(worker_fn, batch))
+        while len(in_flight) < max_in_flight:
+            try:
+                in_flight.append(pool.submit(worker_fn, next(it)))
+            except StopIteration:
+                break
+        while in_flight:
+            future = in_flight.popleft()
+            try:
+                in_flight.append(pool.submit(worker_fn, next(it)))
+            except StopIteration:
+                pass
+            yield future.result()
+
+
+def _build_gazzetta_record(
+    item: tuple[str, str, list[dict]],
+) -> tuple[dict, str, str]:
+    archive_str, urn, sources = item
+    archive = Path(archive_str)
+    for source in sources:
+        xml = (archive / source["path"]).resolve()
+        if not xml.is_relative_to(archive):
+            raise ValueError(f"Gazzetta XML path escapes the archive for {urn}")
+        try:
+            content = xml.read_bytes()
+        except FileNotFoundError:
+            continue
+        if hashlib.sha256(content).hexdigest() != source["xml_sha256"]:
+            continue
+        root = parse_akn_xml(content.decode("utf-8"))
+        metadata = extract_frontmatter(root, "O")
+        body, stats = body_to_markdown(root, RefContext({}, source["path"]))
+        if metadata.urn != urn or metadata.fonte != "Gazzetta Ufficiale" or not stats.articles:
+            raise ValueError(f"Gazzetta XML identity or text mismatch for {urn}")
+        record = document_record_from_akn(
+            source["path"], metadata, body, collections=[source["series"]],
+            text_complete=source.get("text_complete"),
+        )
+        return record, source.get("code", ""), source.get("publication_date", "")
+    raise ValueError(f"No Gazzetta XML matches the archived checksum for {urn}")
+
+
+def _build_eurlex_record(item: tuple[str, str]) -> dict:
+    archive_str, raw_record = item
+    archive = Path(archive_str)
+    source = json.loads(raw_record)
+    urn = source["urn"]
+    xml = (archive / source["path"]).resolve()
+    if not xml.is_relative_to(archive):
+        raise ValueError(f"EUR-Lex XML path escapes the archive for {urn}")
+    try:
+        content = xml.read_bytes()
+    except FileNotFoundError as exc:
+        raise ValueError(f"Missing EUR-Lex XML for {urn}") from exc
+    if hashlib.sha256(content).hexdigest() != source["xml_sha256"]:
+        raise ValueError(f"EUR-Lex XML checksum mismatch for {urn}")
+    source_format = source.get("source_format") or "O"
+    root = parse_akn_xml(content.decode("utf-8"))
+    metadata = extract_frontmatter(root, source_format)
+    body, stats = body_to_markdown(root, RefContext({}, source["path"]))
+    if metadata.urn != urn or metadata.fonte != "EUR-Lex" or not stats.articles:
+        raise ValueError(f"EUR-Lex XML identity or text mismatch for {urn}")
+    return document_record_from_akn(
+        source["path"], metadata, body, collections=[source["doc_type"]],
+        covered_by_normattiva=False,
+        text_complete=True,
+    )
+
+
+def _build_gazzetta_columnar_batch(
+    args: tuple[str, list[tuple[str, list[dict]]], int],
+) -> tuple[dict[str, list], dict[str, list], int, int, int, int, int, list[tuple[str, str, int]]]:
+    archive_str, items, max_chars = args
+    doc_columns = _empty_columns()
+    chunk_columns = _empty_columns()
+    doc_bytes = chunk_bytes = doc_count = chunk_count = known_start = 0
+    reconciliation_rows: list[tuple[str, str, int]] = []
+    for urn, sources in items:
+        record, code, pub_date = _build_gazzetta_record((archive_str, urn, sources))
+        doc_bytes += _append_doc_columnar(doc_columns, record)
+        doc_count += 1
+        c_count, k_count, c_bytes = append_chunks_columnar(chunk_columns, record, max_chars)
+        chunk_count += c_count
+        known_start += k_count
+        chunk_bytes += c_bytes
+        reconciliation_rows.append((code, pub_date, c_count))
+    return (
+        doc_columns, chunk_columns, doc_bytes, chunk_bytes,
+        doc_count, chunk_count, known_start, reconciliation_rows,
+    )
+
+
+def _build_eurlex_columnar_batch(
+    args: tuple[str, list[str], int],
+) -> tuple[dict[str, list], dict[str, list], int, int, int, int, int]:
+    archive_str, raw_records, max_chars = args
+    doc_columns = _empty_columns()
+    chunk_columns = _empty_columns()
+    doc_bytes = chunk_bytes = doc_count = chunk_count = known_start = 0
+    for raw_record in raw_records:
+        record = _build_eurlex_record((archive_str, raw_record))
+        doc_bytes += _append_doc_columnar(doc_columns, record)
+        doc_count += 1
+        c_count, k_count, c_bytes = append_chunks_columnar(chunk_columns, record, max_chars)
+        chunk_count += c_count
+        known_start += k_count
+        chunk_bytes += c_bytes
+    return (
+        doc_columns, chunk_columns, doc_bytes, chunk_bytes,
+        doc_count, chunk_count, known_start,
+    )
+
+
+def _build_normattiva_columnar_batch(
+    args: tuple[str, list[str], int],
+) -> tuple[
+    dict[str, list], dict[str, list], int, int, int, int, int,
+    list[tuple[str, str, str, str | None, str | None, int, int, int]],
+]:
+    snapshot_str, rel_paths, max_chars = args
+    snapshot = Path(snapshot_str)
+    doc_columns = _empty_columns()
+    chunk_columns = _empty_columns()
+    doc_bytes = chunk_bytes = doc_count = chunk_count = known_start = 0
+    meta_rows: list[tuple[str, str, str, str | None, str | None, int, int, int]] = []
+    for rel_posix in rel_paths:
+        raw = (snapshot / rel_posix).read_text(encoding="utf-8")
+        record = document_record(rel_posix, raw)
+        body_bytes = record["text"].encode("utf-8")
+        body_hash = hashlib.sha256(body_bytes).hexdigest()
+        for field in DOCUMENT_FIELDS:
+            doc_columns[field].append(record.get(field))
+        for field in CHUNK_FIELDS:
+            doc_columns[field].append(None)
+        doc_bytes += len(body_bytes)
+        doc_count += 1
+        c_count, k_count, c_bytes = append_chunks_columnar(chunk_columns, record, max_chars)
+        chunk_count += c_count
+        known_start += k_count
+        chunk_bytes += c_bytes
+        meta_rows.append((
+            record["urn"],
+            body_hash,
+            record["fonte"],
+            record.get("codice_redazionale"),
+            record.get("data_pubblicazione"),
+            c_count,
+            k_count,
+            c_bytes,
+        ))
+    return (
+        doc_columns, chunk_columns, doc_bytes, chunk_bytes,
+        doc_count, chunk_count, known_start, meta_rows,
+    )
+
+
+def _build_gazzetta_record_batch(
+    items: list[tuple[str, str, list[dict]]],
+) -> list[tuple[dict, str, str]]:
+    return [_build_gazzetta_record(item) for item in items]
+
+
+def _build_eurlex_record_batch(items: list[tuple[str, str]]) -> list[dict]:
+    return [_build_eurlex_record(item) for item in items]
+
+
+def _apply_gazzetta_reconciliation(
+    record: dict,
+    code: str,
+    publication_date: str,
+    normattiva_identities: dict[tuple[str, str], set[str]] | None,
+    reconciliation_stats: dict[str, int] | None,
+) -> dict:
+    if not normattiva_identities:
+        return record
+    matches = normattiva_identities.get((code, publication_date), set())
+    if len(matches) == 1:
+        record["canonical_urn"] = next(iter(matches))
+        record["covered_by_normattiva"] = True
+        if reconciliation_stats is not None:
+            reconciliation_stats["covered_by_normattiva"] += 1
+    elif len(matches) > 1:
+        record["covered_by_normattiva"] = True
+        if reconciliation_stats is not None:
+            reconciliation_stats["covered_by_normattiva"] += 1
+            reconciliation_stats["ambiguous_matches"] += 1
+    else:
+        record["covered_by_normattiva"] = False
+        if reconciliation_stats is not None:
+            reconciliation_stats["gazzetta_only"] += 1
+    return record
+
+
+def _gazzetta_query(db: sqlite3.Connection) -> str:
+    columns = {row[1] for row in db.execute("PRAGMA table_info(acts)")}
+    if {"series", "articles", "urn"} <= columns and db.execute("""
+        SELECT 1 FROM acts WHERE status='complete'
+          AND (series IS NULL OR series='' OR articles IS NULL OR urn IS NULL OR urn='')
+        LIMIT 1
+    """).fetchone() is None:
+        return """
+            SELECT record FROM acts
+            WHERE status='complete' AND series IN (?, ?, ?, ?) AND articles > 0
+            ORDER BY urn, url
+        """
+    return """
+        SELECT record FROM acts
+        WHERE status='complete'
+          AND json_extract(record, '$.series') IN (?, ?, ?, ?)
+          AND json_extract(record, '$.articles') > 0
+        ORDER BY json_extract(record, '$.urn'), url
+    """
+
+
 def gazzetta_records(
     archive: Path,
     *,
@@ -77,80 +353,28 @@ def gazzetta_records(
     reconciliation_stats: dict[str, int] | None = None,
 ) -> Iterator[dict]:
     archive = archive.resolve()
+    archive_str = str(archive)
     database = (archive / "archive.sqlite").as_uri() + "?mode=ro"
-    reconcile_enabled = bool(normattiva_identities)
+    reconcile_identities = normattiva_identities if normattiva_identities else None
     with closing(sqlite3.connect(database, uri=True)) as db:
-        columns = {row[1] for row in db.execute("PRAGMA table_info(acts)")}
-        if {"series", "articles", "urn"} <= columns and db.execute("""
-            SELECT 1 FROM acts WHERE status='complete'
-              AND (series IS NULL OR series='' OR articles IS NULL OR urn IS NULL OR urn='')
-            LIMIT 1
-        """).fetchone() is None:
-            query = """
-                SELECT record FROM acts
-                WHERE status='complete' AND series IN (?, ?, ?, ?) AND articles > 0
-                ORDER BY urn, url
-            """
-        else:
-            query = """
-                SELECT record FROM acts
-                WHERE status='complete'
-                  AND json_extract(record, '$.series') IN (?, ?, ?, ?)
-                  AND json_extract(record, '$.articles') > 0
-                ORDER BY json_extract(record, '$.urn'), url
-            """
-        rows = db.execute(query, GAZZETTA_SERIES)
-        for urn, sources in groupby((json.loads(row[0]) for row in rows), lambda act: act["urn"]):
-            # The same act can be reached from both Serie Generale catalogs. Its XML
-            # may have been refreshed through one URL since the other was recorded.
-            for source in sources:
-                xml = (archive / source["path"]).resolve()
-                if not xml.is_relative_to(archive):
-                    raise ValueError(f"Gazzetta XML path escapes the archive for {urn}")
-                try:
-                    content = xml.read_bytes()
-                except FileNotFoundError:
-                    continue
-                if hashlib.sha256(content).hexdigest() != source["xml_sha256"]:
-                    continue
-                metadata, markdown, stats = akn_xml_to_markdown(
-                    content.decode("utf-8"), {}, source["path"], "O"
+        rows = db.execute(_gazzetta_query(db), GAZZETTA_SERIES)
+        grouped = (
+            (archive_str, urn, list(sources))
+            for urn, sources in groupby((json.loads(row[0]) for row in rows), lambda act: act["urn"])
+        )
+        batches = (list(chunk) for chunk in batched(grouped, PARALLEL_XML_BATCH))
+        for built in _stream_parallel_batches(
+            _build_gazzetta_record_batch, batches, workers=max(1, WORKER_PROCESSES)
+        ):
+            for record, code, pub_date in built:
+                yield _apply_gazzetta_reconciliation(
+                    record, code, pub_date, reconcile_identities, reconciliation_stats
                 )
-                if metadata.urn != urn or metadata.fonte != "Gazzetta Ufficiale" or not stats.articles:
-                    raise ValueError(f"Gazzetta XML identity or text mismatch for {urn}")
-                canonical_urn: str | None = None
-                covered: bool | None = None
-                if reconcile_enabled and normattiva_identities is not None:
-                    matches = normattiva_identities.get(
-                        (source.get("code", ""), source.get("publication_date", "")), set(),
-                    )
-                    if len(matches) == 1:
-                        canonical_urn = next(iter(matches))
-                        covered = True
-                        if reconciliation_stats is not None:
-                            reconciliation_stats["covered_by_normattiva"] += 1
-                    elif len(matches) > 1:
-                        covered = True
-                        if reconciliation_stats is not None:
-                            reconciliation_stats["covered_by_normattiva"] += 1
-                            reconciliation_stats["ambiguous_matches"] += 1
-                    else:
-                        covered = False
-                        if reconciliation_stats is not None:
-                            reconciliation_stats["gazzetta_only"] += 1
-                yield document_record(
-                    source["path"], markdown, collections=[source["series"]],
-                    canonical_urn=canonical_urn,
-                    covered_by_normattiva=covered,
-                    text_complete=source.get("text_complete"),
-                )
-                break
-            else:
-                raise ValueError(f"No Gazzetta XML matches the archived checksum for {urn}")
 
 
 def eurlex_records(archive: Path) -> Iterator[dict]:
     archive = archive.resolve()
+    archive_str = str(archive)
     database = (archive / "archive.sqlite").as_uri() + "?mode=ro"
     with closing(sqlite3.connect(database, uri=True)) as db:
         rows = db.execute(
@@ -161,28 +385,227 @@ def eurlex_records(archive: Path) -> Iterator[dict]:
             """,
             EURLEX_TYPES,
         )
-        for (raw_record,) in rows:
-            source = json.loads(raw_record)
-            urn = source["urn"]
-            xml = (archive / source["path"]).resolve()
-            if not xml.is_relative_to(archive):
-                raise ValueError(f"EUR-Lex XML path escapes the archive for {urn}")
-            try:
-                content = xml.read_bytes()
-            except FileNotFoundError as exc:
-                raise ValueError(f"Missing EUR-Lex XML for {urn}") from exc
-            if hashlib.sha256(content).hexdigest() != source["xml_sha256"]:
-                raise ValueError(f"EUR-Lex XML checksum mismatch for {urn}")
-            source_format = source.get("source_format") or "O"
-            metadata, markdown, stats = akn_xml_to_markdown(
-                content.decode("utf-8"), {}, source["path"], source_format
+        items = ((archive_str, raw_record) for (raw_record,) in rows)
+        batches = (list(chunk) for chunk in batched(items, PARALLEL_XML_BATCH))
+        for built in _stream_parallel_batches(
+            _build_eurlex_record_batch, batches, workers=max(1, WORKER_PROCESSES)
+        ):
+            yield from built
+
+
+def _gazzetta_columnar_batches(
+    archive: Path,
+    max_chars: int,
+    *,
+    normattiva_identities: dict[tuple[str, str], set[str]] | None = None,
+    reconciliation_stats: dict[str, int] | None = None,
+) -> Iterator[tuple[dict[str, list], dict[str, list], int, int, int, int, int]]:
+    archive = archive.resolve()
+    archive_str = str(archive)
+    database = (archive / "archive.sqlite").as_uri() + "?mode=ro"
+    reconcile_identities = normattiva_identities if normattiva_identities else None
+    with closing(sqlite3.connect(database, uri=True)) as db:
+        rows = db.execute(_gazzetta_query(db), GAZZETTA_SERIES)
+        grouped = (
+            (urn, list(sources))
+            for urn, sources in groupby((json.loads(row[0]) for row in rows), lambda act: act["urn"])
+        )
+        batches = (
+            (archive_str, list(chunk), max_chars)
+            for chunk in batched(grouped, PARALLEL_XML_BATCH)
+        )
+        for (
+            doc_columns, chunk_columns, doc_bytes, chunk_bytes,
+            doc_count, chunk_count, known_start, reconciliation_rows,
+        ) in _stream_parallel_batches(
+            _build_gazzetta_columnar_batch, batches, workers=max(1, WORKER_PROCESSES)
+        ):
+            if reconcile_identities is not None:
+                doc_canon = doc_columns["canonical_urn"]
+                doc_cov = doc_columns["covered_by_normattiva"]
+                chunk_canon = chunk_columns["canonical_urn"]
+                chunk_cov = chunk_columns["covered_by_normattiva"]
+                chunk_offset = 0
+                for doc_idx, (code, pub_date, c_count) in enumerate(reconciliation_rows):
+                    matches = reconcile_identities.get((code, pub_date), set())
+                    if len(matches) == 1:
+                        canonical = next(iter(matches))
+                        doc_canon[doc_idx] = canonical
+                        doc_cov[doc_idx] = True
+                        if c_count:
+                            chunk_canon[chunk_offset:chunk_offset + c_count] = [canonical] * c_count
+                            chunk_cov[chunk_offset:chunk_offset + c_count] = [True] * c_count
+                        if reconciliation_stats is not None:
+                            reconciliation_stats["covered_by_normattiva"] += 1
+                    elif len(matches) > 1:
+                        doc_cov[doc_idx] = True
+                        if c_count:
+                            chunk_cov[chunk_offset:chunk_offset + c_count] = [True] * c_count
+                        if reconciliation_stats is not None:
+                            reconciliation_stats["covered_by_normattiva"] += 1
+                            reconciliation_stats["ambiguous_matches"] += 1
+                    else:
+                        doc_cov[doc_idx] = False
+                        if c_count:
+                            chunk_cov[chunk_offset:chunk_offset + c_count] = [False] * c_count
+                        if reconciliation_stats is not None:
+                            reconciliation_stats["gazzetta_only"] += 1
+                    chunk_offset += c_count
+            yield (
+                doc_columns, chunk_columns, doc_bytes, chunk_bytes,
+                doc_count, chunk_count, known_start,
             )
-            if metadata.urn != urn or metadata.fonte != "EUR-Lex" or not stats.articles:
-                raise ValueError(f"EUR-Lex XML identity or text mismatch for {urn}")
-            yield document_record(
-                source["path"], markdown, collections=[source["doc_type"]],
-                covered_by_normattiva=False,
-                text_complete=True,
+
+
+def _eurlex_columnar_batches(
+    archive: Path, max_chars: int
+) -> Iterator[tuple[dict[str, list], dict[str, list], int, int, int, int, int]]:
+    archive = archive.resolve()
+    archive_str = str(archive)
+    database = (archive / "archive.sqlite").as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(database, uri=True)) as db:
+        rows = db.execute(
+            """
+            SELECT record FROM acts
+            WHERE status='complete' AND doc_type IN (?, ?, ?)
+            ORDER BY celex
+            """,
+            EURLEX_TYPES,
+        )
+        raw_records = (raw_record for (raw_record,) in rows)
+        batches = (
+            (archive_str, list(chunk), max_chars)
+            for chunk in batched(raw_records, PARALLEL_XML_BATCH)
+        )
+        yield from _stream_parallel_batches(
+            _build_eurlex_columnar_batch, batches, workers=max(1, WORKER_PROCESSES)
+        )
+
+
+def _normattiva_columnar_batches(
+    snapshot: Path,
+    max_chars: int,
+    *,
+    normattiva_identities: dict[tuple[str, str], set[str]] | None = None,
+) -> Iterator[tuple[dict[str, list], dict[str, list], int, int, int, int, int]]:
+    manifest = load_json(snapshot / "manifest.json", {})
+    coverage_date = manifest.get("coverage_date")
+    memberships: dict[str, list[str]] = {}
+    for path in sorted((snapshot / "collections").glob("*.json")):
+        collection = load_json(path)
+        for urn in collection["urns"]:
+            memberships.setdefault(urn, []).append(collection["name"])
+    fallbacks = manifest.get("fallbacks", [])
+    preserved = {row["urn"]: row.get("reason") for row in fallbacks if row.get("urn")}
+    frozen = {row["collection"] for row in fallbacks if not row.get("urn")}
+    aliases = load_json(snapshot / "source-aliases.json", {})
+    gazzetta_meta = {
+        s["urn"]: s.get("text_complete")
+        for s in load_json(snapshot / "gazzetta-provenance.json", {}).get("acts", {}).values()
+    }
+    rel_paths = [f"atti/{path.name}" for path in sorted((snapshot / "atti").glob("*.md"))]
+    snapshot_str = str(snapshot)
+    batches = (
+        (snapshot_str, list(chunk), max_chars)
+        for chunk in batched(rel_paths, PARALLEL_XML_BATCH * 2)
+    )
+    seen: dict[str, str] = {}
+    for (
+        doc_columns, chunk_columns, doc_bytes, chunk_bytes,
+        doc_count, chunk_count, known_start, meta_rows,
+    ) in _stream_parallel_batches(
+        _build_normattiva_columnar_batch, batches, workers=max(1, WORKER_PROCESSES)
+    ):
+        dup_indices: list[int] = []
+        doc_canon = doc_columns["canonical_urn"]
+        doc_cov = doc_columns["covered_by_normattiva"]
+        doc_tc = doc_columns["text_complete"]
+        doc_cols = doc_columns["collections"]
+        doc_snap = doc_columns["snapshot_date"]
+        doc_pres = doc_columns["preserved"]
+        doc_reas = doc_columns["preservation_reason"]
+
+        chunk_canon = chunk_columns["canonical_urn"]
+        chunk_cov = chunk_columns["covered_by_normattiva"]
+        chunk_tc = chunk_columns["text_complete"]
+        chunk_cols = chunk_columns["collections"]
+        chunk_snap = chunk_columns["snapshot_date"]
+        chunk_pres = chunk_columns["preserved"]
+        chunk_reas = chunk_columns["preservation_reason"]
+
+        chunk_offset = 0
+        for doc_idx, (urn, body_hash, fonte, code, pub_date, c_count, _k_count, _c_bytes) in enumerate(meta_rows):
+            if urn in seen:
+                if body_hash != seen[urn]:
+                    raise ValueError(f"conflicting representations for the same document identity: {urn}")
+                dup_indices.append(doc_idx)
+                chunk_offset += c_count
+                continue
+            seen[urn] = body_hash
+            if (
+                normattiva_identities is not None
+                and fonte == "Normattiva"
+                and urn.startswith("urn:nir:")
+                and code
+                and pub_date
+            ):
+                normattiva_identities.setdefault((code, pub_date), set()).add(urn)
+            collections = memberships.get(urn, [])
+            is_preserved = urn in preserved
+            reason = preserved.get(urn)
+            if not is_preserved and not frozen.isdisjoint(collections):
+                is_preserved = True
+                reason = "collection fallback"
+            covered: bool | None = True if fonte == "Normattiva" else None
+            canonical = aliases.get(urn, urn)
+            text_complete = gazzetta_meta.get(urn)
+
+            doc_canon[doc_idx] = canonical
+            doc_cov[doc_idx] = covered
+            doc_tc[doc_idx] = text_complete
+            doc_cols[doc_idx] = collections
+            doc_snap[doc_idx] = coverage_date
+            doc_pres[doc_idx] = is_preserved
+            doc_reas[doc_idx] = reason
+
+            if c_count:
+                end = chunk_offset + c_count
+                chunk_canon[chunk_offset:end] = [canonical] * c_count
+                chunk_cov[chunk_offset:end] = [covered] * c_count
+                chunk_tc[chunk_offset:end] = [text_complete] * c_count
+                chunk_cols[chunk_offset:end] = [collections] * c_count
+                chunk_snap[chunk_offset:end] = [coverage_date] * c_count
+                chunk_pres[chunk_offset:end] = [is_preserved] * c_count
+                chunk_reas[chunk_offset:end] = [reason] * c_count
+            chunk_offset += c_count
+
+        if dup_indices:
+            dup_set = set(dup_indices)
+            keep_doc = [i for i in range(doc_count) if i not in dup_set]
+            keep_chunk: list[int] = []
+            offset = 0
+            new_known = 0
+            new_chunk_bytes = 0
+            for idx, row in enumerate(meta_rows):
+                c_count, k_count, c_bytes = row[5], row[6], row[7]
+                if idx not in dup_set:
+                    keep_chunk.extend(range(offset, offset + c_count))
+                    new_known += k_count
+                    new_chunk_bytes += c_bytes
+                offset += c_count
+            for field in ALL_FIELDS:
+                doc_columns[field] = [doc_columns[field][i] for i in keep_doc]
+                chunk_columns[field] = [chunk_columns[field][i] for i in keep_chunk]
+            doc_count = len(keep_doc)
+            chunk_count = len(keep_chunk)
+            known_start = new_known
+            chunk_bytes = new_chunk_bytes
+            doc_bytes = sum(len(t.encode("utf-8")) for t in doc_columns["text"])
+
+        if doc_count:
+            yield (
+                doc_columns, chunk_columns, doc_bytes, chunk_bytes,
+                doc_count, chunk_count, known_start,
             )
 
 
@@ -199,55 +622,79 @@ def _verify_parquet(destination: Path, counts: dict) -> None:
                 raise ValueError(f"Empty or invalid Parquet export: {destination.name}/{path.name}")
 
 
-def _write_config(
-    destination: Path, documents: Iterator[dict], provenance: dict, max_chars: int
+def _write_config_columnar(
+    destination: Path,
+    batches: Iterator[tuple[dict[str, list], dict[str, list], int, int, int, int, int]],
+    provenance: dict,
+    max_chars: int,
 ) -> dict:
     import pyarrow as pa
     import pyarrow.parquet as pq
 
     pa.set_cpu_count(WORKER_PROCESSES)
     destination.mkdir()
-    # Datasets loads all splits in a config with one Arrow schema. Passage-only
-    # fields are null in the documents split.
-    schema = parquet_schema(DOCUMENT_FIELDS + CHUNK_FIELDS)
+    schema = parquet_schema(ALL_FIELDS)
     doc_path = destination / "documents.parquet"
     chunk_path = destination / "chunks.parquet"
-    doc_batch: list[dict] = []
-    chunk_batch: list[dict] = []
+    doc_columns = _empty_columns()
+    chunk_columns = _empty_columns()
+    doc_batch_len = chunk_batch_len = 0
     doc_bytes = chunk_bytes = 0
     doc_count = chunk_count = known_start = 0
     writer_options = {"compression": "zstd", "compression_level": 3}
+
+    def flush_docs(writer: pq.ParquetWriter) -> None:
+        nonlocal doc_batch_len, doc_bytes
+        if not doc_batch_len:
+            return
+        writer.write_table(pa.Table.from_pydict(doc_columns, schema=schema))
+        for values in doc_columns.values():
+            values.clear()
+        doc_batch_len = 0
+        doc_bytes = 0
+
+    def flush_chunks(writer: pq.ParquetWriter) -> None:
+        nonlocal chunk_batch_len, chunk_bytes
+        if not chunk_batch_len:
+            return
+        writer.write_table(pa.Table.from_pydict(chunk_columns, schema=schema))
+        for values in chunk_columns.values():
+            values.clear()
+        chunk_batch_len = 0
+        chunk_bytes = 0
+
     with (
         pq.ParquetWriter(doc_path, schema, **writer_options) as doc_writer,
         pq.ParquetWriter(chunk_path, schema, **writer_options) as chunk_writer,
     ):
-        for document in documents:
-            doc_count += 1
-            document_bytes = len(document["text"].encode("utf-8"))
-            if doc_batch and (
-                len(doc_batch) == 512 or doc_bytes + document_bytes > BATCH_TEXT_BYTES
-            ):
-                doc_writer.write_table(pa.Table.from_pylist(doc_batch, schema=schema))
-                doc_batch.clear()
-                doc_bytes = 0
-            doc_batch.append(document)
-            doc_bytes += document_bytes
-            for chunk in chunk_records(document, max_chars):
-                chunk_count += 1
-                known_start += int(chunk["temporal_known"])
-                passage_bytes = len(chunk["text"].encode("utf-8"))
-                if chunk_batch and (
-                    len(chunk_batch) == 4096 or chunk_bytes + passage_bytes > BATCH_TEXT_BYTES
+        for sub_docs, sub_chunks, d_bytes, c_bytes, d_count, c_count, k_count in batches:
+            if d_count:
+                if doc_batch_len and (
+                    doc_batch_len + d_count > 2048 or doc_bytes + d_bytes > BATCH_TEXT_BYTES
                 ):
-                    chunk_writer.write_table(pa.Table.from_pylist(chunk_batch, schema=schema))
-                    chunk_batch.clear()
-                    chunk_bytes = 0
-                chunk_batch.append(chunk)
-                chunk_bytes += passage_bytes
-        if doc_batch:
-            doc_writer.write_table(pa.Table.from_pylist(doc_batch, schema=schema))
-        if chunk_batch:
-            chunk_writer.write_table(pa.Table.from_pylist(chunk_batch, schema=schema))
+                    flush_docs(doc_writer)
+                for field in ALL_FIELDS:
+                    doc_columns[field].extend(sub_docs[field])
+                doc_batch_len += d_count
+                doc_bytes += d_bytes
+                doc_count += d_count
+                if doc_batch_len >= 2048 or doc_bytes >= BATCH_TEXT_BYTES:
+                    flush_docs(doc_writer)
+            if c_count:
+                if chunk_batch_len and (
+                    chunk_batch_len + c_count > 8192 or chunk_bytes + c_bytes > BATCH_TEXT_BYTES
+                ):
+                    flush_chunks(chunk_writer)
+                for field in ALL_FIELDS:
+                    chunk_columns[field].extend(sub_chunks[field])
+                chunk_batch_len += c_count
+                chunk_bytes += c_bytes
+                chunk_count += c_count
+                known_start += k_count
+                if chunk_batch_len >= 8192 or chunk_bytes >= BATCH_TEXT_BYTES:
+                    flush_chunks(chunk_writer)
+        flush_docs(doc_writer)
+        flush_chunks(chunk_writer)
 
     result = {
         "schema_version": 1, "documents": doc_count, "chunks": chunk_count,
@@ -258,6 +705,20 @@ def _write_config(
     _verify_parquet(destination, result)
     write_json(destination / "dataset.json", result)
     return result
+
+
+def _write_config(
+    destination: Path, documents: Iterator[dict], provenance: dict, max_chars: int
+) -> dict:
+    def single_doc_batches() -> Iterator[tuple[dict[str, list], dict[str, list], int, int, int, int, int]]:
+        for document in documents:
+            doc_columns = _empty_columns()
+            chunk_columns = _empty_columns()
+            d_bytes = _append_doc_columnar(doc_columns, document)
+            c_count, k_count, c_bytes = append_chunks_columnar(chunk_columns, document, max_chars)
+            yield doc_columns, chunk_columns, d_bytes, c_bytes, 1, c_count, k_count
+
+    return _write_config_columnar(destination, single_doc_batches(), provenance, max_chars)
 
 
 def _card(configs: set[str]) -> str:
@@ -349,21 +810,12 @@ def stage_hf(
                 raise ValueError("snapshot must contain atti/")
             manifest_path = snapshot / "manifest.json"
             manifest = load_json(manifest_path, {})
-
-            def tracked_normattiva() -> Iterator[dict]:
-                for document in document_records(snapshot, include_originals=False):
-                    if (
-                        gazzetta_archive is not None
-                        and document.get("fonte") == "Normattiva"
-                        and (urn := document.get("urn")) and urn.startswith("urn:nir:")
-                        and (code := document.get("codice_redazionale"))
-                        and (pub_date := document.get("data_pubblicazione"))
-                    ):
-                        normattiva_identities.setdefault((code, pub_date), set()).add(urn)
-                    yield document
-
-            configs["normattiva"] = _write_config(
-                stage / "normattiva", tracked_normattiva(),
+            configs["normattiva"] = _write_config_columnar(
+                stage / "normattiva",
+                _normattiva_columnar_batches(
+                    snapshot, max_chars,
+                    normattiva_identities=normattiva_identities if gazzetta_archive is not None else None,
+                ),
                 {"source": "Normattiva snapshot", "snapshot_date": manifest.get("coverage_date"),
                  "manifest_sha256": hashlib.sha256(manifest_path.read_bytes()).hexdigest()
                  if manifest_path.is_file() else None},
@@ -381,10 +833,11 @@ def stage_hf(
                 "series": list(GAZZETTA_SERIES),
                 "reconciled_against_normattiva": reconciled,
             }
-            configs["gazzetta"] = _write_config(
+            configs["gazzetta"] = _write_config_columnar(
                 stage / "gazzetta",
-                gazzetta_records(
+                _gazzetta_columnar_batches(
                     gazzetta_archive,
+                    max_chars,
                     normattiva_identities=normattiva_identities if reconciled else None,
                     reconciliation_stats=reconciliation_stats if reconciled else None,
                 ),
@@ -395,8 +848,8 @@ def stage_hf(
                 provenance.update(reconciliation_stats)
                 write_json(stage / "gazzetta" / "dataset.json", configs["gazzetta"])
         if eurlex_archive is not None:
-            configs["eurlex"] = _write_config(
-                stage / "eurlex", eurlex_records(eurlex_archive),
+            configs["eurlex"] = _write_config_columnar(
+                stage / "eurlex", _eurlex_columnar_batches(eurlex_archive, max_chars),
                 {"source": "EUR-Lex CELLAR Italian secondary legislation",
                  "doc_types": list(EURLEX_TYPES)},
                 max_chars,

@@ -26,13 +26,16 @@ from .config import (
     GIT_TARGET_TOKEN, GIT_TARGET_USERNAME, PUBLISH_TARGET, logger, target_repo_full_name,
 )
 from .dataset import load_json
+from .gazzetta_archive import DEFAULT_TEXT_WORKERS, MAX_TEXT_WORKERS
 from .git_ops import git
 from .github_client import github_client, primary_token, verify_github_session
 from .healthcheck import (
     heartbeat_path, read_failures, state_path, write_failures, write_runner_state,
 )
 from .hf_publish import INVALID_STAGE_EXIT_CODE, hf_token
-from .normattiva_pipeline import publish_normattiva_snapshot, upstream_collections_are_cached
+from .normattiva_pipeline import (
+    SnapshotDeadlineReached, publish_normattiva_snapshot, upstream_collections_are_cached,
+)
 from .snapshot import QualityGateError
 
 DEFAULT_CHECK_INTERVAL_SECONDS = 86400
@@ -41,6 +44,7 @@ DEFAULT_RETRY_DELAY_SECONDS = 3600
 DEFAULT_GAZZETTA_RETRY_DELAY_SECONDS = 900
 DEFAULT_EURLEX_RETRY_DELAY_SECONDS = 900
 DEFAULT_LAST_FULL_RUN_FILE = "/data/last-full-run"
+HF_PUBLISH_GRACE_SECONDS = 1800
 GIT_COMMIT = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 ARCHIVE_WATERMARK = re.compile(r"[0-9a-f]{64}")
 
@@ -195,11 +199,20 @@ def _publish_history(root: Path) -> None:
         github_auth=github, auth_token=GIT_TARGET_TOKEN, auth_username=GIT_TARGET_USERNAME)
 
 
-def run_normattiva_snapshot(root_path: str, download_cache: Path) -> None:
+def run_normattiva_snapshot(
+    root_path: str,
+    download_cache: Path,
+    *,
+    deadline_monotonic: float | None = None,
+) -> None:
     """Run one complete snapshot for the configured publish target."""
+    if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+        raise SnapshotDeadlineReached("startup")
     history = _truthy_env("NORMATTIVA_HISTORY")
     history_root = download_cache / "history"
     options: dict = {}
+    if deadline_monotonic is not None:
+        options["deadline_monotonic"] = deadline_monotonic
     validated = history_root / "snapshot.json"
     if history:
         from .history_sync import sync_history
@@ -208,9 +221,19 @@ def run_normattiva_snapshot(root_path: str, download_cache: Path) -> None:
         selected = set(_csv_env("HISTORY_COLLECTIONS"))
         if selected and PUBLISH_TARGET != "local":
             raise QualityGateError("Filtered history requires PUBLISH_TARGET=local")
-        report = sync_history(history_root, datetime.now(ROME).date(), selected=selected)
+        if deadline_monotonic is not None:
+            report = sync_history(
+                history_root,
+                datetime.now(ROME).date(),
+                selected=selected,
+                deadline_monotonic=deadline_monotonic,
+            )
+        else:
+            report = sync_history(history_root, datetime.now(ROME).date(), selected=selected)
         if PUBLISH_TARGET == "local":
             return
+        if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+            raise SnapshotDeadlineReached("history")
         options["history_report"] = report
         from .config import GIT_TARGET_BRANCH, GIT_TARGET_URL, TARGET_REPO_NAME
 
@@ -228,9 +251,14 @@ def run_normattiva_snapshot(root_path: str, download_cache: Path) -> None:
         gh = github_client()
         verify_github_session(gh)
     if repo_id := os.getenv("HF_DATASET_REPO", "").strip():
+        on_success = (
+            partial(_publish_snapshot_to_hf, repo_id=repo_id, deadline_monotonic=deadline_monotonic)
+            if deadline_monotonic is not None
+            else partial(_publish_snapshot_to_hf, repo_id=repo_id)
+        )
         publish_normattiva_snapshot(
             root_path, gh, download_cache=download_cache,
-            on_success=partial(_publish_snapshot_to_hf, repo_id=repo_id), **options,
+            on_success=on_success, **options,
         )
     else:
         publish_normattiva_snapshot(root_path, gh, download_cache=download_cache, **options)
@@ -267,15 +295,37 @@ def _remove_hf_stage(stage: Path) -> None:
         logger.warning("Cannot remove Hugging Face staging files (%s)", type(exc).__name__)
 
 
-def _run_hf_publish(stage: Path, repo_id: str, snapshot: Path | None = None) -> None:
+def _hf_timeout_for_deadline(deadline_monotonic: float | None) -> int | None:
+    configured = _seconds("HF_UPLOAD_TIMEOUT_SECONDS", "3600")
+    if deadline_monotonic is None:
+        return configured
+    now = time.monotonic()
+    if now >= deadline_monotonic:
+        return None
+    hard_cap = max(60, int((deadline_monotonic + HF_PUBLISH_GRACE_SECONDS) - now))
+    return min(configured, hard_cap)
+
+
+def _run_hf_publish(
+    stage: Path,
+    repo_id: str,
+    snapshot: Path | None = None,
+    *,
+    timeout_seconds: int | None = None,
+) -> None:
     source = ["--reuse-stage"] if snapshot is None else ["--normattiva", str(snapshot)]
+    timeout = (
+        _seconds("HF_UPLOAD_TIMEOUT_SECONDS", "3600")
+        if timeout_seconds is None
+        else timeout_seconds
+    )
     # Keep Arrow and Hub upload threads out of the process that forks snapshot workers.
     subprocess.run(
         [sys.executable, "-m", "italia_corpus", "publish-hf",
          str(stage), *source, f"--repo-id={repo_id}"],
         env=os.environ | {"HF_TOKEN": _hf_publish_token()},
         check=True,
-        timeout=_seconds("HF_UPLOAD_TIMEOUT_SECONDS", "3600"),
+        timeout=timeout,
     )
 
 
@@ -298,16 +348,28 @@ def _fetch_hf_snapshot(destination: Path, commit: str) -> None:
 
 
 def _attempt_hf_publication(
-    path: Path, publication: HfPublication, work_root: Path, snapshot: Path | None = None,
+    path: Path,
+    publication: HfPublication,
+    work_root: Path,
+    snapshot: Path | None = None,
+    *,
+    deadline_monotonic: float | None = None,
 ) -> None:
     commit = publication.pending_commit
     assert commit is not None
+    timeout_seconds = _hf_timeout_for_deadline(deadline_monotonic)
+    if timeout_seconds is None:
+        logger.info(
+            "Deferring Normattiva Hugging Face publication of %s until next daytime slot.",
+            commit[:12],
+        )
+        return
     stage = _hf_stage(path, commit)
     try:
         reuse_stage = stage.exists()
         if reuse_stage:
             try:
-                _run_hf_publish(stage, publication.repo_id)
+                _run_hf_publish(stage, publication.repo_id, timeout_seconds=timeout_seconds)
             except subprocess.CalledProcessError as exc:
                 if exc.returncode != INVALID_STAGE_EXIT_CODE:
                     raise
@@ -315,12 +377,16 @@ def _attempt_hf_publication(
         if not reuse_stage:
             _remove_hf_stage(stage)
             if snapshot is not None:
-                _run_hf_publish(stage, publication.repo_id, snapshot)
+                _run_hf_publish(
+                    stage, publication.repo_id, snapshot, timeout_seconds=timeout_seconds
+                )
             else:
                 with TemporaryDirectory(prefix="hf-snapshot-", dir=work_root) as temporary:
                     source = Path(temporary)
                     _fetch_hf_snapshot(source, commit)
-                    _run_hf_publish(stage, publication.repo_id, source)
+                    _run_hf_publish(
+                        stage, publication.repo_id, source, timeout_seconds=timeout_seconds
+                    )
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
         if not stage.exists():
             _remove_hf_stage(stage)
@@ -344,13 +410,24 @@ def _attempt_hf_publication(
         _remove_hf_stage(stage)
 
 
-def _publish_snapshot_to_hf(snapshot: Path, *, repo_id: str) -> None:
+def _publish_snapshot_to_hf(
+    snapshot: Path,
+    *,
+    repo_id: str,
+    deadline_monotonic: float | None = None,
+) -> None:
     try:
         checkout = snapshot.parent / "repo"
         if not (checkout / ".git").exists():
+            timeout_seconds = _hf_timeout_for_deadline(deadline_monotonic)
+            if timeout_seconds is None:
+                logger.info("Skipping Normattiva Hugging Face publication after daily cutoff.")
+                return
             # Callers without a Git checkout have no revision to recover on restart.
             with TemporaryDirectory(prefix="hf-snapshot-", dir=snapshot.parent) as temporary:
-                _run_hf_publish(Path(temporary) / "stage", repo_id, snapshot)
+                _run_hf_publish(
+                    Path(temporary) / "stage", repo_id, snapshot, timeout_seconds=timeout_seconds
+                )
             return
         commit = git(["rev-parse", "HEAD"], str(checkout)).stdout.strip()
         if not GIT_COMMIT.fullmatch(commit):
@@ -369,12 +446,19 @@ def _publish_snapshot_to_hf(snapshot: Path, *, repo_id: str) -> None:
         write_runner_state(path, asdict(publication))
         if previous_pending is not None and previous_pending != commit:
             _remove_hf_stage(_hf_stage(path, previous_pending))
-        _attempt_hf_publication(path, publication, snapshot.parent, snapshot)
+        _attempt_hf_publication(
+            path, publication, snapshot.parent, snapshot, deadline_monotonic=deadline_monotonic
+        )
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
         logger.warning("Hugging Face publication failed (%s)", type(exc).__name__)
 
 
-def _retry_hf_publication(work_root: Path, heartbeat: Path) -> None:
+def _retry_hf_publication(
+    work_root: Path,
+    heartbeat: Path,
+    *,
+    deadline_monotonic: float | None = None,
+) -> None:
     if repo_id := os.getenv("HF_DATASET_REPO", "").strip():
         path = heartbeat.with_name(".hf-state.json")
         publication = _read_hf_publication(path, repo_id)
@@ -387,16 +471,31 @@ def _retry_hf_publication(work_root: Path, heartbeat: Path) -> None:
                 publication.pending_commit
                 and publication.pending_commit != publication.published_commit
             ):
-                _attempt_hf_publication(path, publication, work_root)
+                _attempt_hf_publication(
+                    path, publication, work_root, deadline_monotonic=deadline_monotonic
+                )
         except (OSError, ValueError) as exc:
             logger.warning("Cannot update Hugging Face publication state (%s)", type(exc).__name__)
 
 
-def _snapshot_attempt(root_path: str, download_cache: Path, heartbeat: Path) -> None:
+def _snapshot_attempt(
+    root_path: str,
+    download_cache: Path,
+    heartbeat: Path,
+    *,
+    deadline_monotonic: float | None = None,
+) -> None:
     state = state_path(heartbeat)
     _touch_heartbeat(heartbeat)
     try:
-        run_normattiva_snapshot(root_path, download_cache)
+        if deadline_monotonic is not None:
+            run_normattiva_snapshot(
+                root_path, download_cache, deadline_monotonic=deadline_monotonic
+            )
+        else:
+            run_normattiva_snapshot(root_path, download_cache)
+    except SnapshotDeadlineReached:
+        raise
     except Exception as exc:
         details: dict[str, object] = {"exception": type(exc).__name__}
         try:
@@ -452,6 +551,7 @@ def run_normattiva_loop(root_path: str, download_cache: Path) -> None:
     )
     retry_delay = _seconds("RETRY_DELAY_SECONDS", str(DEFAULT_RETRY_DELAY_SECONDS))
     run_at = os.getenv("RUN_AT", "09:00").strip()
+    stop_at = os.getenv("NORMATTIVA_STOP_AT", "").strip()
     raw_days = os.getenv("RUN_DAYS", "mon,wed,thu").strip()
     days = _run_days(raw_days) if raw_days else None
     if days and not run_at:
@@ -459,6 +559,8 @@ def run_normattiva_loop(root_path: str, download_cache: Path) -> None:
     if run_at:
         # Fail fast on a malformed anchor before the first cycle starts.
         _seconds_until(run_at, days=days)
+    if stop_at:
+        _parse_hhmm("NORMATTIVA_STOP_AT", stop_at)
     last_full_run = Path(os.getenv("LAST_FULL_RUN_FILE", DEFAULT_LAST_FULL_RUN_FILE))
     heartbeat = heartbeat_path()
     Path(root_path).mkdir(parents=True, exist_ok=True)
@@ -482,12 +584,17 @@ def run_normattiva_loop(root_path: str, download_cache: Path) -> None:
         wait(delay)
 
     history = _truthy_env("NORMATTIVA_HISTORY")
-    if run_at and (not history or (download_cache / "history/state.json").exists()):
+    if run_at and (
+        not history
+        or (download_cache / "history/state.json").exists()
+        or (stop_at and time.monotonic() >= (_deadline_monotonic(stop_at, "NORMATTIVA_STOP_AT") or 0.0))
+    ):
         wait_for_next_check()
     while True:
         _touch_heartbeat(heartbeat)
+        deadline = _deadline_monotonic(stop_at, "NORMATTIVA_STOP_AT")
         if PUBLISH_TARGET != "local":
-            _retry_hf_publication(Path(root_path), heartbeat)
+            _retry_hf_publication(Path(root_path), heartbeat, deadline_monotonic=deadline)
         _touch_heartbeat(heartbeat)
         last = _read_last_full_run(last_full_run)
         fresh_window = last > 0 and int(time.time()) - last < full_run_interval
@@ -495,10 +602,26 @@ def run_normattiva_loop(root_path: str, download_cache: Path) -> None:
             wait_for_next_check()
             continue
         try:
-            _snapshot_attempt(root_path, download_cache, heartbeat)
+            _snapshot_attempt(
+                root_path, download_cache, heartbeat, deadline_monotonic=deadline
+            )
+        except SnapshotDeadlineReached as exc:
+            logger.info(
+                "Normattiva snapshot paused at daily cutoff (%s) during phase=%s "
+                "(%d/%d collections, %d checkpoints saved); waiting for next scheduled slot.",
+                stop_at,
+                exc.phase,
+                exc.completed_collections,
+                exc.total_collections,
+                exc.saved_checkpoints,
+            )
+            wait_for_next_check()
+            continue
         except Exception as exc:
             logger.error("Snapshot failed: %s", exc)
-            if run_at and not history:
+            if (run_at and not history) or (
+                deadline is not None and time.monotonic() + retry_delay >= deadline
+            ):
                 logger.warning("Retrying at the next scheduled check with the persisted cache.")
                 wait_for_next_check()
             else:
@@ -526,6 +649,38 @@ def _year_env(name: str, default: int, *, minimum: int) -> int:
     if not (raw.isascii() and raw.isdigit()) or int(raw) < minimum:
         raise SystemExit(f"{name} must be an integer >= {minimum}, got {raw!r}")
     return int(raw)
+
+
+def _int_env(name: str, default: int, *, minimum: int, maximum: int) -> int:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    if not (raw.isascii() and raw.isdigit()) or not (minimum <= int(raw) <= maximum):
+        raise SystemExit(f"{name} must be an integer between {minimum} and {maximum}, got {raw!r}")
+    return int(raw)
+
+
+def _parse_hhmm(name: str, value: str) -> tuple[int, int]:
+    parts = value.strip().split(":")
+    if len(parts) != 2 or not all(p.isascii() and p.isdigit() and len(p) == 2 for p in parts):
+        raise SystemExit(f"{name} must be HH:MM (24h), got {value!r}")
+    hour, minute = int(parts[0]), int(parts[1])
+    if hour > 23 or minute > 59:
+        raise SystemExit(f"{name} must be HH:MM (24h), got {value!r}")
+    return hour, minute
+
+
+def _deadline_monotonic(stop_at: str, name: str) -> float | None:
+    if not stop_at:
+        return None
+    hour, minute = _parse_hhmm(name, stop_at)
+    now_wall = time.time()
+    now_mono = time.monotonic()
+    target = datetime.fromtimestamp(now_wall).replace(
+        hour=hour, minute=minute, second=0, microsecond=0,
+    )
+    remaining = time.mktime(target.timetuple()) - now_wall
+    return now_mono + remaining
 
 
 def _archive_hf_watermark(archive_dir: Path, config_name: str) -> str | None:
@@ -598,6 +753,7 @@ def _run_archive_hf_publish(
     source_flag: str | None = None,
     archive_dir: Path | None = None,
     normattiva_reference: Path | None = None,
+    timeout_seconds: int | None = None,
 ) -> None:
     if source_flag is None or archive_dir is None:
         source_args = ["--reuse-stage"]
@@ -605,6 +761,11 @@ def _run_archive_hf_publish(
         source_args = [source_flag, str(archive_dir)]
         if normattiva_reference is not None:
             source_args.extend(["--normattiva-reference", str(normattiva_reference)])
+    timeout = (
+        _seconds("HF_UPLOAD_TIMEOUT_SECONDS", "3600")
+        if timeout_seconds is None
+        else timeout_seconds
+    )
     subprocess.run(
         [
             sys.executable, "-m", "italia_corpus", "publish-hf",
@@ -612,7 +773,7 @@ def _run_archive_hf_publish(
         ],
         env=os.environ | {"HF_TOKEN": _hf_publish_token()},
         check=True,
-        timeout=_seconds("HF_UPLOAD_TIMEOUT_SECONDS", "3600"),
+        timeout=timeout,
     )
 
 
@@ -624,15 +785,24 @@ def _attempt_archive_hf_publication(
     config_name: str,
     *,
     normattiva_reference: Path | None = None,
+    deadline_monotonic: float | None = None,
 ) -> None:
     watermark = publication.pending_watermark
     assert watermark is not None
+    timeout_seconds = _hf_timeout_for_deadline(deadline_monotonic)
+    if timeout_seconds is None:
+        logger.info(
+            "Deferring %s Hugging Face publication (%s) until next daytime slot.",
+            config_name,
+            watermark[:12],
+        )
+        return
     stage = _hf_stage(path, watermark)
     try:
         reuse_stage = stage.exists()
         if reuse_stage:
             try:
-                _run_archive_hf_publish(stage, publication.repo_id)
+                _run_archive_hf_publish(stage, publication.repo_id, timeout_seconds=timeout_seconds)
             except subprocess.CalledProcessError as exc:
                 if exc.returncode != INVALID_STAGE_EXIT_CODE:
                     raise
@@ -645,6 +815,7 @@ def _attempt_archive_hf_publication(
                 source_flag=source_flag,
                 archive_dir=archive_dir,
                 normattiva_reference=normattiva_reference,
+                timeout_seconds=timeout_seconds,
             )
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
         if not stage.exists():
@@ -697,6 +868,7 @@ def _publish_archive_to_hf(
     config_name: str,
     source_flag: str,
     normattiva_reference: Path | None = None,
+    deadline_monotonic: float | None = None,
 ) -> None:
     if not repo_id:
         return
@@ -721,6 +893,7 @@ def _publish_archive_to_hf(
         _attempt_archive_hf_publication(
             path, publication, archive_dir, source_flag, config_name,
             normattiva_reference=normattiva_reference,
+            deadline_monotonic=deadline_monotonic,
         )
     except (OSError, sqlite3.Error, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
         logger.warning("Archive Hugging Face publication failed (%s)", type(exc).__name__)
@@ -734,6 +907,7 @@ def _retry_archive_hf_publication(
     config_name: str,
     source_flag: str,
     normattiva_reference: Path | None = None,
+    deadline_monotonic: float | None = None,
 ) -> None:
     if not repo_id:
         return
@@ -751,6 +925,7 @@ def _retry_archive_hf_publication(
             _attempt_archive_hf_publication(
                 path, publication, archive_dir, source_flag, config_name,
                 normattiva_reference=normattiva_reference,
+                deadline_monotonic=deadline_monotonic,
             )
     except (OSError, ValueError) as exc:
         logger.warning("Cannot update archive Hugging Face state (%s)", type(exc).__name__)
@@ -775,6 +950,8 @@ def run_gazzetta_archive_loop(
     max_downloads: int | None = None,
     verify: bool = False,
     pdf_workers: int = 2,
+    text_workers: int = DEFAULT_TEXT_WORKERS,
+    normattiva_reference: Path | None = None,
     ipv4_only: bool = False,
 ) -> None:
     """Continuously backfill and incrementally update the local Gazzetta Ufficiale archive."""
@@ -790,13 +967,17 @@ def run_gazzetta_archive_loop(
         "GAZZETTA_RETRY_DELAY_SECONDS", str(DEFAULT_GAZZETTA_RETRY_DELAY_SECONDS)
     )
     effective_since_year = _year_env("GAZZETTA_SINCE_YEAR", since_year, minimum=1861)
+    effective_text_workers = _int_env("GAZZETTA_TEXT_WORKERS", text_workers, minimum=1, maximum=MAX_TEXT_WORKERS)
     run_at = os.getenv("GAZZETTA_RUN_AT", "").strip()
+    stop_at = os.getenv("GAZZETTA_STOP_AT", "").strip()
     raw_days = os.getenv("GAZZETTA_RUN_DAYS", "").strip()
     days = _run_days(raw_days) if raw_days else None
     if days and not run_at:
         raise SystemExit("GAZZETTA_RUN_DAYS requires GAZZETTA_RUN_AT")
     if run_at:
         _seconds_until(run_at, days=days)
+    if stop_at:
+        _parse_hhmm("GAZZETTA_STOP_AT", stop_at)
 
     effective_kinds = kinds
     if env_kinds := _csv_env("GAZZETTA_KINDS"):
@@ -849,13 +1030,16 @@ def run_gazzetta_archive_loop(
         wait_for_next_check()
     while True:
         _touch_heartbeat(heartbeat)
+        effective_ref = normattiva_reference or _normattiva_reference_path()
+        deadline = _deadline_monotonic(stop_at, "GAZZETTA_STOP_AT")
         _retry_archive_hf_publication(
             destination,
             heartbeat,
             repo_id=hf_repo_id,
             config_name="gazzetta",
             source_flag="--gazzetta",
-            normattiva_reference=_normattiva_reference_path(),
+            normattiva_reference=effective_ref,
+            deadline_monotonic=deadline,
         )
         _touch_heartbeat(heartbeat)
         try:
@@ -868,6 +1052,9 @@ def run_gazzetta_archive_loop(
                 max_downloads=max_downloads,
                 verify=verify,
                 pdf_workers=pdf_workers,
+                text_workers=effective_text_workers,
+                normattiva_reference=effective_ref,
+                deadline_monotonic=deadline,
                 on_progress=lambda: _touch_heartbeat(heartbeat),
             )
         except Exception as exc:
@@ -880,23 +1067,45 @@ def run_gazzetta_archive_loop(
                 type(exc).__name__,
                 details={"exception": type(exc).__name__, "consecutive_failures": count},
             )
-            logger.warning("Retrying Gazzetta archive in %ds.", retry_delay)
-            wait(retry_delay)
+            if deadline is not None and time.monotonic() + retry_delay >= deadline:
+                logger.info(
+                    "Gazzetta daily window ended (%s); sleeping until next scheduled slot.",
+                    stop_at,
+                )
+                wait_for_next_check()
+            else:
+                logger.warning("Retrying Gazzetta archive in %ds.", retry_delay)
+                wait(retry_delay)
             continue
 
         _touch_heartbeat(heartbeat)
         downloaded = int(result.get("downloaded_this_run", 0) or 0)
-        if result.get("bounded_or_interrupted"):
+        stopped_by_deadline = bool(result.get("stopped_by_deadline"))
+        if stopped_by_deadline or result.get("bounded_or_interrupted"):
+            window_ended = stopped_by_deadline or (
+                deadline is not None and time.monotonic() >= deadline
+            )
             if downloaded > 0:
                 reset_failures()
-            else:
+            elif not window_ended:
                 record_failure()
-            logger.warning(
-                "Gazzetta archive paused after %d downloads; resuming in %ds.",
-                downloaded,
-                retry_delay,
-            )
-            wait(retry_delay)
+            if stopped_by_deadline or (
+                deadline is not None and time.monotonic() + retry_delay >= deadline
+            ):
+                logger.info(
+                    "Gazzetta archive paused at daily cutoff (%s) after %d downloads; "
+                    "waiting for next scheduled slot.",
+                    stop_at,
+                    downloaded,
+                )
+                wait_for_next_check()
+            else:
+                logger.warning(
+                    "Gazzetta archive paused after %d downloads; resuming in %ds.",
+                    downloaded,
+                    retry_delay,
+                )
+                wait(retry_delay)
             continue
 
         reset_failures()
@@ -906,7 +1115,8 @@ def run_gazzetta_archive_loop(
             repo_id=hf_repo_id,
             config_name="gazzetta",
             source_flag="--gazzetta",
-            normattiva_reference=_normattiva_reference_path(),
+            normattiva_reference=effective_ref,
+            deadline_monotonic=deadline,
         )
         logger.info("Gazzetta archive cycle complete (%d new downloads).", downloaded)
         wait_for_next_check()
@@ -918,7 +1128,8 @@ def run_eurlex_archive_loop(
     *,
     since_year: int = 1952,
     until_year: int | None = None,
-    doc_types: tuple[str, ...] = ("R", "L", "D"),
+    doc_types: tuple[str, ...] = ("R", "L"),
+    workers: int = 10,
     max_downloads: int | None = None,
     verify: bool = False,
 ) -> None:
@@ -935,13 +1146,17 @@ def run_eurlex_archive_loop(
         "EURLEX_RETRY_DELAY_SECONDS", str(DEFAULT_EURLEX_RETRY_DELAY_SECONDS)
     )
     effective_since_year = _year_env("EURLEX_SINCE_YEAR", since_year, minimum=eurlex_archive.MIN_YEAR)
+    effective_workers = _int_env("EURLEX_WORKERS", workers, minimum=1, maximum=16)
     run_at = os.getenv("EURLEX_RUN_AT", "").strip()
+    stop_at = os.getenv("EURLEX_STOP_AT", "").strip()
     raw_days = os.getenv("EURLEX_RUN_DAYS", "").strip()
     days = _run_days(raw_days) if raw_days else None
     if days and not run_at:
         raise SystemExit("EURLEX_RUN_DAYS requires EURLEX_RUN_AT")
     if run_at:
         _seconds_until(run_at, days=days)
+    if stop_at:
+        _parse_hhmm("EURLEX_STOP_AT", stop_at)
 
     effective_types = doc_types
     if env_types := _csv_env("EURLEX_TYPES"):
@@ -987,12 +1202,14 @@ def run_eurlex_archive_loop(
         wait_for_next_check()
     while True:
         _touch_heartbeat(heartbeat)
+        deadline = _deadline_monotonic(stop_at, "EURLEX_STOP_AT")
         _retry_archive_hf_publication(
             destination,
             heartbeat,
             repo_id=hf_repo_id,
             config_name="eurlex",
             source_flag="--eurlex",
+            deadline_monotonic=deadline,
         )
         _touch_heartbeat(heartbeat)
         try:
@@ -1001,8 +1218,10 @@ def run_eurlex_archive_loop(
                 since_year=effective_since_year,
                 until_year=until_year,
                 doc_types=effective_types,
+                workers=effective_workers,
                 max_downloads=max_downloads,
                 verify=verify,
+                deadline_monotonic=deadline,
                 on_progress=lambda: _touch_heartbeat(heartbeat),
             )
         except Exception as exc:
@@ -1015,23 +1234,45 @@ def run_eurlex_archive_loop(
                 type(exc).__name__,
                 details={"exception": type(exc).__name__, "consecutive_failures": count},
             )
-            logger.warning("Retrying EUR-Lex archive in %ds.", retry_delay)
-            wait(retry_delay)
+            if deadline is not None and time.monotonic() + retry_delay >= deadline:
+                logger.info(
+                    "EUR-Lex daily window ended (%s); sleeping until next scheduled slot.",
+                    stop_at,
+                )
+                wait_for_next_check()
+            else:
+                logger.warning("Retrying EUR-Lex archive in %ds.", retry_delay)
+                wait(retry_delay)
             continue
 
         _touch_heartbeat(heartbeat)
         downloaded = int(result.get("downloaded_this_run", 0) or 0)
-        if result.get("bounded_or_interrupted"):
+        stopped_by_deadline = bool(result.get("stopped_by_deadline"))
+        if stopped_by_deadline or result.get("bounded_or_interrupted"):
+            window_ended = stopped_by_deadline or (
+                deadline is not None and time.monotonic() >= deadline
+            )
             if downloaded > 0:
                 reset_failures()
-            else:
+            elif not window_ended:
                 record_failure()
-            logger.warning(
-                "EUR-Lex archive paused after %d downloads; resuming in %ds.",
-                downloaded,
-                retry_delay,
-            )
-            wait(retry_delay)
+            if stopped_by_deadline or (
+                deadline is not None and time.monotonic() + retry_delay >= deadline
+            ):
+                logger.info(
+                    "EUR-Lex archive paused at daily cutoff (%s) after %d downloads; "
+                    "waiting for next scheduled slot.",
+                    stop_at,
+                    downloaded,
+                )
+                wait_for_next_check()
+            else:
+                logger.warning(
+                    "EUR-Lex archive paused after %d downloads; resuming in %ds.",
+                    downloaded,
+                    retry_delay,
+                )
+                wait(retry_delay)
             continue
 
         reset_failures()
@@ -1041,6 +1282,7 @@ def run_eurlex_archive_loop(
             repo_id=hf_repo_id,
             config_name="eurlex",
             source_flag="--eurlex",
+            deadline_monotonic=deadline,
         )
         logger.info("EUR-Lex archive cycle complete (%d new downloads).", downloaded)
         wait_for_next_check()

@@ -165,3 +165,147 @@ def test_collect_batches_checkpoints_and_flushes_completed_acts_on_interrupt(tmp
     assert set(json.loads((tmp_path / "inventory.json").read_text())["acts"]) == {
         official_url(act) for act in acts[:-1]
     }
+
+
+def test_fast_full_act_stampa_parses_header_paired_notes_and_graphical_marker(tmp_path, monkeypatch):
+    collector = Collector(tmp_path, cache_http=False, fast_full_act=True)
+    calls = []
+    stampa_html = (
+        '<div id="testa_atto_preview">'
+        '<p class="grassetto"><h1 class="consultazione">MINISTERO DELL\'INTERNO</h1>'
+        'LEGGE 27 novembre 2026, n. 228&nbsp;</p>'
+        '<pre>Misure di prova. (26G00246)</pre>'
+        '<span class="riferimento">(GU n.286 del 9-12-2026)</span>'
+        '</div>'
+        '<div class="wrapper_pre">'
+        '<PRE>                               Art. 1\nTesto primo articolo.</PRE>'
+        '<PRE>Note all\'art. 1:\nNota esplicativa.</PRE>'
+        '<PRE>                               Art. 2-bis\nTesto secondo articolo.\n'
+        '<span>Parte di provvedimento in formato grafico</span></PRE>'
+        '<PRE></PRE>'
+        '</div>'
+    ).encode("utf-8")
+
+    def fake_request(url, *, data=None, refresh=False, deadline_monotonic=None):
+        calls.append((url, data))
+        return stampa_html
+
+    monkeypatch.setattr(collector, "request", fake_request)
+    url = "/atto/serie_generale/caricaDettaglioAtto/originario?atto.dataPubblicazioneGazzetta=2026-12-09&atto.codiceRedazionale=26G00246"
+    source = collector.acquire_act(url, "sg")
+
+    assert len(calls) == 1
+    assert calls[0][0] == f"{gazzetta.BASE}/atto/stampa/serie_generale/originario"
+    assert calls[0][1]["noteSelected"] == "1"
+    assert calls[0][1]["codiceRedazionale"] == "26G00246"
+    assert source["type"] == "LEGGE"
+    assert source["date"] == "2026-11-27"
+    assert source["number"] == "228"
+    assert source["title"] == "Misure di prova. (26G00246)"
+    assert source["articles"] == 2
+    assert source["text_complete"] is False
+    assert not (tmp_path / "http").exists()
+    xml_path = tmp_path / source["path"]
+    xml_text = xml_path.read_text(encoding="utf-8")
+    assert "Nota esplicativa." in xml_text
+    assert 'eId="art_2-bis"' in xml_text
+    fm = extract_frontmatter(parse_akn_xml(xml_text), "O")
+    assert fm.tipo == "LEGGE" and fm.numero == "228" and fm.data == "2026-11-27"
+    assert fm.data_pubblicazione == "2026-12-09" and fm.fonte == "Gazzetta Ufficiale"
+    assert hashlib.sha256(xml_path.read_bytes()).hexdigest() == source["xml_sha256"]
+
+
+def test_fast_full_act_corte_costituzionale_uses_vedi_menu_html(tmp_path, monkeypatch):
+    collector = Collector(tmp_path, cache_http=False, fast_full_act=True)
+    calls = []
+    menu_html = (
+        '<div id="testa_atto_preview" style="padding:2em;">'
+        '<p class="grassetto">N. 154 ORDINANZA 8 - 20 luglio 2020</p>'
+        '<pre>Giudizio di prova.</pre>'
+        '<span class="riferimento">(GU n.30 del 22-7-2020 )</span>'
+        '</div>'
+        '<div class="wrapper_pre">'
+        '<PRE>Composizione del collegio.</PRE>'
+        '<PRE>Motivazione della Corte.</PRE>'
+        '<PRE>PER QUESTI MOTIVI</PRE>'
+        '</div>'
+    ).encode("utf-8")
+
+    def fake_request(url, *, data=None, refresh=False, deadline_monotonic=None):
+        calls.append((url, data))
+        return menu_html
+
+    monkeypatch.setattr(collector, "request", fake_request)
+    url = "/atto/corte_costituzionale/caricaDettaglioAtto/originario?atto.dataPubblicazioneGazzetta=2020-07-22&atto.codiceRedazionale=T-200154"
+    source = collector.acquire_act(url, "s1")
+
+    assert len(calls) == 1
+    assert "/atto/vediMenuHTML?" in calls[0][0] and calls[0][1] is None
+    assert source["type"] == "ORDINANZA"
+    assert source["number"] == "154"
+    assert source["date"] == "2020-07-20"
+    assert source["articles"] == 3
+    assert source["text_complete"] is True
+
+
+def test_fast_full_act_falls_back_on_date_mismatch_or_http_500(tmp_path, monkeypatch):
+    import requests as req
+
+    collector = Collector(tmp_path, cache_http=False, fast_full_act=True)
+    mismatched = (
+        '<div id="testa_atto_preview">'
+        '<p class="grassetto">DECRETO 10 ottobre 2026</p>'
+        '<pre>Titolo sbagliato</pre>'
+        '<span class="riferimento">(GU n.1 del 1-1-2020)</span>'
+        '</div><div class="wrapper_pre"><PRE>Testo.</PRE></div>'
+    ).encode("utf-8")
+    seen = []
+
+    def fake_request(url, *, data=None, refresh=False, deadline_monotonic=None):
+        seen.append((url, data is not None))
+        if "/atto/stampa/" in url:
+            if len(seen) == 1:
+                return mismatched
+            resp = req.Response()
+            resp.status_code = 500
+            raise req.HTTPError("server error", response=resp)
+        if "caricaAlbero" in url:
+            return TREE.encode()
+        if "caricaArticolo?" in url:
+            return b"<pre>Art. 1\nTesto di fallback.</pre>"
+        return ACT.encode()
+
+    monkeypatch.setattr(collector, "request", fake_request)
+    source1 = collector.acquire_act("/eli/id/2026/10/22/26A00001/sg", "sg")
+    assert source1["identity_source"] == "ELI"
+    assert seen[0][1] is True and len(seen) == 4
+
+    seen.clear()
+    # Second call triggers HTTP 500 on stampa -> clean fallback.
+    seen.append(("marker", False))
+    source2 = collector.acquire_act("/eli/id/2026/10/22/26A00001/sg", "sg")
+    assert source2["identity_source"] == "ELI"
+
+
+def test_acquire_act_checks_deadline_between_fallback_articles(tmp_path, monkeypatch):
+    collector = Collector(tmp_path, cache_http=False, fast_full_act=False)
+    tree_two = (
+        '<a href="/atto/serie_generale/caricaArticolo?art.idArticolo=1">1</a>'
+        '<a href="/atto/serie_generale/caricaArticolo?art.idArticolo=2">2</a>'
+    ).encode()
+    clock = [0.0]
+    monkeypatch.setattr(gazzetta.time, "monotonic", lambda: clock[0])
+
+    def fake_request(url, *, data=None, refresh=False, deadline_monotonic=None):
+        if "caricaAlbero" in url:
+            return tree_two
+        if "idArticolo=1" in url:
+            clock[0] = 10.0  # Exhaust deadline after article 1.
+            return b"<pre>Art. 1</pre>"
+        if "idArticolo=2" in url:
+            pytest.fail("article 2 should not be fetched after deadline")
+        return ACT.encode()
+
+    monkeypatch.setattr(collector, "request", fake_request)
+    with pytest.raises(gazzetta.DeadlineReached):
+        collector.acquire_act("/eli/id/2026/10/22/26A00001/sg", "sg", deadline_monotonic=5.0)

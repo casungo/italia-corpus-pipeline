@@ -9,6 +9,8 @@ import re
 import sqlite3
 import subprocess
 import tempfile
+import time as time_mod
+import xml.etree.ElementTree as ET
 import zlib
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import closing
@@ -21,13 +23,19 @@ from zipfile import BadZipFile, ZipFile
 
 from .akn import body_to_markdown, extract_frontmatter, format_frontmatter, parse_akn_xml
 from .config import logger
-from .converter import _add_date_number_aliases, _source_xml_text, worker_mp_context
+from .converter import (
+    SnapshotDeadlineReached,
+    _add_date_number_aliases,
+    _source_xml_text,
+    worker_mp_context,
+)
 from .history_review import PENAL_MEMBER_SHA256, navigation_headings, review_penal
 from .law_history import ROME, _publication
 from .refs import RefContext
 from .snapshot import QualityGateError, safe_zip_members, sha256_file
 
 START = date(1970, 1, 1)
+TRUNCATED_XML_SIZE = 1024 * 1024
 MEMBER = re.compile(
     r"(\d{4}-\d{2}-\d{2})_([A-Z0-9]+)_(?:ORIGINALE|VIGENZA_(\d{4}-\d{2}-\d{2}))_V\d+\.xml"
 )
@@ -82,11 +90,47 @@ def _worker_archive(path: Path) -> ZipFile:
     return ZipFile(path)
 
 
-def _render(args: tuple[Path, str, dict[str, str] | None]) -> tuple:
-    path, name, identities = args
+def _recover_truncated_xml(
+    archive_key: str,
+    name: str,
+    version_date: str,
+    recovery_dir: Path,
+) -> bytes:
+    recovery_dir.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256(f"{archive_key}:{name}".encode()).hexdigest()
+    cached = recovery_dir / f"{digest}.xml"
+    if cached.is_file():
+        return cached.read_bytes()
+    import requests
+    from .normattiva_pipeline import _fetch_direct_akn
+
+    with requests.Session() as session:
+        fetched = _fetch_direct_akn(session, name, version_date)
+    parse_akn_xml(_source_xml_text(fetched))
+    tmp = cached.with_suffix(".partial")
+    tmp.write_bytes(fetched)
+    tmp.replace(cached)
+    return fetched
+
+
+def _render(
+    args: tuple[Path, str, dict[str, str] | None]
+    | tuple[Path, str, dict[str, str] | None, Path | None],
+) -> tuple:
+    if len(args) == 4:
+        path, name, identities, recovery_dir = args
+    else:
+        path, name, identities = args
+        recovery_dir = None
     publication, code, version = _identity(name)
     raw = _worker_archive(path).read(name)
-    root = parse_akn_xml(_source_xml_text(raw))
+    try:
+        root = parse_akn_xml(_source_xml_text(raw))
+    except (ET.ParseError, ValueError):
+        if len(raw) != TRUNCATED_XML_SIZE or recovery_dir is None:
+            raise
+        raw = _recover_truncated_xml(path.stem, name, version or publication, recovery_dir)
+        root = parse_akn_xml(_source_xml_text(raw))
     fm = extract_frontmatter(root, "V" if version else "O")
     published = _publication(fm.data_pubblicazione)
     if (
@@ -202,7 +246,13 @@ def index_archives(root: Path, db: sqlite3.Connection, workers: int) -> None:
 
 
 def _index_members(
-    db: sqlite3.Connection, pool: ProcessPoolExecutor, path: Path, identities: dict[str, str] | None
+    db: sqlite3.Connection,
+    pool: ProcessPoolExecutor,
+    path: Path,
+    identities: dict[str, str] | None,
+    *,
+    recovery_dir: Path | None = None,
+    deadline_monotonic: float | None = None,
 ) -> None:
     with ZipFile(path) as archive:
         names = _members(archive)
@@ -212,7 +262,10 @@ def _index_members(
 
     i = len(done)
     for batch in batched(todo, 64):
-        tasks = ((path, name, identities) for name in batch)
+        if deadline_monotonic is not None and time_mod.monotonic() >= deadline_monotonic:
+            db.commit()
+            raise SnapshotDeadlineReached("history_index")
+        tasks = ((path, name, identities, recovery_dir) for name in batch)
         for row in pool.map(_render, tasks, chunksize=2):
             i += 1
             _insert(db, row)

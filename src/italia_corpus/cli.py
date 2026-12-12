@@ -257,6 +257,11 @@ def build_parser() -> argparse.ArgumentParser:
     archive.add_argument("--sources", nargs="+", default=[])
     archive.add_argument("--max-downloads", type=int)
     archive.add_argument("--pdf-workers", type=int, choices=[1, 2, 4], default=2)
+    archive.add_argument("--text-workers", type=int)
+    archive.add_argument(
+        "--normattiva-reference", type=Path,
+        help="Normattiva snapshot used to skip acts already covered by Normattiva",
+    )
     archive.add_argument("--verify", action="store_true", help="check archived binary hashes and requeue missing or damaged files")
     archive.add_argument("--loop", action="store_true", help="continuously backfill and re-check on schedule")
     archive.add_argument("--ipv4-only", action="store_true", help="disable IPv6 in this process for urllib3 connections")
@@ -268,7 +273,8 @@ def build_parser() -> argparse.ArgumentParser:
     eurlex.add_argument("destination", type=Path)
     eurlex.add_argument("--since-year", type=int, default=1952)
     eurlex.add_argument("--until-year", type=int)
-    eurlex.add_argument("--types", nargs="+", choices=["R", "L", "D"], default=["R", "L", "D"])
+    eurlex.add_argument("--types", nargs="+", choices=["R", "L", "D"], default=["R", "L"])
+    eurlex.add_argument("--workers", type=int, default=10)
     eurlex.add_argument("--max-downloads", type=int)
     eurlex.add_argument("--verify", action="store_true", help="check archived XML hashes and requeue damaged acts")
     eurlex.add_argument("--loop", action="store_true", help="continuously backfill and re-check on schedule")
@@ -360,6 +366,9 @@ def _gazzetta(args):
 
 
 def _gazzetta_archive(args):
+    from .gazzetta_archive import DEFAULT_TEXT_WORKERS, archive
+
+    text_workers = DEFAULT_TEXT_WORKERS if args.text_workers is None else args.text_workers
     if args.loop:
         from .runner import run_gazzetta_archive_loop
 
@@ -372,6 +381,8 @@ def _gazzetta_archive(args):
             max_downloads=args.max_downloads,
             verify=args.verify,
             pdf_workers=args.pdf_workers,
+            text_workers=text_workers,
+            normattiva_reference=args.normattiva_reference,
             ipv4_only=args.ipv4_only,
         )
         return 0
@@ -379,10 +390,12 @@ def _gazzetta_archive(args):
         from urllib3.util import connection
 
         connection.HAS_IPV6 = False
-    from .gazzetta_archive import archive
-    result = archive(args.destination, since_year=args.since_year, until_year=args.until_year,
-                     kinds=tuple(args.kinds), source_filter=tuple(args.sources), max_downloads=args.max_downloads,
-                     verify=args.verify, pdf_workers=args.pdf_workers)
+    result = archive(
+        args.destination, since_year=args.since_year, until_year=args.until_year,
+        kinds=tuple(args.kinds), source_filter=tuple(args.sources), max_downloads=args.max_downloads,
+        verify=args.verify, pdf_workers=args.pdf_workers, text_workers=text_workers,
+        normattiva_reference=args.normattiva_reference,
+    )
     _print(result, True)
     return 1 if any(row["status"] in {"failed", "partial"} for row in result["windows"]) else 0
 
@@ -396,6 +409,7 @@ def _eurlex_archive(args):
             since_year=args.since_year,
             until_year=args.until_year,
             doc_types=tuple(args.types),
+            workers=args.workers,
             max_downloads=args.max_downloads,
             verify=args.verify,
         )
@@ -407,6 +421,7 @@ def _eurlex_archive(args):
         since_year=args.since_year,
         until_year=args.until_year,
         doc_types=tuple(args.types),
+        workers=args.workers,
         max_downloads=args.max_downloads,
         verify=args.verify,
     )

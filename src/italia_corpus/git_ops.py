@@ -60,6 +60,82 @@ def _manifest_hashes(root: Path) -> dict[str, str]:
         return {}
 
 
+def _link_or_copy(source: Path, destination: Path) -> None:
+    """Hardlink when on the same filesystem, falling back to copy2."""
+    if destination.exists() or destination.is_symlink():
+        destination.unlink()
+    try:
+        os.link(source, destination)
+    except OSError:
+        shutil.copy2(source, destination)
+
+
+def _sync_dir(
+    source_dir: Path,
+    target_dir: Path,
+    rel_prefix: str,
+    before: dict[str, str],
+    after: dict[str, str],
+    dirty: set[str],
+) -> None:
+    source_entries: dict[str, os.DirEntry[str]] = {}
+    with os.scandir(source_dir) as it:
+        for entry in it:
+            source_entries[entry.name] = entry
+
+    target_entries: dict[str, os.DirEntry[str]] = {}
+    with os.scandir(target_dir) as it:
+        for entry in it:
+            target_entries[entry.name] = entry
+
+    # Remove stale files, symlinks, and subdirectories in target_dir.
+    for name, dst_entry in target_entries.items():
+        src_entry = source_entries.get(name)
+        dst_path = target_dir / name
+        if dst_entry.is_symlink():
+            dst_path.unlink()
+        elif dst_entry.is_dir(follow_symlinks=False):
+            if src_entry is None or not src_entry.is_dir(follow_symlinks=False):
+                shutil.rmtree(dst_path)
+        else:
+            if src_entry is None or not src_entry.is_file(follow_symlinks=False):
+                dst_path.unlink()
+
+    # Sync files and recurse into subdirectories.
+    for name in sorted(source_entries):
+        src_entry = source_entries[name]
+        src_path = source_dir / name
+        dst_path = target_dir / name
+        rel_name = f"{rel_prefix}/{name}"
+        if src_entry.is_dir(follow_symlinks=False):
+            existing_dst = target_entries.get(name)
+            if existing_dst is not None and not existing_dst.is_dir(follow_symlinks=False):
+                dst_path.unlink()
+            dst_path.mkdir(exist_ok=True)
+            _sync_dir(src_path, dst_path, rel_name, before, after, dirty)
+            continue
+        existing_dst = target_entries.get(name)
+        if (
+            existing_dst is not None
+            and not existing_dst.is_symlink()
+            and existing_dst.is_file(follow_symlinks=False)
+        ):
+            if rel_name in before and rel_name in after and rel_name not in dirty:
+                unchanged = before[rel_name] == after[rel_name]
+            else:
+                src_stat = src_entry.stat(follow_symlinks=False)
+                dst_stat = existing_dst.stat(follow_symlinks=False)
+                if src_stat.st_ino == dst_stat.st_ino and src_stat.st_dev == dst_stat.st_dev:
+                    unchanged = True
+                elif src_stat.st_size != dst_stat.st_size:
+                    unchanged = False
+                else:
+                    unchanged = sha256_file(src_path) == sha256_file(dst_path)
+            if unchanged:
+                continue
+        _link_or_copy(src_path, dst_path)
+
+
 def _sync_acts(snapshot: Path, clone: Path) -> None:
     source = snapshot / "atti"
     target = clone / "atti"
@@ -75,31 +151,7 @@ def _sync_acts(snapshot: Path, clone: Path) -> None:
     if before and after:
         status = git(["diff", "HEAD", "--name-only", "-z", "--", "atti/"], str(clone))
         dirty.update(status.stdout.split("\0"))
-
-    for directory, _, filenames in target.walk(top_down=False):
-        relative_dir = directory.relative_to(clone)
-        for name in filenames:
-            path = directory / name
-            if path.is_symlink() or not (snapshot / relative_dir / name).is_file():
-                path.unlink()
-        if directory != target and not (snapshot / relative_dir).is_dir():
-            directory.rmdir()
-
-    for path in sorted(source.rglob("*")):
-        relative = path.relative_to(snapshot)
-        destination = clone / relative
-        if path.is_dir():
-            destination.mkdir(exist_ok=True)
-            continue
-        if destination.is_file():
-            name = relative.as_posix()
-            if name in before and name in after and name not in dirty:
-                unchanged = before[name] == after[name]
-            else:
-                unchanged = sha256_file(path) == sha256_file(destination)
-            if unchanged:
-                continue
-        shutil.copy2(path, destination)
+    _sync_dir(source, target, "atti", before, after, dirty)
 
 
 def _only_markdown_link_changes(clone: Path) -> bool:
@@ -196,9 +248,11 @@ def stage_snapshot(
         if updated != text:
             readme.write_text(updated, encoding="utf-8")
     git(["add", "-A"], str(clone_dir))
-    status = git(["status", "--porcelain"], str(clone_dir), check=False)
-    if not status.stdout.strip():
+    diff_cached = git(["diff", "--cached", "--quiet", "HEAD", "--"], str(clone_dir), check=False)
+    if diff_cached.returncode == 0:
         return None
+    if diff_cached.returncode != 1:
+        raise RuntimeError(f"git diff --cached failed: {redact(diff_cached.stderr)}")
     if _only_markdown_link_changes(clone_dir):
         raise QualityGateError("refusing a snapshot made only of Markdown link-target changes")
     tag = f"snapshot-{date.today().isoformat()}"

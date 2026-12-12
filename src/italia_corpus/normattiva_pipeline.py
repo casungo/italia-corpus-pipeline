@@ -9,10 +9,11 @@ import os
 import re
 import shutil
 import tempfile
+import threading
 import time
-from collections.abc import Callable
-from concurrent.futures import ProcessPoolExecutor
-from contextlib import nullcontext
+from collections.abc import Callable, Iterator
+from concurrent.futures import Future, ProcessPoolExecutor, ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from zipfile import BadZipFile, ZipFile, ZipInfo
@@ -28,8 +29,9 @@ from .config import (
 )
 from .akn import AknFrontmatter
 from .converter import (
-    UPSTREAM_TRUNCATION_ERROR, Candidate, ConversionError, ConversionReport, discover_candidate,
-    discover_candidates, render_candidates, select_canonical, worker_mp_context,
+    UPSTREAM_TRUNCATION_ERROR, Candidate, ConversionError, ConversionReport,
+    SnapshotDeadlineReached, discover_candidate, discover_candidates, render_candidates,
+    select_canonical, worker_mp_context,
 )
 from .filename import collection_subdir_name, safe_repo_name
 from .git_ops import git, push_snapshot, rollback_snapshot, stage_snapshot
@@ -56,10 +58,16 @@ _MEMBER_ID = re.compile(r"^(\d{4}-\d{2}-\d{2})_([0-9A-Z]+)_")
 SMOKE_XML_PER_COLLECTION = 1_000
 CACHE_INVENTORY = "inventory.json"
 FINGERPRINTS_FILE = "fingerprints.json"
-DISCOVERY_CACHE_VERSION = 4
+DISCOVERY_CACHE_VERSION = 5
 MAX_RELEASE_ASSET_BYTES = 2 * 1024 * 1024 * 1024 - 1
 DISCOVERY_WORKERS = WORKER_PROCESSES
 _DISCOVERY_ARCHIVE: ZipFile | None = None
+_DISCOVERY_ARCHIVE_NAME: str | None = None
+_DISCOVERY_ARCHIVE_ROOT = Path()
+
+
+def _deadline_reached(deadline_monotonic: float | None) -> bool:
+    return deadline_monotonic is not None and time.monotonic() >= deadline_monotonic
 
 
 def _verify_zip(path: Path) -> tuple[str, int]:
@@ -96,21 +104,26 @@ def _write_cache_inventory(cache_root: Path, inventory: dict) -> None:
     temporary.replace(path)
 
 
+_CACHE_INVENTORY_LOCK = threading.Lock()
+DOWNLOAD_WORKERS = 4
+
+
 def _cache_zip(cache: Path, source: Path, params: dict, digest: str, members: int) -> None:
     cache.parent.mkdir(parents=True, exist_ok=True)
     source.replace(cache)
     cache.with_suffix(cache.suffix + ".sha256").write_text(
         f"{digest}  {cache.name}\n", encoding="ascii"
     )
-    inventory = _load_cache_inventory(cache.parent)
-    inventory["archives"][cache.name] = {
-        "collection": params.get("nome"),
-        "format": params.get("formatoRichiesta"),
-        "members": members,
-        "sha256": digest,
-        "size": cache.stat().st_size,
-    }
-    _write_cache_inventory(cache.parent, inventory)
+    with _CACHE_INVENTORY_LOCK:
+        inventory = _load_cache_inventory(cache.parent)
+        inventory["archives"][cache.name] = {
+            "collection": params.get("nome"),
+            "format": params.get("formatoRichiesta"),
+            "members": members,
+            "sha256": digest,
+            "size": cache.stat().st_size,
+        }
+        _write_cache_inventory(cache.parent, inventory)
 
 
 def _archive_cache_name(collection: dict, params: dict) -> str:
@@ -121,7 +134,10 @@ def _archive_cache_name(collection: dict, params: dict) -> str:
 
 
 def _prune_download_cache(
-    cache_root: Path, archive_names: set[str], discovery_names: set[str]
+    cache_root: Path,
+    archive_names: set[str],
+    discovery_names: set[str],
+    recovery_names: set[str] | None = None,
 ) -> None:
     """Keep only inputs used by a successful snapshot."""
     inventory = _load_cache_inventory(cache_root)
@@ -139,6 +155,12 @@ def _prune_download_cache(
         if discovery.name not in discovery_names:
             discovery.unlink()
             removed += 1
+    if recovery_names is not None:
+        recovery_root = cache_root / "recovery"
+        for recovered in recovery_root.glob("*.xml"):
+            if recovered.name not in recovery_names:
+                recovered.unlink()
+                removed += 1
     _write_cache_inventory(cache_root, inventory)
     if removed:
         logger.info("Pruned %s stale download-cache entries", removed)
@@ -148,8 +170,9 @@ def _restore_cached_zip(cache: Path, destination: Path) -> bool:
     if not cache.is_file():
         return False
     checksum = cache.with_suffix(cache.suffix + ".sha256")
-    inventory = _load_cache_inventory(cache.parent)
-    entry = inventory["archives"].get(cache.name)
+    with _CACHE_INVENTORY_LOCK:
+        inventory = _load_cache_inventory(cache.parent)
+        entry = inventory["archives"].get(cache.name)
     try:
         expected_line = checksum.read_text(encoding="ascii").strip()
         digest, members = _verify_zip(cache)
@@ -165,15 +188,23 @@ def _restore_cached_zip(cache: Path, destination: Path) -> bool:
         logger.warning("Discarding invalid cached ZIP %s", cache)
         cache.unlink(missing_ok=True)
         checksum.unlink(missing_ok=True)
-        inventory["archives"].pop(cache.name, None)
-        _write_cache_inventory(cache.parent, inventory)
+        with _CACHE_INVENTORY_LOCK:
+            inventory = _load_cache_inventory(cache.parent)
+            inventory["archives"].pop(cache.name, None)
+            _write_cache_inventory(cache.parent, inventory)
         return False
     if cache != destination:
         shutil.copy2(cache, destination)
     return True
 
 
-def _download(params: dict, destination: Path, cache: Path | None = None) -> bool:
+def _download(
+    params: dict,
+    destination: Path,
+    cache: Path | None = None,
+    *,
+    deadline_monotonic: float | None = None,
+) -> bool:
     started = time.perf_counter()
     if cache and cache.is_file():
         if _restore_cached_zip(cache, destination):
@@ -182,6 +213,8 @@ def _download(params: dict, destination: Path, cache: Path | None = None) -> boo
                 params.get("nome"), params.get("formatoRichiesta"), time.perf_counter() - started,
             )
             return True
+    if _deadline_reached(deadline_monotonic):
+        raise SnapshotDeadlineReached("download")
     partial = (
         cache.parent / (
             f"{safe_repo_name(str(params.get('nome')))}-"
@@ -193,6 +226,8 @@ def _download(params: dict, destination: Path, cache: Path | None = None) -> boo
     partial.parent.mkdir(parents=True, exist_ok=True)
     last_error: Exception | None = None
     for attempt in range(1, DOWNLOAD_MAX_ATTEMPTS + 1):
+        if _deadline_reached(deadline_monotonic):
+            raise SnapshotDeadlineReached("download")
         try:
             offset = partial.stat().st_size if partial.exists() else 0
             headers = HEADERS | ({"Range": f"bytes={offset}-"} if offset else {})
@@ -232,6 +267,8 @@ def _download(params: dict, destination: Path, cache: Path | None = None) -> boo
                 with partial.open("ab" if resumed else "wb") as stream:
                     for chunk in response.iter_content(8 * 1024 * 1024):
                         stream.write(chunk)
+                        if _deadline_reached(deadline_monotonic):
+                            raise SnapshotDeadlineReached("download")
             if partial.stat().st_size == 0:
                 raise ValueError("empty download")
             digest, members = _verify_zip(partial)
@@ -249,20 +286,57 @@ def _download(params: dict, destination: Path, cache: Path | None = None) -> boo
                 attempt, time.perf_counter() - started,
             )
             return False
+        except SnapshotDeadlineReached:
+            raise
         except requests.RequestException as exc:
             last_error = exc
             if attempt < DOWNLOAD_MAX_ATTEMPTS:
-                time.sleep(DOWNLOAD_RETRY_SLEEP_SEC * attempt)
+                delay = DOWNLOAD_RETRY_SLEEP_SEC * attempt
+                if deadline_monotonic is not None and time.monotonic() + delay >= deadline_monotonic:
+                    raise SnapshotDeadlineReached("download")
+                time.sleep(delay)
         except (OSError, BadZipFile, QualityGateError, ValueError) as exc:
             last_error = exc
             partial.unlink(missing_ok=True)
             partial_metadata.unlink(missing_ok=True)
             if attempt < DOWNLOAD_MAX_ATTEMPTS:
-                time.sleep(DOWNLOAD_RETRY_SLEEP_SEC * attempt)
+                delay = DOWNLOAD_RETRY_SLEEP_SEC * attempt
+                if deadline_monotonic is not None and time.monotonic() + delay >= deadline_monotonic:
+                    raise SnapshotDeadlineReached("download")
+                time.sleep(delay)
     name = params.get("nome", "unknown collection")
     raise RuntimeError(
         f"{name}: download failed after {DOWNLOAD_MAX_ATTEMPTS} attempts: {last_error}"
     )
+
+
+@contextmanager
+def _prefetch_collections(
+    collections: list[dict],
+    cache_root: Path,
+    smoke_test: bool,
+    deadline_monotonic: float | None,
+) -> Iterator[list[Future[tuple[dict, bool] | None]]]:
+    """Download Normattiva collection ZIPs concurrently with bounded parallelism."""
+    workers = max(1, min(DOWNLOAD_WORKERS, len(collections)))
+    pool = ThreadPoolExecutor(max_workers=workers)
+    futures = [
+        pool.submit(
+            _download_collection_for_run,
+            collection,
+            None,
+            cache_root,
+            smoke_test=smoke_test,
+            deadline_monotonic=deadline_monotonic,
+        )
+        for collection in collections
+    ]
+    try:
+        yield futures
+    finally:
+        for future in futures:
+            future.cancel()
+        pool.shutdown(wait=True, cancel_futures=True)
 
 
 def _markdown_stats(markdown: str) -> tuple[int, int, int]:
@@ -446,6 +520,7 @@ def _cache_discovery(path: Path, checkpoint: _DiscoveryCheckpoint) -> None:
             "xml_path": candidate.xml_path.as_posix(),
             "archive_name": candidate.archive_name,
             "member_name": candidate.member_name,
+            "xml_sha256": candidate.xml_sha256,
         } for candidate in checkpoint.candidates],
         "report": checkpoint.report.to_dict(),
     }
@@ -480,7 +555,7 @@ def _restore_discovery(path: Path) -> _DiscoveryCheckpoint | None:
             Path(item["xml_path"]), item["collection"], item["source_format"],
             AknFrontmatter(**item["metadata"]), None, int(item["source_articles"]),
             item["source"], item.get("path_suffix", ""), item.get("archive_name"),
-            item.get("member_name"),
+            item.get("member_name"), item.get("xml_sha256", ""),
         ) for item in payload["candidates"]]
         return _DiscoveryCheckpoint(candidates, report, archive_sha256, source_format)
     except (OSError, EOFError, ValueError, KeyError, TypeError, AttributeError):
@@ -546,7 +621,11 @@ def _release_assets(artifacts: list[Path]) -> list[Path]:
 
 
 def _download_collection(
-    collection: dict, destination: Path | None, cache_root: Path,
+    collection: dict,
+    destination: Path | None,
+    cache_root: Path,
+    *,
+    deadline_monotonic: float | None = None,
 ) -> tuple[dict, bool]:
     params = collection_download_params(collection)
     preferred = params["formatoRichiesta"]
@@ -561,7 +640,11 @@ def _download_collection(
         cache_name = _archive_cache_name(collection, attempt)
         try:
             cache = cache_root / cache_name
-            cache_hit = _download(attempt, destination if destination is not None else cache, cache)
+            target = destination if destination is not None else cache
+            if deadline_monotonic is None:
+                cache_hit = _download(attempt, target, cache)
+            else:
+                cache_hit = _download(attempt, target, cache, deadline_monotonic=deadline_monotonic)
             if source_format != preferred:
                 logger.warning(
                     "Using %s instead of unavailable preferred format %s for %r",
@@ -579,9 +662,14 @@ def _download_collection_for_run(
     cache_root: Path,
     *,
     smoke_test: bool,
+    deadline_monotonic: float | None = None,
 ) -> tuple[dict, bool] | None:
     try:
-        return _download_collection(collection, destination, cache_root)
+        if deadline_monotonic is None:
+            return _download_collection(collection, destination, cache_root)
+        return _download_collection(
+            collection, destination, cache_root, deadline_monotonic=deadline_monotonic
+        )
     except RuntimeError as exc:
         if not smoke_test:
             raise
@@ -589,9 +677,53 @@ def _download_collection_for_run(
         return None
 
 
+@dataclass(slots=True)
+class _DiscoveryOutcome:
+    candidate: Candidate | None
+    error: ConversionError | None = None
+    rejected_raw: bytes | None = None
+
+
 def _open_discovery_archive(path: Path) -> None:
-    global _DISCOVERY_ARCHIVE
+    global _DISCOVERY_ARCHIVE, _DISCOVERY_ARCHIVE_NAME
+    if _DISCOVERY_ARCHIVE is not None:
+        _DISCOVERY_ARCHIVE.close()
     _DISCOVERY_ARCHIVE = ZipFile(path)
+    _DISCOVERY_ARCHIVE_NAME = path.name
+
+
+def _init_discovery_worker(cache_root: Path) -> None:
+    global _DISCOVERY_ARCHIVE, _DISCOVERY_ARCHIVE_NAME, _DISCOVERY_ARCHIVE_ROOT
+    if _DISCOVERY_ARCHIVE is not None:
+        _DISCOVERY_ARCHIVE.close()
+    _DISCOVERY_ARCHIVE = None
+    _DISCOVERY_ARCHIVE_NAME = None
+    _DISCOVERY_ARCHIVE_ROOT = cache_root
+
+
+def _discover_archive_member(
+    payload: tuple[str, str, str, str, bool],
+) -> _DiscoveryOutcome:
+    global _DISCOVERY_ARCHIVE, _DISCOVERY_ARCHIVE_NAME
+    collection, source_format, archive_name, member, capture_rejected = payload
+    if _DISCOVERY_ARCHIVE is None or _DISCOVERY_ARCHIVE_NAME != archive_name:
+        if _DISCOVERY_ARCHIVE is not None:
+            _DISCOVERY_ARCHIVE.close()
+        _DISCOVERY_ARCHIVE = ZipFile(_DISCOVERY_ARCHIVE_ROOT / archive_name)
+        _DISCOVERY_ARCHIVE_NAME = archive_name
+    raw = _DISCOVERY_ARCHIVE.read(member)
+    source = f"{collection}/{member}"
+    report = ConversionReport()
+    candidate = discover_candidate(collection, source_format, source, raw, report)
+    if candidate is not None:
+        return _DiscoveryOutcome(
+            replace(candidate, content=None, archive_name=archive_name, member_name=member)
+        )
+    return _DiscoveryOutcome(
+        None,
+        report.errors[-1] if report.errors else ConversionError(source, "invalid XML", collection, "invalid_xml"),
+        raw if capture_rejected else None,
+    )
 
 
 def _discover_member(
@@ -652,10 +784,28 @@ def _recover_truncated_member(
     source: str,
     coverage_date: str,
     recovery_cache: Path | None = None,
+    *,
+    deadline_monotonic: float | None = None,
 ) -> tuple[Candidate, ConversionReport] | None:
     last_error = "invalid AKN payload"
     expected_code = _member_id(source)[1]
+    if recovery_cache is not None and recovery_cache.is_file():
+        try:
+            cached_report = ConversionReport()
+            cached_candidate = discover_candidate(
+                collection,
+                "V",
+                f"{collection}/direct/{source}",
+                recovery_cache.read_bytes(),
+                cached_report,
+            )
+            if cached_candidate and cached_candidate.metadata.codice_redazionale == expected_code:
+                return replace(cached_candidate, xml_path=recovery_cache, content=None), cached_report
+        except OSError:
+            pass
     for attempt in range(1, DOWNLOAD_MAX_ATTEMPTS + 1):
+        if _deadline_reached(deadline_monotonic):
+            raise SnapshotDeadlineReached("recovery")
         try:
             report = ConversionReport()
             raw = _fetch_direct_akn(session, source, coverage_date)
@@ -676,7 +826,10 @@ def _recover_truncated_member(
         except (requests.RequestException, ValueError) as exc:
             last_error = str(exc)
         if attempt < DOWNLOAD_MAX_ATTEMPTS:
-            time.sleep(DOWNLOAD_RETRY_SLEEP_SEC * attempt)
+            delay = DOWNLOAD_RETRY_SLEEP_SEC * attempt
+            if deadline_monotonic is not None and time.monotonic() + delay >= deadline_monotonic:
+                raise SnapshotDeadlineReached("recovery")
+            time.sleep(delay)
     logger.warning("Direct AKN recovery failed for %s: %s", source, last_error)
     return None
 
@@ -873,6 +1026,7 @@ def publish_normattiva_snapshot(
     download_cache: Path | None = None,
     on_success: Callable[[Path], None] | None = None,
     history_report: dict | None = None,
+    deadline_monotonic: float | None = None,
 ) -> Path:
     """Build a validated snapshot and publish it unless ``dry_run`` is set."""
     if smoke_test and not dry_run:
@@ -881,7 +1035,6 @@ def publish_normattiva_snapshot(
     work_root.mkdir(parents=True, exist_ok=True)
     cache_root = download_cache or work_root / "download-cache"
     cache_root.mkdir(parents=True, exist_ok=True)
-    collections = merge_collections_by_name(fetch_predefined_collections())
     if PUBLISH_TARGET not in {"github", "git"} and not (dry_run and PUBLISH_TARGET == "local"):
         raise RuntimeError("PUBLISH_TARGET must be github or git")
     using_github = PUBLISH_TARGET == "github"
@@ -889,6 +1042,9 @@ def publish_normattiva_snapshot(
         raise RuntimeError("GITHUB_TARGET_REPO and GITHUB_USERNAME are required")
     if not dry_run and not using_github and not GIT_TARGET_URL:
         raise RuntimeError("GIT_TARGET_URL is required when PUBLISH_TARGET=git")
+    if _deadline_reached(deadline_monotonic):
+        raise SnapshotDeadlineReached("startup")
+    collections = merge_collections_by_name(fetch_predefined_collections())
     # A package changed during the run must still trigger the next check.
     run_fingerprints = None if dry_run else _probe_upstream(collections)
     repo = get_or_create_repo(gh, TARGET_REPO_NAME) if using_github and gh else None
@@ -896,6 +1052,18 @@ def publish_normattiva_snapshot(
     if history_report is not None and branch == "history":
         raise QualityGateError("Snapshot and history branches must be distinct")
     clone_url = f"https://github.com/{repo.full_name}.git" if repo else GIT_TARGET_URL
+
+    completed_collections = 0
+    saved_checkpoints = 0
+
+    def check_deadline(phase: str) -> None:
+        if _deadline_reached(deadline_monotonic):
+            raise SnapshotDeadlineReached(
+                phase,
+                completed_collections=completed_collections,
+                total_collections=len(collections),
+                saved_checkpoints=saved_checkpoints,
+            )
 
     workspace = (
         nullcontext(tempfile.mkdtemp(prefix="italia-corpus-dry-run-", dir=work_root))
@@ -906,8 +1074,11 @@ def publish_normattiva_snapshot(
         root = Path(temporary)
         active_archives: set[str] = set()
         active_discovery: set[str] = set()
+        active_recovery: set[str] = set()
+        recovery_dir = cache_root / "recovery"
         clone = root / "repo"
         if not dry_run:
+            check_deadline("clone")
             git(
                 ["clone", "--depth=1", clone_url, str(clone)], str(root),
                 github_auth=using_github, auth_token=GIT_TARGET_TOKEN,
@@ -946,135 +1117,185 @@ def publish_normattiva_snapshot(
         report = ConversionReport()
         collections_downloaded = 0
         logger.info("Discovery workers: %d", DISCOVERY_WORKERS)
-        for number, collection in enumerate(collections, 1):
-            collection_started = time.perf_counter()
-            name = collection_download_params(collection)["nome"]
-            logger.info(
-                "Collection %d/%d start name=%r formats=%s",
-                number, len(collections), name,
-                ",".join(collection.get("formatiDisponibili") or []),
-            )
-            download: tuple[dict, bool] | None
-            if history_report is not None and run_fingerprints is not None:
-                from .history_sync import snapshot_archive
+        with ExitStack() as discovery_stack:
+            discovery_pool: ProcessPoolExecutor | None = None
+            prefetched: list[Future[tuple[dict, bool] | None]] | None = None
+            if (
+                history_report is None
+                and run_fingerprints is None
+                and len(collections) > 1
+            ):
+                prefetched = discovery_stack.enter_context(
+                    _prefetch_collections(
+                        collections, cache_root, smoke_test, deadline_monotonic
+                    )
+                )
+            for number, collection in enumerate(collections, 1):
+                check_deadline("discovery")
+                collection_started = time.perf_counter()
+                name = collection_download_params(collection)["nome"]
+                logger.info(
+                    "Collection %d/%d start name=%r formats=%s",
+                    number, len(collections), name,
+                    ",".join(collection.get("formatiDisponibili") or []),
+                )
+                download: tuple[dict, bool] | None
+                try:
+                    if history_report is not None and run_fingerprints is not None:
+                        from .history_sync import snapshot_archive
 
-                source = snapshot_archive(
-                    cache_root / "history", history_report, collection, run_fingerprints[name]
-                )
-                params = collection_download_params(collection)
-                cache = cache_root / _archive_cache_name(collection, params)
-                if not cache.exists() or not cache.samefile(source):
-                    temporary_zip = cache.with_suffix(".link")
-                    temporary_zip.unlink(missing_ok=True)
-                    temporary_zip.hardlink_to(source)
-                    with ZipFile(source) as shared:
-                        count = len(safe_zip_members(shared))
-                    _cache_zip(cache, temporary_zip, params, sha256_file(source), count)
-                download = params, True
-            else:
-                download = _download_collection_for_run(
-                    collection, None, cache_root, smoke_test=smoke_test
-                )
-            if download is None:
-                continue
-            params, cache_hit = download
-            source_format = params["formatoRichiesta"]
-            preferred = collection_download_params(collection)["formatoRichiesta"]
-            if run_fingerprints is not None and source_format != preferred:
-                run_fingerprints.pop(name, None)
-                send_alert(
-                    "collection_format_fallback", "warning", f"Italia Corpus · Normattiva fallback: {name}",
-                    f"Using source format {source_format} because {preferred} was unavailable.",
-                    details={"collection": name, "preferred_format": preferred,
-                             "selected_format": source_format},
-                )
-            archive_name = _archive_cache_name(collection, params)
-            archive = cache_root / archive_name
-            active_archives.add(archive_name)
-            collections_downloaded += 1
-            # _download validates the archive against the inventory on every cache hit.
-            archive_sha256 = _load_cache_inventory(cache_root)["archives"][archive_name]["sha256"]
-            discovery_cache = _discovery_cache_path(cache_root, collection, source_format)
-            if not smoke_test:
-                active_discovery.add(discovery_cache.name)
-                cached_discovery = _restore_discovery(discovery_cache)
-                if cached_discovery is not None:
-                    if _restore_discovery_sources(
-                        archive, cached_discovery, source_format, archive_sha256
-                    ):
-                        _merge_discovery_report(report, cached_discovery.report)
-                        retain(cached_discovery.candidates)
-                        logger.info(
-                            "Collection %d/%d done name=%r discovery_cache_hit=true candidates=%d",
-                            number, len(collections), name, len(cached_discovery.candidates),
+                        source = snapshot_archive(
+                            cache_root / "history", history_report, collection, run_fingerprints[name]
                         )
-                        continue
-                    logger.warning("Discarding incoherent discovery cache %s", discovery_cache)
-                    discovery_cache.unlink(missing_ok=True)
-            pending_truncations: list[tuple[ZipInfo, ConversionReport]] = []
+                        params = collection_download_params(collection)
+                        cache = cache_root / _archive_cache_name(collection, params)
+                        if not cache.exists() or not cache.samefile(source):
+                            temporary_zip = cache.with_suffix(".link")
+                            temporary_zip.unlink(missing_ok=True)
+                            temporary_zip.hardlink_to(source)
+                            with ZipFile(source) as shared:
+                                count = len(safe_zip_members(shared))
+                            _cache_zip(cache, temporary_zip, params, sha256_file(source), count)
+                        download = params, True
+                    elif prefetched is not None:
+                        download = prefetched[number - 1].result()
+                    else:
+                        download = _download_collection_for_run(
+                            collection,
+                            None,
+                            cache_root,
+                            smoke_test=smoke_test,
+                            deadline_monotonic=deadline_monotonic,
+                        )
+                except SnapshotDeadlineReached as exc:
+                    raise SnapshotDeadlineReached(
+                        exc.phase,
+                        completed_collections=completed_collections,
+                        total_collections=len(collections),
+                        saved_checkpoints=saved_checkpoints,
+                    ) from None
+                if download is None:
+                    completed_collections += 1
+                    continue
+                params, cache_hit = download
+                source_format = params["formatoRichiesta"]
+                preferred = collection_download_params(collection)["formatoRichiesta"]
+                if run_fingerprints is not None and source_format != preferred:
+                    run_fingerprints.pop(name, None)
+                    send_alert(
+                        "collection_format_fallback", "warning", f"Italia Corpus · Normattiva fallback: {name}",
+                        f"Using source format {source_format} because {preferred} was unavailable.",
+                        details={"collection": name, "preferred_format": preferred,
+                                 "selected_format": source_format},
+                    )
+                archive_name = _archive_cache_name(collection, params)
+                archive = cache_root / archive_name
+                active_archives.add(archive_name)
+                collections_downloaded += 1
+                # _download validates the archive against the inventory on every cache hit.
+                archive_sha256 = _load_cache_inventory(cache_root)["archives"][archive_name]["sha256"]
+                discovery_cache = _discovery_cache_path(cache_root, collection, source_format)
+                if not smoke_test:
+                    active_discovery.add(discovery_cache.name)
+                    cached_discovery = _restore_discovery(discovery_cache)
+                    if cached_discovery is not None:
+                        if _restore_discovery_sources(
+                            archive, cached_discovery, source_format, archive_sha256
+                        ):
+                            _merge_discovery_report(report, cached_discovery.report)
+                            retain(cached_discovery.candidates)
+                            for candidate in cached_discovery.candidates:
+                                if (
+                                    candidate.archive_name is None
+                                    and candidate.xml_path.parent == recovery_dir
+                                ):
+                                    active_recovery.add(candidate.xml_path.name)
+                            completed_collections += 1
+                            logger.info(
+                                "Collection %d/%d done name=%r discovery_cache_hit=true candidates=%d",
+                                number, len(collections), name, len(cached_discovery.candidates),
+                            )
+                            continue
+                        logger.warning("Discarding incoherent discovery cache %s", discovery_cache)
+                        discovery_cache.unlink(missing_ok=True)
+                pending_truncations: list[tuple[ZipInfo, ConversionError]] = []
 
-            def reject(
-                member: ZipInfo, partial_report: ConversionReport, raw: bytes | None
-            ) -> None:
-                if not dry_run:
-                    return
-                assert raw is not None
-                source = f"{name}/{member.filename}"
-                rejected_dir = root / "rejected"
-                rejected_dir.mkdir(exist_ok=True)
-                digest = hashlib.sha256(source.encode()).hexdigest()
-                path = rejected_dir / f"{digest}.xml"
-                path.write_bytes(raw)
-                rejected.append({
-                    "collection": name,
-                    "source": member.filename,
-                    "path": path.relative_to(root).as_posix(),
-                    "error": partial_report.errors[-1].message,
-                })
+                def reject(
+                    member: ZipInfo, error: ConversionError, raw: bytes | None
+                ) -> None:
+                    if not dry_run:
+                        return
+                    assert raw is not None
+                    source = f"{name}/{member.filename}"
+                    rejected_dir = root / "rejected"
+                    rejected_dir.mkdir(exist_ok=True)
+                    digest = hashlib.sha256(source.encode()).hexdigest()
+                    path = rejected_dir / f"{digest}.xml"
+                    path.write_bytes(raw)
+                    rejected.append({
+                        "collection": name,
+                        "source": member.filename,
+                        "path": path.relative_to(root).as_posix(),
+                        "error": error.message,
+                    })
 
-            with ZipFile(archive) as zf:
-                members = [
-                    member for member in safe_zip_members(zf)
-                    if member.filename.casefold().endswith(".xml")
-                ]
-            if smoke_test:
-                members = members[:SMOKE_XML_PER_COLLECTION]
-            xml_seen = len(members)
-            collection_candidates: list[Candidate] = []
-            collection_report = ConversionReport()
-            progress_step = max(1, (xml_seen + 19) // 20)
-            next_progress = progress_step
-            with ProcessPoolExecutor(
-                max_workers=DISCOVERY_WORKERS,
-                mp_context=worker_mp_context(allow_fork=True),
-                initializer=_open_discovery_archive,
-                initargs=(archive,),
-            ) as discovery_pool:
-                batch_size = max(DISCOVERY_WORKERS * 32, 64)
+                with ZipFile(archive) as zf:
+                    members = [
+                        member for member in safe_zip_members(zf)
+                        if member.filename.casefold().endswith(".xml")
+                    ]
+                if smoke_test:
+                    members = members[:SMOKE_XML_PER_COLLECTION]
+                xml_seen = len(members)
+                collection_candidates: list[Candidate] = []
+                collection_report = ConversionReport()
+                progress_step = max(1, (xml_seen + 19) // 20)
+                next_progress = progress_step
+                if discovery_pool is None:
+                    discovery_pool = discovery_stack.enter_context(ProcessPoolExecutor(
+                        max_workers=DISCOVERY_WORKERS,
+                        mp_context=worker_mp_context(allow_fork=True),
+                        initializer=_init_discovery_worker,
+                        initargs=(cache_root,),
+                    ))
+                batch_size = max(DISCOVERY_WORKERS * 256, 1024)
+                chunksize = 32
                 for offset in range(0, xml_seen, batch_size):
+                    check_deadline("discovery")
                     batch = members[offset:offset + batch_size]
                     payloads = [
-                        (name, params["formatoRichiesta"], archive_name, member.filename)
+                        (name, source_format, archive_name, member.filename, dry_run)
                         for member in batch
                     ]
-                    results = discovery_pool.map(_discover_member, payloads, chunksize=8)
-                    for member, (candidate, partial_report, rejected_raw) in zip(
-                        batch, results, strict=True
-                    ):
-                        if candidate:
-                            _merge_discovery_report(report, partial_report)
-                            _merge_discovery_report(collection_report, partial_report)
-                            retain([candidate])
-                            collection_candidates.append(candidate)
-                        elif (
-                            partial_report.errors[-1].message == UPSTREAM_TRUNCATION_ERROR
-                        ):
-                            pending_truncations.append((member, partial_report))
+                    results = discovery_pool.map(
+                        _discover_archive_member, payloads, chunksize=chunksize
+                    )
+                    for member, outcome in zip(batch, results, strict=True):
+                        if outcome.candidate is not None:
+                            report.xml_received += 1
+                            report.increment(name, "xml_received")
+                            collection_report.xml_received += 1
+                            collection_report.increment(name, "xml_received")
+                            retain([outcome.candidate])
+                            collection_candidates.append(outcome.candidate)
                         else:
-                            _merge_discovery_report(report, partial_report)
-                            _merge_discovery_report(collection_report, partial_report)
-                            assert rejected_raw is not None
-                            reject(member, partial_report, rejected_raw)
+                            assert outcome.error is not None
+                            if outcome.error.message == UPSTREAM_TRUNCATION_ERROR:
+                                pending_truncations.append((member, outcome.error))
+                            else:
+                                report.xml_received += 1
+                                report.skipped += 1
+                                report.increment(name, "xml_received")
+                                report.increment(name, "skipped")
+                                report.errors.append(outcome.error)
+                                collection_report.xml_received += 1
+                                collection_report.skipped += 1
+                                collection_report.increment(name, "xml_received")
+                                collection_report.increment(name, "skipped")
+                                collection_report.errors.append(outcome.error)
+                                if dry_run:
+                                    assert outcome.rejected_raw is not None
+                                    reject(member, outcome.error, outcome.rejected_raw)
                     processed = offset + len(batch)
                     if processed >= next_progress or processed == xml_seen:
                         logger.info(
@@ -1083,68 +1304,92 @@ def publish_normattiva_snapshot(
                             processed * 100 / xml_seen,
                         )
                         next_progress = processed + progress_step
-            if pending_truncations:
-                recovered_count = 0
-                recovery_step = max(1, (len(pending_truncations) + 19) // 20)
-                with requests.Session() as session, ZipFile(archive) as primary_archive:
-                    session.headers["User-Agent"] = HEADERS["User-Agent"]
-                    for recovery_number, (member, partial_report) in enumerate(pending_truncations, 1):
-                        fallback = _recover_truncated_member(
-                            session,
-                            name,
-                            member.filename,
-                            str(collection.get("dataCreazione") or ""),
-                            (root if smoke_test else cache_root) / "recovery" / (
+                if pending_truncations:
+                    recovered_count = 0
+                    recovery_step = max(1, (len(pending_truncations) + 19) // 20)
+                    with requests.Session() as session, ZipFile(archive) as primary_archive:
+                        session.headers["User-Agent"] = HEADERS["User-Agent"]
+                        for recovery_number, (member, error) in enumerate(pending_truncations, 1):
+                            check_deadline("recovery")
+                            recovery_file = (root if smoke_test else cache_root) / "recovery" / (
                                 hashlib.sha256(
                                     f"{name}\0{archive_sha256}\0{member.filename}".encode()
                                 ).hexdigest()
                                 + ".xml"
-                            ),
-                        )
-                        if fallback:
-                            candidate, fallback_report = fallback
-                            _merge_discovery_report(report, fallback_report)
-                            _merge_discovery_report(collection_report, fallback_report)
-                            retain([candidate])
-                            collection_candidates.append(candidate)
-                            recovered_count += 1
-                        else:
-                            _merge_discovery_report(report, partial_report)
-                            _merge_discovery_report(collection_report, partial_report)
-                            reject(
-                                member,
-                                partial_report,
-                                primary_archive.read(member) if dry_run else None,
                             )
-                        if (
-                            recovery_number % recovery_step == 0
-                            or recovery_number == len(pending_truncations)
-                        ):
-                            logger.info(
-                                "Collection %d/%d recovery=%d/%d (%.0f%%)",
-                                number, len(collections), recovery_number,
-                                len(pending_truncations),
-                                recovery_number * 100 / len(pending_truncations),
-                            )
+                            try:
+                                fallback = _recover_truncated_member(
+                                    session,
+                                    name,
+                                    member.filename,
+                                    str(collection.get("dataCreazione") or ""),
+                                    recovery_file,
+                                    deadline_monotonic=deadline_monotonic,
+                                )
+                            except SnapshotDeadlineReached as exc:
+                                raise SnapshotDeadlineReached(
+                                    exc.phase,
+                                    completed_collections=completed_collections,
+                                    total_collections=len(collections),
+                                    saved_checkpoints=saved_checkpoints,
+                                ) from None
+                            if fallback:
+                                candidate, fallback_report = fallback
+                                _merge_discovery_report(report, fallback_report)
+                                _merge_discovery_report(collection_report, fallback_report)
+                                retain([candidate])
+                                collection_candidates.append(candidate)
+                                if not smoke_test:
+                                    active_recovery.add(recovery_file.name)
+                                recovered_count += 1
+                            else:
+                                report.xml_received += 1
+                                report.skipped += 1
+                                report.increment(name, "xml_received")
+                                report.increment(name, "skipped")
+                                report.errors.append(error)
+                                collection_report.xml_received += 1
+                                collection_report.skipped += 1
+                                collection_report.increment(name, "xml_received")
+                                collection_report.increment(name, "skipped")
+                                collection_report.errors.append(error)
+                                reject(
+                                    member,
+                                    error,
+                                    primary_archive.read(member) if dry_run else None,
+                                )
+                            if (
+                                recovery_number % recovery_step == 0
+                                or recovery_number == len(pending_truncations)
+                            ):
+                                logger.info(
+                                    "Collection %d/%d recovery=%d/%d (%.0f%%)",
+                                    number, len(collections), recovery_number,
+                                    len(pending_truncations),
+                                    recovery_number * 100 / len(pending_truncations),
+                                )
+                    logger.info(
+                        "Recovered %d/%d truncated payloads from direct AKN export for %r",
+                        recovered_count, len(pending_truncations), name,
+                    )
+                if not smoke_test:
+                    _cache_discovery(discovery_cache, _DiscoveryCheckpoint(
+                        collection_candidates, collection_report, archive_sha256, source_format
+                    ))
+                    saved_checkpoints += 1
+                completed_collections += 1
                 logger.info(
-                    "Recovered %d/%d truncated payloads from direct AKN export for %r",
-                    recovered_count, len(pending_truncations), name,
+                    "Collection %d/%d done name=%r format=%s cache_hit=%s xml=%d elapsed=%.2fs",
+                    number, len(collections), name, params["formatoRichiesta"],
+                    str(cache_hit).lower(), xml_seen, time.perf_counter() - collection_started,
                 )
-            if not smoke_test:
-                _cache_discovery(discovery_cache, _DiscoveryCheckpoint(
-                    collection_candidates, collection_report, archive_sha256, source_format
-                ))
-            logger.info(
-                "Collection %d/%d done name=%r format=%s cache_hit=%s xml=%d elapsed=%.2fs",
-                number, len(collections), name, params["formatoRichiesta"],
-                str(cache_hit).lower(), xml_seen, time.perf_counter() - collection_started,
-            )
 
         if rejected:
             (root / "rejected" / "index.json").write_text(
                 json.dumps(rejected, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
             )
 
+        check_deadline("supplemental")
         supplemental = (
             []
             if smoke_test
@@ -1194,9 +1439,25 @@ def publish_normattiva_snapshot(
                 rendered=False, previous=previous, published=published,
             )
             fallbacks.extend(path_fallbacks)
-        render_candidates(
-            canonical, snapshot, report, cache_root, carried_index=carried_index
-        )
+        check_deadline("render")
+        try:
+            render_candidates(
+                canonical,
+                snapshot,
+                report,
+                cache_root,
+                carried_index=carried_index,
+                reuse_source=source_dir if previous is not None else None,
+                render_cache_path=None if smoke_test else cache_root / "render-cache.sqlite",
+                deadline_monotonic=deadline_monotonic,
+            )
+        except SnapshotDeadlineReached as exc:
+            raise SnapshotDeadlineReached(
+                exc.phase,
+                completed_collections=completed_collections,
+                total_collections=len(collections),
+                saved_checkpoints=saved_checkpoints,
+            ) from None
         if previous is not None:
             canonical, document_fallbacks = _preserve_regressed_documents(
                 source_dir, snapshot, canonical, report, carried_index,
@@ -1247,6 +1508,7 @@ def publish_normattiva_snapshot(
             manifest["gazzetta"] = {**previous["gazzetta"], "refreshed": False}
             write_json(snapshot / "manifest.json", manifest)
         write_delta(previous, manifest, snapshot)
+        check_deadline("history_revisions")
         with requests.Session() as session:
             revisions = snapshot_revisions(
                 canonical, carried_index, source_dir, snapshot, previous, manifest,
@@ -1260,12 +1522,27 @@ def publish_normattiva_snapshot(
                 for r in revisions
             ], indent=2) + "\n", encoding="utf-8")
         if dry_run:
-            build_artifacts(snapshot, root / "artifacts")
+            check_deadline("artifacts")
+            try:
+                if deadline_monotonic is None:
+                    build_artifacts(snapshot, root / "artifacts")
+                else:
+                    build_artifacts(
+                        snapshot, root / "artifacts", deadline_monotonic=deadline_monotonic
+                    )
+            except SnapshotDeadlineReached as exc:
+                raise SnapshotDeadlineReached(
+                    exc.phase,
+                    completed_collections=completed_collections,
+                    total_collections=len(collections),
+                    saved_checkpoints=saved_checkpoints,
+                ) from None
             shutil.rmtree(root / "sources", ignore_errors=True)
             for archive in root.glob("*.zip"):
                 archive.unlink()
             logger.info("Dry-run output: %s", root)
             return root
+        check_deadline("stage")
         legacy_dirs = sorted({collection_subdir_name(c["nomeCollezione"]) for c in collections})
         legacy_root = root / "legacy"
         if using_github:
@@ -1278,9 +1555,24 @@ def publish_normattiva_snapshot(
             tag, previous_sha = staged
             if using_github:
                 assert repo is not None
-                artifacts = build_artifacts(snapshot, root / "artifacts")
+                check_deadline("artifacts")
+                try:
+                    if deadline_monotonic is None:
+                        artifacts = build_artifacts(snapshot, root / "artifacts")
+                    else:
+                        artifacts = build_artifacts(
+                            snapshot, root / "artifacts", deadline_monotonic=deadline_monotonic
+                        )
+                except SnapshotDeadlineReached as exc:
+                    raise SnapshotDeadlineReached(
+                        exc.phase,
+                        completed_collections=completed_collections,
+                        total_collections=len(collections),
+                        saved_checkpoints=saved_checkpoints,
+                    ) from None
                 if legacy_archive := build_legacy_archive(legacy_root, legacy_dirs, root / "artifacts"):
                     artifacts.append(legacy_archive)
+                check_deadline("release")
                 release = _stage_release(repo, tag, _release_assets(artifacts))
                 pushed = False
                 try:
@@ -1303,6 +1595,7 @@ def publish_normattiva_snapshot(
             cache_root,
             active_archives,
             active_discovery,
+            active_recovery,
         )
         store_upstream_fingerprints(cache_root, collections, run_fingerprints)
         logger.info("Published %s acts from %s XML files", report.converted, report.xml_received)

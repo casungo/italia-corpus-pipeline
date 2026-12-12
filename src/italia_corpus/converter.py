@@ -5,28 +5,60 @@ from __future__ import annotations
 import base64
 import binascii
 import hashlib
+import json
 import multiprocessing
 import os
 import re
+import sqlite3
+import time
 import xml.etree.ElementTree as ET
+import zlib
 from concurrent.futures import ProcessPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from dataclasses import asdict, dataclass, field, replace
 from functools import lru_cache
 from pathlib import Path
 from threading import Lock, active_count
 from zipfile import ZipFile
 
-from .config import WORKER_PROCESSES
+from .config import WORKER_PROCESSES, logger
 from .akn import (
     AKN_NS, AknFrontmatter, akn_xml_to_markdown, count_akn_articles, extract_frontmatter,
     parse_akn_xml,
 )
 
 _ILLEGAL_XML10 = re.compile(rb"[\x00-\x08\x0B\x0C\x0E-\x1F]")
+_ILLEGAL_XML10_BYTES = bytes(range(0x00, 0x09)) + b"\x0b\x0c" + bytes(range(0x0e, 0x20))
 _FORMAT_RANK = {"V": 0, "M": 1, "O": 2}
 _UPSTREAM_TRUNCATION_SIZE = 1024 * 1024
 UPSTREAM_TRUNCATION_ERROR = "source payload is exactly 1 MiB and appears truncated"
+_NORMATTIVA_LINK_PREFIX = "https://www.normattiva.it/uri-res/N2Ls?"
+_EXTERNAL_NORMATTIVA_LINK = re.compile(
+    r"\]\(https://www\.normattiva\.it/uri-res/N2Ls\?([^#)\s]+)(?:#[^)\s]*)?\)"
+)
+_RENDER_CACHE_SCHEMA_VERSION = 1
+
+
+class SnapshotDeadlineReached(Exception):
+    """Raised when Normattiva snapshot work stops cleanly at deadline_monotonic."""
+
+    def __init__(
+        self,
+        phase: str,
+        *,
+        completed_collections: int = 0,
+        total_collections: int = 0,
+        saved_checkpoints: int = 0,
+    ) -> None:
+        self.phase = phase
+        self.completed_collections = completed_collections
+        self.total_collections = total_collections
+        self.saved_checkpoints = saved_checkpoints
+        super().__init__(
+            f"Normattiva snapshot paused at deadline during {phase} "
+            f"({completed_collections}/{total_collections} collections, "
+            f"{saved_checkpoints} discovery checkpoints saved)"
+        )
 
 
 def _os_thread_count() -> int:
@@ -68,6 +100,7 @@ class Candidate:
     path_suffix: str = ""
     archive_name: str | None = None
     member_name: str | None = None
+    xml_sha256: str = ""
 
     @property
     def repo_path(self) -> str:
@@ -136,7 +169,18 @@ def _read_xml(path: Path) -> str:
         return raw.decode("utf-8", errors="replace")
 
 
-def _source_xml_text(raw: bytes) -> str:
+def _strip_illegal_xml10_bytes(xml_bytes: bytes) -> bytes:
+    """Remove trailing NUL padding and all XML 1.0 illegal control bytes in C."""
+    if xml_bytes.endswith(b"\x00"):
+        first_nul = xml_bytes.find(b"\x00")
+        if first_nul != -1 and xml_bytes.count(b"\x00", first_nul) == len(xml_bytes) - first_nul:
+            xml_bytes = xml_bytes[:first_nul]
+    return xml_bytes.translate(None, _ILLEGAL_XML10_BYTES)
+
+
+def _source_xml_bytes(raw: bytes) -> bytes:
+    if raw.startswith(b"<") or raw.lstrip().startswith(b"<"):
+        return _strip_illegal_xml10_bytes(raw)
     content = raw.decode("utf-8", errors="replace")
     xml_bytes = raw
     if not content.lstrip().startswith("<"):
@@ -150,13 +194,15 @@ def _source_xml_text(raw: bytes) -> str:
         if prefix.startswith((b"<html", b"<!doctype html")):
             raise ValueError("base64-wrapped HTML, not AKN XML")
         try:
-            content = decoded.decode("utf-8")
+            decoded.decode("utf-8")
         except UnicodeDecodeError as exc:
             raise ValueError("base64 payload is not UTF-8 XML") from exc
         xml_bytes = decoded
-    if _ILLEGAL_XML10.search(xml_bytes):
-        return _ILLEGAL_XML10.sub(b"", xml_bytes).decode("utf-8", errors="replace")
-    return content
+    return _strip_illegal_xml10_bytes(xml_bytes)
+
+
+def _source_xml_text(raw: bytes) -> str:
+    return _source_xml_bytes(raw).decode("utf-8", errors="replace")
 
 
 def discover_candidate(
@@ -170,7 +216,8 @@ def discover_candidate(
     report.xml_received += 1
     report.increment(collection, "xml_received")
     try:
-        content = _source_xml_text(raw)
+        xml_bytes = _source_xml_bytes(raw)
+        content = xml_bytes.decode("utf-8", errors="replace")
         try:
             xml_root = parse_akn_xml(content)
         except ET.ParseError:
@@ -186,7 +233,8 @@ def discover_candidate(
             raise ValueError("missing codice_redazionale")
         article_count = count_akn_articles(xml_root)
         return Candidate(
-            Path(source), collection, source_format, metadata, content, article_count, source
+            Path(source), collection, source_format, metadata, content, article_count, source,
+            xml_sha256=hashlib.sha256(xml_bytes).hexdigest(),
         )
     except Exception as exc:
         report.skipped += 1
@@ -247,7 +295,7 @@ def select_canonical(candidates: list[Candidate], report: ConversionReport,
     return selected
 
 
-@dataclass
+@dataclass(slots=True)
 class _RenderOutcome:
     repo_path: str
     collection: str
@@ -262,7 +310,261 @@ class _RenderOutcome:
     has_urn: bool = False
     has_editorial_code: bool = False
     urn: str = ""
+    codice_redazionale: str = ""
+    source_format: str = ""
+    xml_sha256: str = ""
+    external_keys: tuple[str, ...] | None = None
     error: ConversionError | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _CachedRenderEntry:
+    xml_sha256: str
+    source_format: str
+    urn: str
+    codice_redazionale: str
+    md_sha256: str
+    articles: int
+    internal_links: int
+    external_links: int
+    unresolved_links: int
+    unsupported_tags: tuple[str, ...]
+    external_keys: tuple[str, ...] | None
+
+
+_RENDER_CREATED_DIRS: set[Path] = set()
+
+
+def _ensure_parent_dir(target: Path) -> None:
+    parent = target.parent
+    if parent not in _RENDER_CREATED_DIRS:
+        parent.mkdir(parents=True, exist_ok=True)
+        _RENDER_CREATED_DIRS.add(parent)
+
+
+def _extract_external_keys(markdown: str, external_links: int) -> tuple[str, ...] | None:
+    """Return all urn_index keys whose addition could upgrade an external link in markdown."""
+    if external_links == 0:
+        return ()
+    matched = _EXTERNAL_NORMATTIVA_LINK.findall(markdown)
+    if len(matched) != external_links or markdown.count(_NORMATTIVA_LINK_PREFIX) != external_links:
+        return None
+    from .refs import URN_ALIAS_PREFIX
+
+    keys: set[str] = set()
+    for lookup_urn in matched:
+        keys.add(lookup_urn)
+        tail = lookup_urn.rsplit(":", 1)[-1]
+        keys.add(f"{URN_ALIAS_PREFIX}{tail}")
+    return tuple(sorted(keys))
+
+
+@lru_cache(maxsize=1)
+def _renderer_fingerprint() -> str:
+    """Fingerprint renderer source modules so any converter/AKN/ref edit invalidates the cache."""
+    digest = hashlib.sha256(f"render-cache-v{_RENDER_CACHE_SCHEMA_VERSION}\0".encode("ascii"))
+    package_dir = Path(__file__).parent
+    for name in ("akn.py", "refs.py", "converter.py"):
+        digest.update(name.encode("ascii") + b"\0")
+        digest.update((package_dir / name).read_bytes())
+    return digest.hexdigest()
+
+
+def _load_render_cache(
+    cache_path: Path, current_urn_index: dict[str, str],
+) -> tuple[dict[str, _CachedRenderEntry], set[str], set[str]]:
+    if not cache_path.is_file():
+        return {}, set(), set()
+    try:
+        with closing(sqlite3.connect(cache_path)) as db:
+            meta = dict(db.execute("SELECT key, value FROM meta"))
+            if meta.get("renderer_fp") != _renderer_fingerprint():
+                return {}, set(), set()
+            encoded_index = meta.get("urn_index_zlib")
+            if not encoded_index:
+                return {}, set(), set()
+            prev_urn_index = json.loads(
+                zlib.decompress(base64.b64decode(encoded_index.encode("ascii"))).decode("utf-8")
+            )
+            if not isinstance(prev_urn_index, dict):
+                return {}, set(), set()
+            moved_or_removed = {
+                key for key, value in prev_urn_index.items()
+                if current_urn_index.get(key) != value
+            }
+            added_keys = current_urn_index.keys() - prev_urn_index.keys()
+            entries: dict[str, _CachedRenderEntry] = {}
+            for row in db.execute(
+                """
+                SELECT repo_path, xml_sha256, source_format, urn, codice_redazionale, md_sha256,
+                       articles, internal_links, external_links, unresolved_links,
+                       unsupported_tags, external_keys
+                FROM entries
+                """
+            ):
+                tags = tuple(json.loads(row[10])) if row[10] else ()
+                ext_keys = tuple(json.loads(row[11])) if row[11] is not None else None
+                entries[row[0]] = _CachedRenderEntry(
+                    xml_sha256=row[1],
+                    source_format=row[2],
+                    urn=row[3],
+                    codice_redazionale=row[4],
+                    md_sha256=row[5],
+                    articles=row[6],
+                    internal_links=row[7],
+                    external_links=row[8],
+                    unresolved_links=row[9],
+                    unsupported_tags=tags,
+                    external_keys=ext_keys,
+                )
+            return entries, moved_or_removed, added_keys
+    except (OSError, sqlite3.Error, ValueError, TypeError, zlib.error):
+        logger.warning("Ignoring invalid render cache %s", cache_path)
+        return {}, set(), set()
+
+
+def _save_render_cache(
+    cache_path: Path,
+    urn_index: dict[str, str],
+    active_paths: set[str],
+    updated_outcomes: list[_RenderOutcome],
+) -> None:
+    try:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        encoded_index = base64.b64encode(
+            zlib.compress(
+                json.dumps(urn_index, ensure_ascii=False, separators=(",", ":")).encode("utf-8"),
+                level=1,
+            )
+        ).decode("ascii")
+        with closing(sqlite3.connect(cache_path)) as db:
+            db.executescript("""
+                PRAGMA journal_mode=WAL;
+                PRAGMA synchronous=NORMAL;
+                CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS entries (
+                    repo_path TEXT PRIMARY KEY,
+                    xml_sha256 TEXT NOT NULL,
+                    source_format TEXT NOT NULL,
+                    urn TEXT NOT NULL,
+                    codice_redazionale TEXT NOT NULL,
+                    md_sha256 TEXT NOT NULL,
+                    articles INTEGER NOT NULL,
+                    internal_links INTEGER NOT NULL,
+                    external_links INTEGER NOT NULL,
+                    unresolved_links INTEGER NOT NULL,
+                    unsupported_tags TEXT NOT NULL,
+                    external_keys TEXT
+                );
+            """)
+            with db:
+                existing_paths = {row[0] for row in db.execute("SELECT repo_path FROM entries")}
+                stale_paths = existing_paths - active_paths
+                if stale_paths:
+                    db.executemany(
+                        "DELETE FROM entries WHERE repo_path = ?",
+                        ((path,) for path in stale_paths),
+                    )
+                rows = [
+                    (
+                        outcome.repo_path,
+                        outcome.xml_sha256,
+                        outcome.source_format,
+                        outcome.urn,
+                        outcome.codice_redazionale,
+                        outcome.sha256,
+                        outcome.articles,
+                        outcome.internal_links,
+                        outcome.external_links,
+                        outcome.unresolved_links,
+                        json.dumps(list(outcome.unsupported_tags), ensure_ascii=False),
+                        None if outcome.external_keys is None else json.dumps(
+                            list(outcome.external_keys), ensure_ascii=False
+                        ),
+                    )
+                    for outcome in updated_outcomes
+                    if outcome.converted and outcome.xml_sha256
+                ]
+                if rows:
+                    db.executemany(
+                        """
+                        INSERT OR REPLACE INTO entries (
+                            repo_path, xml_sha256, source_format, urn, codice_redazionale,
+                            md_sha256, articles, internal_links, external_links,
+                            unresolved_links, unsupported_tags, external_keys
+                        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+                        """,
+                        rows,
+                    )
+                db.executemany(
+                    "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
+                    [
+                        ("renderer_fp", _renderer_fingerprint()),
+                        ("urn_index_zlib", encoded_index),
+                    ],
+                )
+    except (OSError, sqlite3.Error) as exc:
+        logger.warning("Cannot persist render cache %s: %s", cache_path, exc)
+
+
+def _try_reuse_cached_render(
+    candidate: Candidate,
+    entry: _CachedRenderEntry | None,
+    reuse_source: Path,
+    output: Path,
+    moved_or_removed: set[str],
+    added_keys: set[str],
+) -> _RenderOutcome | None:
+    if entry is None or not candidate.xml_sha256:
+        return None
+    if (
+        entry.xml_sha256 != candidate.xml_sha256
+        or entry.source_format != candidate.source_format
+        or entry.urn != (candidate.metadata.urn or "")
+        or entry.codice_redazionale != (candidate.metadata.codice_redazionale or "")
+    ):
+        return None
+    if moved_or_removed and (
+        entry.internal_links > 0 or entry.external_links > 0 or entry.unresolved_links > 0
+    ):
+        return None
+    if added_keys:
+        if entry.unresolved_links > 0:
+            return None
+        if entry.external_links > 0:
+            if entry.external_keys is None or not added_keys.isdisjoint(entry.external_keys):
+                return None
+    source_file = reuse_source / candidate.repo_path
+    if not source_file.is_file():
+        return None
+    try:
+        raw_md = source_file.read_bytes()
+    except OSError:
+        return None
+    if hashlib.sha256(raw_md).hexdigest() != entry.md_sha256:
+        return None
+    target = output / candidate.repo_path
+    _ensure_parent_dir(target)
+    target.write_bytes(raw_md)
+    return _RenderOutcome(
+        repo_path=candidate.repo_path,
+        collection=candidate.collection,
+        source=str(candidate.xml_path),
+        converted=True,
+        articles=entry.articles,
+        internal_links=entry.internal_links,
+        external_links=entry.external_links,
+        unresolved_links=entry.unresolved_links,
+        unsupported_tags=entry.unsupported_tags,
+        sha256=entry.md_sha256,
+        has_urn=bool(entry.urn),
+        has_editorial_code=bool(entry.codice_redazionale),
+        urn=entry.urn,
+        codice_redazionale=entry.codice_redazionale,
+        source_format=entry.source_format,
+        xml_sha256=entry.xml_sha256,
+        external_keys=entry.external_keys,
+    )
 
 
 def _render_to_outcome(
@@ -272,6 +574,8 @@ def _render_to_outcome(
         repo_path=candidate.repo_path,
         collection=candidate.collection,
         source=str(candidate.xml_path),
+        source_format=candidate.source_format,
+        xml_sha256=candidate.xml_sha256,
     )
     try:
         fm, markdown, stats = akn_xml_to_markdown(
@@ -284,19 +588,22 @@ def _render_to_outcome(
             raise ValueError(f"rendered identity differs from discovery for {candidate.source}")
         if not markdown.partition("---\n")[2].strip("-\n "):
             raise ValueError("empty rendered document")
+        encoded = markdown.encode("utf-8")
         target = Path(output_dir) / candidate.repo_path
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(markdown, encoding="utf-8", newline="\n")
+        _ensure_parent_dir(target)
+        target.write_bytes(encoded)
         outcome.converted = True
         outcome.articles = stats.articles
         outcome.internal_links = stats.internal_links
         outcome.external_links = stats.external_links
         outcome.unresolved_links = stats.unresolved_links
         outcome.unsupported_tags = tuple(stats.unsupported_tags or ())
-        outcome.sha256 = hashlib.sha256(markdown.encode()).hexdigest()
+        outcome.sha256 = hashlib.sha256(encoded).hexdigest()
         outcome.has_urn = bool(fm.urn)
         outcome.has_editorial_code = bool(fm.codice_redazionale)
         outcome.urn = fm.urn or ""
+        outcome.codice_redazionale = fm.codice_redazionale or ""
+        outcome.external_keys = _extract_external_keys(markdown, stats.external_links)
     except Exception as exc:
         outcome.error = ConversionError(
             str(candidate.xml_path), str(exc), candidate.collection, "render_error"
@@ -340,6 +647,7 @@ def _init_render_worker(root: Path, output: str, urn_index: dict[str, str] | Non
     global _RENDER_ARCHIVE_ROOT, _RENDER_OUTPUT, _RENDER_URN_INDEX
     _RENDER_ARCHIVE_ROOT = root
     _RENDER_OUTPUT = output
+    _RENDER_CREATED_DIRS.clear()
     if urn_index is not None:
         _RENDER_URN_INDEX = urn_index
 
@@ -398,24 +706,72 @@ def render_candidates(
     report: ConversionReport,
     archive_root: Path | None = None,
     carried_index: dict[str, str] | None = None,
+    *,
+    reuse_source: Path | None = None,
+    render_cache_path: Path | None = None,
+    deadline_monotonic: float | None = None,
 ) -> dict[str, str]:
     urn_index = {candidate.metadata.urn or "": candidate.repo_path for candidate in candidates}
     urn_index.update(carried_index or {})
     _add_date_number_aliases(urn_index)
     output.mkdir(parents=True, exist_ok=True)
+    _RENDER_CREATED_DIRS.clear()
+
+    cached_entries: dict[str, _CachedRenderEntry] = {}
+    moved_or_removed: set[str] = set()
+    added_keys: set[str] = set()
+    if reuse_source is not None and render_cache_path is not None:
+        cached_entries, moved_or_removed, added_keys = _load_render_cache(
+            render_cache_path, urn_index
+        )
+
+    reused_count = 0
+    fresh_outcomes: list[_RenderOutcome] = []
+
+    def check_deadline() -> None:
+        if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+            raise SnapshotDeadlineReached("render")
+
+    def apply_and_record(outcome: _RenderOutcome) -> None:
+        _apply_outcome(report, outcome)
+        if render_cache_path is not None and outcome.converted and outcome.xml_sha256:
+            fresh_outcomes.append(outcome)
 
     def render(candidate: Candidate, content: str) -> None:
-        _apply_outcome(report, _render_to_outcome(candidate, content, urn_index, str(output)))
+        apply_and_record(_render_to_outcome(candidate, content, urn_index, str(output)))
 
-    local_candidates = []
+    local_candidates: list[Candidate] = []
     archive_candidates: dict[str, list[Candidate]] = {}
-    for candidate in sorted(candidates, key=lambda c: c.repo_path):
+    for index, candidate in enumerate(sorted(candidates, key=lambda c: c.repo_path)):
+        if index % 512 == 0:
+            check_deadline()
+        if reuse_source is not None and cached_entries:
+            reused = _try_reuse_cached_render(
+                candidate,
+                cached_entries.get(candidate.repo_path),
+                reuse_source,
+                output,
+                moved_or_removed,
+                added_keys,
+            )
+            if reused is not None:
+                _apply_outcome(report, reused)
+                reused_count += 1
+                continue
         if candidate.archive_name is None:
             local_candidates.append(candidate)
         else:
             archive_candidates.setdefault(candidate.archive_name, []).append(candidate)
 
-    for candidate in local_candidates:
+    if reused_count:
+        logger.info(
+            "Render cache reused %d/%d unchanged documents (%d to render)",
+            reused_count, len(candidates), len(candidates) - reused_count,
+        )
+
+    for index, candidate in enumerate(local_candidates):
+        if index % 256 == 0:
+            check_deadline()
         if candidate.content is not None:
             render(candidate, candidate.content)
         else:
@@ -424,12 +780,16 @@ def render_candidates(
     global _RENDER_URN_INDEX
     with ExitStack() as stack:
         pool = None
+        render_batch_size = max(WORKER_PROCESSES * 256, 1024)
         for archive_name, grouped in sorted(archive_candidates.items()):
+            check_deadline()
             if archive_root is None:
                 raise RuntimeError(f"archive root is required for {archive_name}")
             if len(grouped) < RENDER_POOL_MIN_MEMBERS:
                 with ZipFile(archive_root / archive_name) as archive:
-                    for candidate in grouped:
+                    for index, candidate in enumerate(grouped):
+                        if index % 256 == 0:
+                            check_deadline()
                         if candidate.member_name is None:
                             raise RuntimeError(f"missing ZIP member reference for {candidate.source}")
                         render(candidate, _source_xml_text(archive.read(candidate.member_name)))
@@ -452,8 +812,23 @@ def render_candidates(
                     initializer=_init_render_worker,
                     initargs=(archive_root, str(output), None if fork else urn_index),
                 ))
-            for outcome in pool.map(_render_archive_member, grouped, chunksize=64):
-                _apply_outcome(report, outcome)
+            if deadline_monotonic is None:
+                for outcome in pool.map(_render_archive_member, grouped, chunksize=64):
+                    apply_and_record(outcome)
+            else:
+                for offset in range(0, len(grouped), render_batch_size):
+                    check_deadline()
+                    batch = grouped[offset:offset + render_batch_size]
+                    for outcome in pool.map(_render_archive_member, batch, chunksize=64):
+                        apply_and_record(outcome)
+
+    if render_cache_path is not None:
+        _save_render_cache(
+            render_cache_path,
+            urn_index,
+            {candidate.repo_path for candidate in candidates if candidate.repo_path in report.hashes},
+            fresh_outcomes,
+        )
     return urn_index
 
 

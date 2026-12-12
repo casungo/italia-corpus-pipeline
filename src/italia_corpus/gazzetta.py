@@ -5,16 +5,20 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import threading
 import time
 import xml.etree.ElementTree as ET
 from datetime import date, datetime, timedelta, timezone
+from functools import cache
 from html.parser import HTMLParser
 from pathlib import Path
+from typing import Any
 from urllib.parse import parse_qs, urldefrag, urljoin, urlparse
 
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
+from urllib3.util.ssl_ import create_urllib3_context
 
 from .dataset import load_json, write_json
 from .supplemental import _akn_document
@@ -23,6 +27,48 @@ BASE = "https://www.gazzettaufficiale.it"
 SERIES = {"sg": "serie_generale", "s1": "corte_costituzionale",
           "s2": "unione_europea", "s3": "regioni", "s4": "concorsi",
           "s5": "contratti", "p2": "parte_seconda"}
+
+_ELI_ACT_PATH = re.compile(r"^/eli/id/(\d{4})/(\d{2})/(\d{2})/([^/]+)/")
+_ITALIAN_MONTHS = {
+    "gennaio": 1, "febbraio": 2, "marzo": 3, "aprile": 4,
+    "maggio": 5, "giugno": 6, "luglio": 7, "agosto": 8,
+    "settembre": 9, "ottobre": 10, "novembre": 11, "dicembre": 12,
+}
+_MONTH_PATTERN = "|".join(_ITALIAN_MONTHS)
+_HEADER_DATE_RE = re.compile(
+    rf"^(?P<kind>.+?)\s+(?P<day>\d{{1,2}})[°º]?\s+(?P<month>{_MONTH_PATTERN})\s+(?P<year>\d{{4}})"
+    r"(?:\s*,\s*n\.\s*(?P<number>\S+))?$",
+    re.IGNORECASE,
+)
+_HEADER_RANGE_RE = re.compile(
+    rf"^(?P<kind>.+?)\s+\d{{1,2}}[°º]?(?:\s+(?:{_MONTH_PATTERN}))?\s*-\s*"
+    rf"(?P<day>\d{{1,2}})[°º]?\s+(?P<month>{_MONTH_PATTERN})\s+(?P<year>\d{{4}})$",
+    re.IGNORECASE,
+)
+_LEADING_NUMBER_RE = re.compile(r"^N\.\s*(?P<number>\S+)\s+(?P<rest>.+)$", re.IGNORECASE)
+_REFERENCE_DATE_RE = re.compile(r"\bdel\s+(\d{1,2})-(\d{1,2})-(\d{4})\b")
+_ARTICLE_HEADING_RE = re.compile(
+    r"^\s*Art(?:icolo|\.)\s+([0-9]+(?:-[A-Za-z0-9]+)?)\s*\.?\s*$",
+    re.IGNORECASE,
+)
+
+
+class DeadlineReached(RuntimeError):
+    """Raised when an operation reaches the configured monotonic deadline."""
+
+
+def act_url_identity(url: str) -> tuple[str, str] | None:
+    """Extract (codice_redazionale, publication_date) directly from an official act URL."""
+    parsed = urlparse(url)
+    query = parse_qs(parsed.query)
+    code = query.get("atto.codiceRedazionale", [""])[0].strip()
+    published = query.get("atto.dataPubblicazioneGazzetta", [""])[0].strip()
+    if code and len(published) == 10 and published[4:5] == "-" and published[7:8] == "-":
+        return code, published
+    if match := _ELI_ACT_PATH.match(parsed.path):
+        year, month, day, eli_code = match.groups()
+        return eli_code, f"{year}-{month}-{day}"
+    return None
 
 
 class Page(HTMLParser):
@@ -105,6 +151,213 @@ class Body(HTMLParser):
         return "\n".join(line.rstrip() for line in "".join(self.parts).splitlines()).strip()
 
 
+def _normalize_block_text(parts: list[str]) -> str:
+    return "\n".join(line.rstrip() for line in "".join(parts).splitlines()).strip()
+
+
+def _parse_italian_date(day: str, month: str, year: str) -> str:
+    month_num = _ITALIAN_MONTHS.get(month.casefold())
+    if month_num is None:
+        return ""
+    try:
+        return date(int(year), month_num, int(day)).isoformat()
+    except ValueError:
+        return ""
+
+
+def _extract_article_label(text: str, index: int) -> str:
+    for line in text.splitlines()[:15]:
+        if match := _ARTICLE_HEADING_RE.match(line):
+            return match.group(1)
+    return str(index)
+
+
+def _looks_like_article_start(text: str) -> bool:
+    return any(_ARTICLE_HEADING_RE.match(line) for line in text.splitlines()[:5])
+
+
+class FullAct(HTMLParser):
+    """Parse Gazzetta Ufficiale's single-request full-act HTML (stampa / vediMenuHTML)."""
+
+    def __init__(self, text: str):
+        super().__init__(convert_charrefs=True)
+        self.has_header = False
+        self.has_wrapper = False
+        self._head_depth = 0
+        self._wrapper_depth = 0
+        self._in_grassetto = False
+        self._in_h1 = False
+        self._in_head_pre = False
+        self._in_ref = False
+        self._block_depth = 0
+        self._current_block: list[str] = []
+        self._current_graphical = False
+        self._head_parts: list[str] = []
+        self._title_parts: list[str] = []
+        self._ref_parts: list[str] = []
+        self.blocks: list[tuple[str, bool]] = []
+        self.pdf_links: set[str] = set()
+        self.feed(text)
+
+    def handle_starttag(self, tag, attrs):
+        values = dict(attrs)
+        classes = (values.get("class") or "").split()
+        if tag == "a" and (href := values.get("href")):
+            path = urlparse(href).path.lower()
+            if path.endswith(("/caricapdf", ".pdf")):
+                self.pdf_links.add(official_url(href))
+
+        if tag == "div":
+            if values.get("id") == "testa_atto_preview":
+                self.has_header = True
+                self._head_depth = 1
+                return
+            if self._head_depth:
+                self._head_depth += 1
+            if "wrapper_pre" in classes:
+                self.has_wrapper = True
+                self._wrapper_depth = 1
+                return
+            if self._wrapper_depth:
+                self._wrapper_depth += 1
+                if self._block_depth:
+                    self._block_depth += 1
+                elif "bodyTesto" in classes:
+                    self._block_depth = 1
+                    self._current_block = []
+                    self._current_graphical = False
+                return
+
+        if self._head_depth:
+            if tag == "p" and "grassetto" in classes:
+                self._in_grassetto = True
+                self._head_parts.append(" ")
+            elif tag == "h1":
+                self._in_h1 = True
+            elif tag == "pre":
+                self._in_head_pre = True
+            elif tag == "span" and "riferimento" in classes:
+                self._in_ref = True
+            return
+
+        if self._wrapper_depth:
+            if tag == "pre":
+                if not self._block_depth:
+                    self._current_block = []
+                    self._current_graphical = False
+                self._block_depth += 1
+            elif self._block_depth and tag in {"br", "p", "tr", "li"}:
+                self._current_block.append("\n")
+            elif self._block_depth and tag in {"td", "th"}:
+                self._current_block.append(" | ")
+
+    def handle_endtag(self, tag):
+        if self._head_depth:
+            if tag == "div":
+                self._head_depth -= 1
+                if not self._head_depth:
+                    self._in_grassetto = self._in_h1 = self._in_head_pre = self._in_ref = False
+            elif tag == "p" and self._in_grassetto:
+                self._in_grassetto = False
+            elif tag == "h1" and self._in_h1:
+                self._in_h1 = False
+            elif tag == "pre" and self._in_head_pre:
+                self._in_head_pre = False
+            elif tag == "span" and self._in_ref:
+                self._in_ref = False
+            return
+
+        if self._wrapper_depth:
+            if self._block_depth and tag in {"pre", "div"}:
+                self._block_depth -= 1
+                if not self._block_depth:
+                    text = _normalize_block_text(self._current_block)
+                    self.blocks.append((text, self._current_graphical))
+                    self._current_block = []
+                    self._current_graphical = False
+            if tag == "div":
+                self._wrapper_depth -= 1
+
+    def handle_data(self, data):
+        if self._head_depth:
+            if self._in_grassetto and not self._in_h1:
+                self._head_parts.append(data)
+            elif self._in_head_pre:
+                self._title_parts.append(data)
+            elif self._in_ref:
+                self._ref_parts.append(data)
+            return
+        if self._block_depth:
+            if "formato grafico" in data.casefold():
+                self._current_graphical = True
+            self._current_block.append(data)
+
+    @property
+    def title(self) -> str:
+        return " ".join("".join(self._title_parts).split())
+
+    @property
+    def reference(self) -> str:
+        return " ".join("".join(self._ref_parts).split())
+
+    def verify_publication_date(self, publication: str) -> bool:
+        match = _REFERENCE_DATE_RE.search(self.reference)
+        if not match:
+            return True
+        day, month, year = match.groups()
+        try:
+            return date(int(year), int(month), int(day)).isoformat() == publication
+        except ValueError:
+            return False
+
+    def parse_header(self) -> tuple[str, str, str]:
+        """Return (type, iso_date, number) parsed from testa_atto_preview."""
+        header = " ".join("".join(self._head_parts).replace("\xa0", " ").split())
+        if not header:
+            return "ATTO", "", ""
+        number = ""
+        if lead := _LEADING_NUMBER_RE.match(header):
+            number = lead.group("number").strip().rstrip(",")
+            header = lead.group("rest").strip()
+        if match := _HEADER_RANGE_RE.match(header):
+            kind = match.group("kind").strip()
+            iso = _parse_italian_date(match.group("day"), match.group("month"), match.group("year"))
+            return kind or "ATTO", iso, number
+        if match := _HEADER_DATE_RE.match(header):
+            kind = match.group("kind").strip()
+            iso = _parse_italian_date(match.group("day"), match.group("month"), match.group("year"))
+            if match.group("number"):
+                number = match.group("number").strip().rstrip(",")
+            return kind or "ATTO", iso, number
+        return header, "", number
+
+    def extract_articles(self, *, paired_notes: bool) -> tuple[list[tuple[str, str]], bool]:
+        """Return ([(label, text), ...], text_complete) from wrapper_pre blocks."""
+        has_graphical = bool(self.pdf_links) or any(flag for _, flag in self.blocks)
+        merged: list[str] = []
+        if paired_notes and len(self.blocks) % 2 == 0:
+            for idx in range(0, len(self.blocks), 2):
+                body_text = self.blocks[idx][0]
+                note_text = self.blocks[idx + 1][0]
+                if body_text and note_text and not _looks_like_article_start(note_text):
+                    merged.append(f"{body_text}\n\n{note_text}")
+                elif body_text and note_text:
+                    merged.append(body_text)
+                    merged.append(note_text)
+                elif body_text:
+                    merged.append(body_text)
+                elif note_text:
+                    merged.append(note_text)
+        else:
+            merged = [text for text, _ in self.blocks if text]
+
+        articles = [
+            (_extract_article_label(text, index), text)
+            for index, text in enumerate(merged, 1)
+        ]
+        return articles, not has_graphical
+
+
 def official_url(url: str) -> str:
     url = urldefrag(urljoin(BASE, url))[0]
     parts = urlparse(url)
@@ -114,51 +367,285 @@ def official_url(url: str) -> str:
 
 
 def reject_error_page(data: bytes, url: str, *, status_code: int = 200) -> None:
-    if b"Request Rejected" in data[:4096] or b"<title>Access Denied" in data[:4096]:
+    if re.search(
+        rb"request rejected|<title[^>]*>\s*(?:access denied|just a moment|captcha)"
+        rb"|/cdn-cgi/challenge-platform/", data[:4096], re.IGNORECASE,
+    ):
         raise ValueError(f"Gazzetta rejected the request (HTTP {status_code} error page): {url}")
 
 
+@cache
+def _archive_tls_context():
+    context = create_urllib3_context()
+    context.load_verify_locations(requests.certs.where())
+    return context
+
+
+class _ArchiveAdapter(HTTPAdapter):
+    """Reuse the verified CA store even when the origin closes each connection."""
+
+    def build_connection_pool_key_attributes(self, request, verify, cert=None):
+        host, pool = super().build_connection_pool_key_attributes(request, verify, cert)
+        if verify is True and not cert:
+            pool["ssl_context"] = _archive_tls_context()
+        return host, pool
+
+    def cert_verify(self, conn, url, verify, cert):
+        if verify is True and not cert and conn.conn_kw.get("ssl_context") is not None:
+            # Supplying ca_certs as well would reload every CA on every handshake.
+            conn.cert_reqs = "CERT_REQUIRED"
+            return
+        super().cert_verify(conn, url, verify, cert)
+
+
 class Collector:
-    def __init__(self, destination: Path):
+    def __init__(
+        self,
+        destination: Path,
+        *,
+        pacer: Any | None = None,
+        cache_http: bool = True,
+        fast_full_act: bool = False,
+    ):
         self.destination = destination
+        self.pacer = pacer
+        self.cache_http = cache_http
+        self.fast_full_act = fast_full_act
         self.cache = destination / "http"
-        self.cache.mkdir(parents=True, exist_ok=True)
+        if cache_http:
+            self.cache.mkdir(parents=True, exist_ok=True)
         self.session = requests.Session()
         self.session.headers["User-Agent"] = "ItaliaCorpus/2 (public legal research; cached requests)"
-        self.session.mount("https://", HTTPAdapter(max_retries=Retry(
+        self.session.headers["Accept-Encoding"] = "gzip, deflate"
+        retries = 0 if pacer is not None else Retry(
             total=3, backoff_factor=1, status_forcelist=[429, 500, 502, 503, 504],
-        )))
+        )
+        adapter = _ArchiveAdapter if fast_full_act else HTTPAdapter
+        self.session.mount(
+            "https://",
+            adapter(pool_connections=32, pool_maxsize=32, max_retries=retries),
+        )
+
+    def _pacer_wait(self, deadline_monotonic: float | None = None) -> None:
+        if self.pacer is None:
+            return
+        if deadline_monotonic is not None:
+            try:
+                self.pacer.wait(deadline_monotonic=deadline_monotonic)
+                return
+            except TypeError:
+                pass
+        self.pacer.wait()
+
+    def _pacer_success(self) -> None:
+        if self.pacer is not None:
+            callback = getattr(self.pacer, "on_success", None)
+            if callback is not None:
+                callback()
 
     def get(self, url: str, *, refresh: bool = False) -> bytes:
         return self.request(url, refresh=refresh)
 
-    def request(self, url: str, *, data: dict | None = None, refresh: bool = False) -> bytes:
+    def request(
+        self,
+        url: str,
+        *,
+        data: dict | None = None,
+        refresh: bool = False,
+        deadline_monotonic: float | None = None,
+    ) -> bytes:
         url = official_url(url)
-        key = url if data is None else url + json.dumps(data, sort_keys=True)
-        path = self.cache / hashlib.sha256(key.encode()).hexdigest()
-        if path.is_file() and not refresh:
-            cached = path.read_bytes()
-            reject_error_page(cached, url)
-            return cached
-        for _ in range(5):
-            response = (self.session.get(url, timeout=(10, 45), allow_redirects=False) if data is None else
-                        self.session.post(url, data=data, timeout=(10, 45), allow_redirects=False))
+        path: Path | None = None
+        if self.cache_http:
+            key = url if data is None else url + json.dumps(data, sort_keys=True)
+            path = self.cache / hashlib.sha256(key.encode()).hexdigest()
+            if path.is_file() and not refresh:
+                cached = path.read_bytes()
+                reject_error_page(cached, url)
+                return cached
+        retries = 0
+        for _ in range(8):
+            if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+                raise DeadlineReached("Gazzetta request reached deadline")
+            self._pacer_wait(deadline_monotonic)
+            if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+                raise DeadlineReached("Gazzetta request reached deadline")
+            try:
+                response = (self.session.get(url, timeout=(10, 45), allow_redirects=False) if data is None else
+                            self.session.post(url, data=data, timeout=(10, 45), allow_redirects=False))
+            except requests.RequestException:
+                if self.pacer is not None and retries < 3:
+                    self.pacer.backoff()
+                    retries += 1
+                    continue
+                raise
+            try:
+                reject_error_page(
+                    response.content, url, status_code=getattr(response, "status_code", 200),
+                )
+            except ValueError:
+                if self.pacer is not None:
+                    self.pacer.backoff(response.headers.get("Retry-After"), blocked=True)
+                raise
             if response.is_redirect:
                 url = official_url(urljoin(url, response.headers["Location"]))
                 if response.status_code in {301, 302, 303}:
                     data = None
                 continue
+            if self.pacer is not None and (
+                response.status_code in {403, 429} or 500 <= response.status_code < 600
+            ):
+                retries += 1
+                blocked = response.status_code == 403 or retries >= 3
+                self.pacer.backoff(response.headers.get("Retry-After"), blocked=blocked)
+                if not blocked:
+                    continue
             response.raise_for_status()
-            reject_error_page(response.content, url)
-            temporary = path.with_suffix(".tmp")
-            temporary.write_bytes(response.content)
-            temporary.replace(path)
-            time.sleep(0.15)
+            self._pacer_success()
+            if path is not None:
+                temporary = path.with_suffix(f".{threading.get_ident()}.tmp")
+                temporary.write_bytes(response.content)
+                temporary.replace(path)
+            if self.pacer is None:
+                time.sleep(0.15)
             return response.content
         raise ValueError("too many Gazzetta redirects")
-    def acquire_act(self, url: str, series: str) -> dict:
+
+    def _write_act_record(
+        self,
+        source: dict[str, str],
+        articles: list[tuple[str, str]],
+        series: str,
+        *,
+        resources: list[dict],
+        text_complete: bool,
+        empty_sections: list[dict],
+        identity_source: str,
+    ) -> dict:
+        root = _akn_document(source, articles)
+        xml_data = ET.tostring(root, encoding="utf-8", xml_declaration=True)
+        target = self.destination / "xml" / series / f"{source['publication_date']}-{source['code']}.xml"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        temporary = target.with_suffix(f".{threading.get_ident()}.tmp")
+        temporary.write_bytes(xml_data)
+        temporary.replace(target)
+        return source | {
+            "path": str(target.relative_to(self.destination)),
+            "resources": resources,
+            "articles": len(articles),
+            "series": series,
+            "text_complete": text_complete,
+            "empty_sections": empty_sections,
+            "identity_source": identity_source,
+            "xml_bytes": len(xml_data),
+            "xml_sha256": hashlib.sha256(xml_data).hexdigest(),
+        }
+
+    def _acquire_act_fast(
+        self,
+        url: str,
+        series: str,
+        *,
+        deadline_monotonic: float | None = None,
+    ) -> dict | None:
+        identity = act_url_identity(url)
+        if identity is None or series not in SERIES:
+            return None
+        code, publication = identity
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]*", code):
+            return None
+        try:
+            pub_date = date.fromisoformat(publication)
+        except ValueError:
+            return None
+
+        serie_name = SERIES[series]
+        if series == "s1":
+            endpoint = (
+                f"{BASE}/atto/vediMenuHTML?atto.dataPubblicazioneGazzetta={publication}"
+                f"&atto.codiceRedazionale={code}&tipoSerie={serie_name}&tipoVigenza=originario"
+            )
+            post_data = None
+            paired_notes = False
+        else:
+            endpoint = f"{BASE}/atto/stampa/{serie_name}/originario"
+            post_data = {
+                "dataPubblicazioneGazzetta": publication,
+                "codiceRedazionale": code,
+                "creaHTML": "Visualizza",
+                "annoVigenza": str(pub_date.year),
+                "meseVigenza": str(pub_date.month),
+                "giornoVigenza": str(pub_date.day),
+                "noteSelected": "1",
+            }
+            paired_notes = True
+
+        try:
+            raw = self.request(endpoint, data=post_data, deadline_monotonic=deadline_monotonic)
+        except requests.HTTPError as exc:
+            status = exc.response.status_code if exc.response is not None else None
+            if status == 404 or (status == 500 and self.pacer is None):
+                return None
+            raise
+
+        parsed = FullAct(raw.decode("utf-8"))
+        if not (parsed.has_header and parsed.has_wrapper and parsed.verify_publication_date(publication)):
+            return None
+        articles, text_complete = parsed.extract_articles(paired_notes=paired_notes)
+        if not articles:
+            return None
+        kind, doc_date, doc_number = parsed.parse_header()
+        resources: list[dict] = [
+            {"url": endpoint, "sha256": hashlib.sha256(raw).hexdigest()},
+        ]
+        if parsed.pdf_links:
+            resources.extend(
+                {"url": pdf_url, "format": "pdf", "text_status": "not_extracted"}
+                for pdf_url in sorted(parsed.pdf_links)
+            )
+        source = {
+            "code": code,
+            "date": doc_date,
+            "publication_date": publication,
+            "number": doc_number,
+            "type": kind,
+            "title": parsed.title,
+            "urn": f"urn:gu:{series}:{publication};{code}",
+            "publisher": "Gazzetta Ufficiale",
+            "url": url,
+            "acquired_at": datetime.now(timezone.utc).isoformat(),
+        }
+        return self._write_act_record(
+            source,
+            articles,
+            series,
+            resources=resources,
+            text_complete=text_complete,
+            empty_sections=[],
+            identity_source="official URL and full-act print view",
+        )
+
+    def acquire_act(
+        self,
+        url: str,
+        series: str,
+        *,
+        deadline_monotonic: float | None = None,
+        fast_full_act: bool | None = None,
+    ) -> dict:
         url = official_url(url)
-        raw = self.get(url)
+        use_fast = self.fast_full_act if fast_full_act is None else fast_full_act
+        if use_fast:
+            fast_record = self._acquire_act_fast(url, series, deadline_monotonic=deadline_monotonic)
+            if fast_record is not None:
+                return fast_record
+        if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+            raise DeadlineReached("Gazzetta act acquisition reached deadline")
+        raw = (
+            self.request(url, deadline_monotonic=deadline_monotonic)
+            if deadline_monotonic is not None
+            else self.get(url)
+        )
         page = Page(raw.decode("utf-8"))
         metadata = page.metadata
         code = metadata.get("eli:id_local")
@@ -183,7 +670,14 @@ class Collector:
         body_urls: list[tuple[str, str]] = []
         tree_urls = [u for u in page.frames if "caricaAlberoArticoli" in u]
         for tree_url in tree_urls:
-            tree = Page(self.get(tree_url).decode("utf-8"))
+            if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+                raise DeadlineReached("Gazzetta act acquisition reached deadline")
+            tree_raw = (
+                self.request(tree_url, deadline_monotonic=deadline_monotonic)
+                if deadline_monotonic is not None
+                else self.get(tree_url)
+            )
+            tree = Page(tree_raw.decode("utf-8"))
             body_urls.extend((u, label) for u, label in tree.links if "caricaArticolo?" in u)
         if not body_urls:
             body_urls = [(u, "testo") for u in page.frames if "caricaArticoloDefault" in u]
@@ -195,7 +689,13 @@ class Collector:
         resources = [{"url": url, "sha256": hashlib.sha256(raw).hexdigest()}]
         seen_pdfs: set[str] = set()
         for index, (body_url, label) in enumerate(dict.fromkeys(body_urls), 1):
-            data = self.get(body_url)
+            if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+                raise DeadlineReached("Gazzetta act acquisition reached deadline")
+            data = (
+                self.request(body_url, deadline_monotonic=deadline_monotonic)
+                if deadline_monotonic is not None
+                else self.get(body_url)
+            )
             body = Body(data.decode("utf-8"))
             text = body.text()
             resources.append({"url": official_url(body_url), "sha256": hashlib.sha256(data).hexdigest()})
@@ -217,9 +717,9 @@ class Collector:
         if not kind:
             kind = next((parse_qs(urlparse(frame).query).get("atto.tipoProvvedimento", [""])[0]
                          for frame in page.frames if "caricaArticoloDefault" in frame), "ATTO")
-        cached_detail = self.cache / hashlib.sha256(url.encode()).hexdigest()
+        cached_detail = self.cache / hashlib.sha256(url.encode()).hexdigest() if self.cache_http else None
         acquired = datetime.fromtimestamp(cached_detail.stat().st_mtime, timezone.utc).isoformat() \
-            if cached_detail.is_file() else datetime.now(timezone.utc).isoformat()
+            if cached_detail and cached_detail.is_file() else datetime.now(timezone.utc).isoformat()
         source = {
             "code": code, "date": metadata.get("eli:date_document", ""),
             "publication_date": publication, "number": metadata.get("eli:number", ""),
@@ -227,18 +727,15 @@ class Collector:
             "urn": identifier, "publisher": "Gazzetta Ufficiale", "url": url,
             "acquired_at": acquired,
         }
-        root = _akn_document(source, articles)
-        target = self.destination / "xml" / series / f"{publication}-{code}.xml"
-        target.parent.mkdir(parents=True, exist_ok=True)
-        temporary = target.with_suffix(".tmp")
-        ET.ElementTree(root).write(temporary, encoding="utf-8", xml_declaration=True)
-        temporary.replace(target)
-        return source | {"path": str(target.relative_to(self.destination)),
-                         "resources": resources, "articles": len(articles), "series": series,
-                         "text_complete": text_complete, "empty_sections": empty_sections,
-                         "identity_source": identity_source,
-                         "xml_bytes": target.stat().st_size,
-                         "xml_sha256": hashlib.sha256(target.read_bytes()).hexdigest()}
+        return self._write_act_record(
+            source,
+            articles,
+            series,
+            resources=resources,
+            text_complete=text_complete,
+            empty_sections=empty_sections,
+            identity_source=identity_source,
+        )
 
 
 def collect(destination: Path, since: str | None = None, until: str | None = None,

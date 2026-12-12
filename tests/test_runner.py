@@ -36,6 +36,8 @@ def _configure_git_target(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> No
     monkeypatch.delenv("FULL_RUN_INTERVAL_SECONDS", raising=False)
     monkeypatch.delenv("CHECK_INTERVAL_SECONDS", raising=False)
     monkeypatch.delenv("HF_UPLOAD_TIMEOUT_SECONDS", raising=False)
+    monkeypatch.delenv("NORMATTIVA_HISTORY", raising=False)
+    monkeypatch.delenv("NORMATTIVA_STOP_AT", raising=False)
     monkeypatch.setenv("RUN_AT", "")
     monkeypatch.setenv("RUN_DAYS", "")
 
@@ -610,9 +612,12 @@ def test_gazzetta_archive_loop_sleeps_check_interval_after_complete_run(
     monkeypatch.setenv("GAZZETTA_RETRY_DELAY_SECONDS", "30")
     monkeypatch.setenv("GAZZETTA_RUN_AT", "")
     monkeypatch.setenv("GAZZETTA_RUN_DAYS", "")
+    monkeypatch.setenv("GAZZETTA_STOP_AT", "")
     monkeypatch.setenv("GAZZETTA_KINDS", "text")
     monkeypatch.setenv("GAZZETTA_SOURCES", "atto-serie_generale-originario,testuale-regioni")
     monkeypatch.delenv("GAZZETTA_FORCE_IPV4", raising=False)
+    monkeypatch.delenv("GAZZETTA_PUBLISH_HF", raising=False)
+    monkeypatch.delenv("GAZZETTA_HF_DATASET_REPO", raising=False)
 
     calls: list[dict[str, object]] = []
 
@@ -651,9 +656,12 @@ def test_gazzetta_archive_loop_retries_after_interrupted_or_failed_run(
     monkeypatch.setenv("GAZZETTA_RETRY_DELAY_SECONDS", "45")
     monkeypatch.setenv("GAZZETTA_RUN_AT", "")
     monkeypatch.setenv("GAZZETTA_RUN_DAYS", "")
+    monkeypatch.setenv("GAZZETTA_STOP_AT", "")
     monkeypatch.delenv("GAZZETTA_KINDS", raising=False)
     monkeypatch.delenv("GAZZETTA_SOURCES", raising=False)
     monkeypatch.delenv("GAZZETTA_FORCE_IPV4", raising=False)
+    monkeypatch.delenv("GAZZETTA_PUBLISH_HF", raising=False)
+    monkeypatch.delenv("GAZZETTA_HF_DATASET_REPO", raising=False)
     monkeypatch.delenv("ALERT_WEBHOOK_URL", raising=False)
 
     outcomes: list[object] = [
@@ -720,6 +728,7 @@ def test_gazzetta_archive_defaults_to_year_2000_and_supports_opt_in_hf_publish(
     monkeypatch.setenv("GAZZETTA_RETRY_DELAY_SECONDS", "10")
     monkeypatch.setenv("GAZZETTA_RUN_AT", "")
     monkeypatch.setenv("GAZZETTA_RUN_DAYS", "")
+    monkeypatch.setenv("GAZZETTA_STOP_AT", "")
     monkeypatch.setenv("GAZZETTA_SINCE_YEAR", "2005")
     monkeypatch.setenv("GAZZETTA_PUBLISH_HF", "true")
     monkeypatch.setenv("HF_DATASET_REPO", "owner/dataset")
@@ -775,6 +784,7 @@ def test_eurlex_archive_loop_handles_backfill_failures_and_opt_in_hf(
     monkeypatch.setenv("EURLEX_RETRY_DELAY_SECONDS", "20")
     monkeypatch.setenv("EURLEX_RUN_AT", "")
     monkeypatch.setenv("EURLEX_RUN_DAYS", "")
+    monkeypatch.setenv("EURLEX_STOP_AT", "")
     monkeypatch.setenv("EURLEX_TYPES", "R,L")
     monkeypatch.delenv("EURLEX_SINCE_YEAR", raising=False)
     monkeypatch.setenv("EURLEX_PUBLISH_HF", "true")
@@ -851,3 +861,130 @@ def test_archive_loops_wait_for_scheduled_slot_when_run_at_is_set(
 
     assert sleeps == [3600]
     assert heartbeat.is_file()
+
+
+def test_archive_loop_sleeps_until_next_slot_when_stop_at_cutoff_reached(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from italia_corpus import gazzetta_archive
+
+    heartbeat = tmp_path / "heartbeat"
+    monkeypatch.setenv("HEARTBEAT_FILE", str(heartbeat))
+    monkeypatch.delenv("RUNNER_STATE_FILE", raising=False)
+    monkeypatch.setenv("GAZZETTA_CHECK_INTERVAL_SECONDS", "86400")
+    monkeypatch.setenv("GAZZETTA_RETRY_DELAY_SECONDS", "900")
+    monkeypatch.setenv("GAZZETTA_RUN_AT", "")
+    monkeypatch.setenv("GAZZETTA_RUN_DAYS", "")
+    monkeypatch.setenv("GAZZETTA_STOP_AT", "17:45")
+    monkeypatch.delenv("GAZZETTA_PUBLISH_HF", raising=False)
+    monkeypatch.delenv("GAZZETTA_HF_DATASET_REPO", raising=False)
+
+    # 17:40 local -> only 300s left before 17:45; after cutoff hits, must sleep 86400 (next check), not 900.
+    wall = [time.mktime((2026, 12, 14, 17, 40, 0, 0, 0, -1))]
+    mono = [1000.0]
+    monkeypatch.setattr(runner.time, "time", lambda: wall[0])
+    monkeypatch.setattr(runner.time, "monotonic", lambda: mono[0])
+
+    seen_deadlines: list[float | None] = []
+
+    def fake_archive(destination: Path, **kwargs: object) -> dict[str, object]:
+        deadline = kwargs["deadline_monotonic"]
+        seen_deadlines.append(deadline)  # type: ignore[arg-type]
+        assert isinstance(deadline, float)
+        mono[0] = deadline  # simulate reaching 17:45 cutoff
+        return {"downloaded_this_run": 0, "bounded_or_interrupted": True, "windows": []}
+
+    monkeypatch.setattr(gazzetta_archive, "archive", fake_archive)
+    sleeps = _interrupt_on_sleep(monkeypatch)
+    with pytest.raises(KeyboardInterrupt):
+        runner.run_gazzetta_archive_loop(tmp_path / "acquisition")
+
+    assert seen_deadlines == [1300.0]
+    assert sleeps == [3600]  # hourly slice of wait_for_next_check (86400s), NOT 900s retry!
+    assert healthcheck.read_failures(healthcheck.state_path(heartbeat)) == 0
+    assert healthcheck.is_healthy()
+
+
+def test_normattiva_loop_pauses_cleanly_at_stop_at_deadline(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from italia_corpus.normattiva_pipeline import SnapshotDeadlineReached
+
+    _configure_git_target(monkeypatch, tmp_path)
+    monkeypatch.setenv("RUN_AT", "09:00")
+    monkeypatch.setenv("RUN_DAYS", "mon,thu")
+    monkeypatch.setenv("NORMATTIVA_STOP_AT", "18:00")
+    monkeypatch.setenv("RETRY_DELAY_SECONDS", "3600")
+    wall = [time.mktime((2026, 12, 14, 8, 59, 0, 0, 0, -1))]
+    mono = [1000.0]
+    monkeypatch.setattr(runner.time, "time", lambda: wall[0])
+    monkeypatch.setattr(runner.time, "monotonic", lambda: mono[0])
+
+    seen_deadlines: list[float | None] = []
+    sleeps: list[float] = []
+
+    def fake_snapshot(root: str, cache: Path, *, deadline_monotonic: float | None = None) -> None:
+        seen_deadlines.append(deadline_monotonic)
+        assert deadline_monotonic is not None
+        mono[0] = deadline_monotonic
+        raise SnapshotDeadlineReached(
+            "discovery", completed_collections=5, total_collections=23, saved_checkpoints=5
+        )
+
+    def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        wall[0] += seconds
+        mono[0] += seconds
+        if len(sleeps) >= 2:
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(runner, "run_normattiva_snapshot", fake_snapshot)
+    monkeypatch.setattr(runner, "send_alert", lambda *a, **kw: pytest.fail("Unexpected alert"))
+    monkeypatch.setattr(runner.time, "sleep", fake_sleep)
+
+    with pytest.raises(KeyboardInterrupt):
+        runner.run_normattiva_loop(str(tmp_path / "work"), tmp_path / "cache")
+
+    assert len(seen_deadlines) == 1 and seen_deadlines[0] is not None
+    assert sleeps[0] == 60  # initial wait 08:59 -> 09:00
+    assert sleeps[1] == 3600  # hourly slice of wait_for_next_check until Thu 09:00
+    heartbeat = healthcheck.heartbeat_path()
+    assert healthcheck.read_failures(healthcheck.state_path(heartbeat)) == 0
+    assert not (tmp_path / "state" / "last-full-run").exists()
+
+
+def test_archive_hf_publish_is_deferred_past_daily_cutoff(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    import sqlite3
+
+    heartbeat = tmp_path / "heartbeat"
+    acq = tmp_path / "acquisition"
+    acq.mkdir()
+    with sqlite3.connect(acq / "archive.sqlite") as db:
+        db.execute("CREATE TABLE acts (url TEXT, status TEXT, record TEXT)")
+        rec = {"urn": "urn:gu:sg:2024-01-01;1", "series": "sg", "articles": 1, "xml_sha256": "a" * 64}
+        db.execute(
+            "INSERT INTO acts VALUES ('https://www.gazzettaufficiale.it/1','complete',?)",
+            (json.dumps(rec),),
+        )
+        db.commit()
+
+    monkeypatch.setenv("HEARTBEAT_FILE", str(heartbeat))
+    monkeypatch.setattr(runner, "hf_token", lambda: "test-token")
+    monkeypatch.setattr(runner.time, "monotonic", lambda: 2000.0)
+    monkeypatch.setattr(
+        runner.subprocess, "run", lambda *a, **kw: pytest.fail("HF upload started past cutoff")
+    )
+
+    runner._publish_archive_to_hf(
+        acq,
+        heartbeat,
+        repo_id="owner/dataset",
+        config_name="gazzetta",
+        source_flag="--gazzetta",
+        deadline_monotonic=1900.0,
+    )
+    hf_state = json.loads(heartbeat.with_name(".hf-state.json").read_text())
+    assert hf_state["pending_watermark"] is not None
+    assert hf_state["published_watermark"] is None

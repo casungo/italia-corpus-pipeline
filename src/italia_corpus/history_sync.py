@@ -6,8 +6,9 @@ import fcntl
 import hashlib
 import json
 import sqlite3
+import time
 import zlib
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from contextlib import closing
 from datetime import date, datetime
 from pathlib import Path
@@ -15,7 +16,7 @@ from pathlib import Path
 import requests
 
 from .config import WORKER_PROCESSES, logger
-from .converter import worker_mp_context
+from .converter import SnapshotDeadlineReached, worker_mp_context
 from .git_ops import git
 from .history import (
     START,
@@ -46,12 +47,19 @@ def _key(name: str) -> str:
     return "Codici" if name == "Codici" else hashlib.sha256(name.encode()).hexdigest()
 
 
-def _discover(root: Path, selected: set[str]) -> tuple[dict, dict]:
+def _discover(
+    root: Path,
+    selected: set[str],
+    *,
+    deadline_monotonic: float | None = None,
+) -> tuple[dict, dict]:
     """One fingerprint per format. A creation date alone never invalidates an archive."""
     inventory: dict = {}
     names: dict[str, str] = {}
     with requests.Session() as session:
         for row in fetch_predefined_collections():
+            if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+                raise SnapshotDeadlineReached("history_discover")
             name = collection_download_params(row)["nome"]
             kind = str(row.get("formatoCollezione") or "").strip().upper()
             if not name or kind not in {"O", "M", "V"} or (selected and name not in selected):
@@ -66,9 +74,12 @@ def _discover(root: Path, selected: set[str]) -> tuple[dict, dict]:
         raise QualityGateError(f"Missing Normattiva collections: {sorted(selected - names.keys())}")
     by_key = {key: name for name, key in names.items()}
     paths: dict = {}
+    pending: list[tuple[str, str, dict, Path, dict, bool]] = []
     for archive, fingerprint in sorted(inventory.items()):
+        if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+            raise SnapshotDeadlineReached("history_download")
         name = by_key[archive[:-2]]
-        reliable = fingerprint["etag"] and fingerprint["length"]
+        reliable = bool(fingerprint["etag"] and fingerprint["length"])
         token = hashlib.sha256(json.dumps(fingerprint, sort_keys=True).encode()).hexdigest()
         directory = root / "archives" / token
         path = directory / f"{archive}.zip"
@@ -77,10 +88,32 @@ def _discover(root: Path, selected: set[str]) -> tuple[dict, dict]:
             # Never reuse a previous transfer on the strength of the edition date.
             path.unlink(missing_ok=True)
         if not path.exists() or path.stat().st_size != fingerprint["length"]:
+            pending.append((name, archive, params, path, fingerprint, reliable))
+        paths.setdefault(name, {})[archive[-1]] = path
+
+    def fetch_one(task: tuple[str, str, dict, Path, dict, bool]) -> None:
+        name, _archive, params, path, fingerprint, reliable = task
+        if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+            raise SnapshotDeadlineReached("history_download")
+        if deadline_monotonic is not None:
+            _download(params, path, path, deadline_monotonic=deadline_monotonic)
+        else:
             _download(params, path, path)
         if reliable and path.stat().st_size != fingerprint["length"]:
             raise QualityGateError(f"Archive length changed during download: {name}")
-        paths.setdefault(name, {})[archive[-1]] = path
+
+    if len(pending) > 1:
+        with ThreadPoolExecutor(max_workers=min(4, len(pending))) as pool:
+            futures = [pool.submit(fetch_one, task) for task in pending]
+            try:
+                for future in futures:
+                    future.result()
+            except BaseException:
+                for future in futures:
+                    future.cancel()
+                raise
+    elif len(pending) == 1:
+        fetch_one(pending[0])
     return paths, inventory
 
 
@@ -89,6 +122,9 @@ def _index(
     archives: dict[str, dict[str, Path]],
     fingerprints: dict,
     workers: int,
+    *,
+    recovery_dir: Path | None = None,
+    deadline_monotonic: float | None = None,
 ) -> dict[str, str]:
     _schema(db)
     db.execute("CREATE TABLE IF NOT EXISTS plans (name TEXT PRIMARY KEY, plan TEXT)")
@@ -100,6 +136,8 @@ def _index(
         for name, paths in archives.items():
             identities = None
             for kind, path in paths.items():
+                if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+                    raise SnapshotDeadlineReached("history_index")
                 archive = f"{_key(name)}-{kind}"
                 if path.stem != archive:
                     raise QualityGateError(f"Invalid archive key: {path}")
@@ -124,7 +162,17 @@ def _index(
                 if known.get(archive) != digest or archive not in complete:
                     if name == "Codici" and "V" in paths and identities is None:
                         identities = _identities(paths["V"])
-                    _index_members(db, pool, path, identities)
+                    if deadline_monotonic is not None or recovery_dir is not None:
+                        _index_members(
+                            db,
+                            pool,
+                            path,
+                            identities,
+                            recovery_dir=recovery_dir,
+                            deadline_monotonic=deadline_monotonic,
+                        )
+                    else:
+                        _index_members(db, pool, path, identities)
                 db.execute("INSERT OR REPLACE INTO indexed VALUES (?,?)", (archive, token))
                 db.commit()
     return sources
@@ -342,6 +390,7 @@ def sync_history(
     archives: dict[str, dict[str, Path]] | None = None,
     dry_run: bool = False,
     workers: int = WORKER_PROCESSES,
+    deadline_monotonic: float | None = None,
 ) -> dict:
     if not START <= until <= datetime.now(ROME).date():
         raise ValueError("Invalid history cutoff")
@@ -349,7 +398,10 @@ def sync_history(
     root.mkdir(parents=True, exist_ok=True)
     with (root / "sync.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        return _sync(root, until, selected, archives, dry_run, workers)
+        return _sync(
+            root, until, selected, archives, dry_run, workers,
+            deadline_monotonic=deadline_monotonic,
+        )
 
 
 def _sync(
@@ -359,14 +411,30 @@ def _sync(
     archives: dict | None,
     dry_run: bool,
     workers: int,
+    *,
+    deadline_monotonic: float | None = None,
 ) -> dict:
     download = archives is None
     fingerprints: dict = {}
     try:
         if archives is None:
-            archives, fingerprints = _discover(root, selected or set())
+            if deadline_monotonic is not None:
+                archives, fingerprints = _discover(
+                    root, selected or set(), deadline_monotonic=deadline_monotonic
+                )
+            else:
+                archives, fingerprints = _discover(root, selected or set())
         with closing(sqlite3.connect(root / "history.sqlite")) as db:
-            sources = _index(db, archives, fingerprints, workers)
+            sources = _index(
+                db,
+                archives,
+                fingerprints,
+                workers,
+                recovery_dir=root / "recovery" if download else None,
+                deadline_monotonic=deadline_monotonic,
+            )
+            if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+                raise SnapshotDeadlineReached("history_plan")
             saved = root / "report.json"
             previous = json.loads(saved.read_text()) if saved.exists() else {}
             if previous.get("until", "") > str(until):
@@ -406,6 +474,8 @@ def _sync(
                     db, archives, until, direct, download, fingerprints, assigned
                 )
                 db.commit()
+                if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+                    raise SnapshotDeadlineReached("history_advance")
                 due = [
                     row[0]
                     for row in db.execute(
@@ -430,6 +500,8 @@ def _sync(
                 "Normattiva history: %d acts, %d new changes", result["acts"], result["added"]
             )
             return result
+    except SnapshotDeadlineReached:
+        raise
     except Exception as error:
         _save(root / "failure.json", {"until": str(until), "reason": str(error)})
         raise

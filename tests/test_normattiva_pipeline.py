@@ -1986,13 +1986,20 @@ def test_stage_snapshot_copies_only_added_and_modified_acts(tmp_path: Path, monk
         git_ops.git(args, str(clone))
     copied = []
     copy2 = git_ops.shutil.copy2
+    os_link = git_ops.os.link
 
     def track_copy(source, destination):
-        if source.parent == snapshot / "atti":
-            copied.append(source.name)
+        if Path(source).parent == snapshot / "atti":
+            copied.append(Path(source).name)
         return copy2(source, destination)
 
+    def track_link(source, destination):
+        if Path(source).parent == snapshot / "atti":
+            copied.append(Path(source).name)
+        return os_link(source, destination)
+
     monkeypatch.setattr(git_ops.shutil, "copy2", track_copy)
+    monkeypatch.setattr(git_ops.os, "link", track_link)
     assert stage_snapshot(snapshot, clone, []) is not None
     assert copied == ["added.md", "modified.md"]
     assert {path.name: path.read_text() for path in (clone / "atti").iterdir()} == new
@@ -2027,3 +2034,282 @@ def test_required_anchors_are_read_from_rendered_markdown(tmp_path: Path) -> Non
     act.unlink()
     with pytest.raises(QualityGateError, match="missing required anchor art-1"):
         validate_required_coverage(report, requirements, tmp_path)
+
+
+def test_source_xml_text_strips_1mib_nul_padding_and_control_chars() -> None:
+    sample = (FIXTURES / "codice_civile.xml").read_bytes()
+    padded = sample + b"\x00" * (1024 * 1024 - len(sample))
+    assert len(padded) == 1024 * 1024
+    expected = sample.decode("utf-8")
+    assert converter._source_xml_text(padded) == expected
+
+    dirty = sample.replace(b"Capacit", b"\x00\x01\x08\x0b\x0c\x0e\x1fCapacit") + b"\x00" * 512
+    assert converter._source_xml_text(dirty) == expected
+
+    nbsp_prefixed = "\u00a0".encode("utf-8") + sample
+    assert converter._source_xml_text(nbsp_prefixed) == "\u00a0" + expected
+
+    b64_dirty = base64.b64encode(dirty)
+    assert converter._source_xml_text(b64_dirty) == expected
+
+    mid_xml_truncated = b"o/1911-08-06/1413\"/>" + b" " * (1024 * 1024 - 20)
+    with pytest.raises(ValueError, match="exactly 1 MiB and appears truncated"):
+        converter._source_xml_text(mid_xml_truncated)
+
+
+def test_render_cache_reuses_unchanged_documents_and_upgrades_new_links(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    civil_xml = (FIXTURES / "codice_civile.xml").read_text(encoding="utf-8")
+    penal_xml = (FIXTURES / "codice_penale.xml").read_text(encoding="utf-8")
+    target_urn = "urn:nir:stato:legge:2026-01-01;99"
+    citing_xml = civil_xml.replace(
+        "La capacità giuridica si acquista dal momento della nascita.",
+        f'<ref href="{target_urn}#art-1">Legge 99</ref>',
+    )
+    archive_root = tmp_path / "archives"
+    archive_root.mkdir()
+    archive_name = "bench-V-2026-12-10.zip"
+    with zipfile.ZipFile(archive_root / archive_name, "w") as zf:
+        zf.writestr("citing.xml", citing_xml)
+        zf.writestr("penal.xml", penal_xml)
+
+    def make_candidate(member: str, raw: bytes) -> converter.Candidate:
+        cand = discover_candidate("Bench", "V", f"Bench/{member}", raw, ConversionReport())
+        assert cand is not None
+        return replace(cand, content=None, archive_name=archive_name, member_name=member)
+
+    cand_citing = make_candidate("citing.xml", citing_xml.encode("utf-8"))
+    cand_penal = make_candidate("penal.xml", penal_xml.encode("utf-8"))
+    cache_path = tmp_path / "render-cache.sqlite"
+
+    # 1. Cold render populates cache
+    snap1 = tmp_path / "snap1"
+    report1 = ConversionReport()
+    render_candidates(
+        [cand_citing, cand_penal], snap1, report1, archive_root, render_cache_path=cache_path
+    )
+    assert report1.converted == 2
+    assert report1.external_links == 1 and report1.internal_links == 0
+    assert f"https://www.normattiva.it/uri-res/N2Ls?{target_urn}#art-1" in (
+        snap1 / cand_citing.repo_path
+    ).read_text(encoding="utf-8")
+
+    # 2. Steady-state render with identical urn_index must reuse both without opening the ZIP
+    snap2 = tmp_path / "snap2"
+    report2 = ConversionReport()
+    real_zipfile = converter.ZipFile
+    monkeypatch.setattr(
+        converter, "ZipFile", lambda *args, **kwargs: pytest.fail("ZIP opened on full cache hit")
+    )
+    render_candidates(
+        [cand_citing, cand_penal],
+        snap2,
+        report2,
+        archive_root,
+        reuse_source=snap1,
+        render_cache_path=cache_path,
+    )
+    assert report2.hashes == report1.hashes
+    assert report2.external_links == report1.external_links == 1
+    assert (snap2 / cand_citing.repo_path).read_bytes() == (
+        snap1 / cand_citing.repo_path
+    ).read_bytes()
+
+    # 3. Adding an unrelated URN still reuses both cached acts without opening their ZIP
+    other_xml = penal_xml.replace(
+        "urn:nir:stato:regio.decreto:1930-10-19;1398", "urn:nir:stato:legge:2026-02-02;50"
+    ).replace("030U1398", "026G0050")
+    cand_other = discover_candidate(
+        "Bench", "V", "other.xml", other_xml.encode("utf-8"), ConversionReport()
+    )
+    assert cand_other is not None
+    snap3 = tmp_path / "snap3"
+    report3 = ConversionReport()
+    render_candidates(
+        [cand_citing, cand_penal, cand_other],
+        snap3,
+        report3,
+        archive_root,
+        reuse_source=snap2,
+        render_cache_path=cache_path,
+    )
+    assert report3.converted == 3
+
+    # 4. Adding the cited target URN must re-render cand_citing and upgrade its link to internal
+    monkeypatch.setattr(converter, "ZipFile", real_zipfile)
+    target_xml = penal_xml.replace(
+        "urn:nir:stato:regio.decreto:1930-10-19;1398", target_urn
+    ).replace("030U1398", "026G0099")
+    cand_target = discover_candidate(
+        "Bench", "V", "target.xml", target_xml.encode("utf-8"), ConversionReport()
+    )
+    assert cand_target is not None
+    snap4 = tmp_path / "snap4"
+    report4 = ConversionReport()
+    render_candidates(
+        [cand_citing, cand_penal, cand_other, cand_target],
+        snap4,
+        report4,
+        archive_root,
+        reuse_source=snap3,
+        render_cache_path=cache_path,
+    )
+    assert report4.external_links == 0
+    assert report4.internal_links == 1
+    assert "(026G0099.md#art-1)" in (snap4 / cand_citing.repo_path).read_text(encoding="utf-8")
+
+    # 5. Corrupted reuse_source file fails closed and re-renders cleanly from ZIP
+    (snap4 / cand_penal.repo_path).write_text("corrupted", encoding="utf-8")
+    snap5 = tmp_path / "snap5"
+    report5 = ConversionReport()
+    render_candidates(
+        [cand_citing, cand_penal, cand_other, cand_target],
+        snap5,
+        report5,
+        archive_root,
+        reuse_source=snap4,
+        render_cache_path=cache_path,
+    )
+    assert report5.hashes[cand_penal.repo_path] == report1.hashes[cand_penal.repo_path]
+
+
+def test_recover_truncated_member_reuses_existing_recovery_cache(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    recovery_cache = tmp_path / "recovery.xml"
+    recovery_cache.write_bytes((FIXTURES / "codice_civile.xml").read_bytes())
+    monkeypatch.setattr(
+        pipeline, "_fetch_direct_akn", lambda *args: pytest.fail("network called on recovery hit")
+    )
+    recovered = pipeline._recover_truncated_member(
+        object(),
+        "Regi decreti",
+        "REGIO DECRETO_19420316_262/1942-04-04_042U0262_VIGENZA_2026-08-10_V0.xml",
+        "2026-08-10",
+        recovery_cache,
+    )
+    assert recovered is not None
+    candidate, report = recovered
+    assert candidate.xml_path == recovery_cache
+    assert candidate.metadata.codice_redazionale == "042U0262"
+    assert candidate.xml_sha256
+    assert report.errors == []
+
+
+def test_prune_download_cache_optionally_prunes_stale_recovery_files(tmp_path: Path) -> None:
+    cache = tmp_path / "cache"
+    recovery = cache / "recovery"
+    recovery.mkdir(parents=True)
+    (recovery / "keep.xml").write_text("<akomaNtoso/>", encoding="utf-8")
+    (recovery / "stale.xml").write_text("<akomaNtoso/>", encoding="utf-8")
+    pipeline._prune_download_cache(cache, set(), set(), {"keep.xml"})
+    assert (recovery / "keep.xml").exists()
+    assert not (recovery / "stale.xml").exists()
+
+
+def test_publish_normattiva_snapshot_stops_cleanly_at_deadline_and_keeps_checkpoints(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    col1 = {
+        "nomeCollezione": "Codici", "formatoCollezione": "V",
+        "formatiDisponibili": ["V"], "dataCreazione": "2026-12-10",
+    }
+    col2 = {
+        "nomeCollezione": "Leggi", "formatoCollezione": "V",
+        "formatiDisponibili": ["V"], "dataCreazione": "2026-12-10",
+    }
+    payloads = {}
+    for name, fixture in (("Codici", "codice_civile.xml"), ("Leggi", "codice_penale.xml")):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr(fixture, (FIXTURES / fixture).read_bytes())
+        payloads[name] = buf.getvalue()
+
+    class Response:
+        status_code = 200
+        headers: dict[str, str] = {}
+
+        def __init__(self, raw: bytes) -> None:
+            self._raw = raw
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def raise_for_status(self) -> None:
+            pass
+
+        def iter_content(self, size: int):
+            yield self._raw
+
+    monkeypatch.setattr(
+        pipeline.requests, "get", lambda *args, params, **kwargs: Response(payloads[params["nome"]])
+    )
+    monkeypatch.setattr(pipeline, "DOWNLOAD_MAX_ATTEMPTS", 1)
+    monkeypatch.setattr(pipeline, "fetch_predefined_collections", lambda: [col1, col2])
+    monkeypatch.setattr(pipeline, "fetch_missing_sources", lambda *args: [])
+    monkeypatch.setattr(pipeline, "validate_required_coverage", lambda *args: [])
+    monkeypatch.setattr(pipeline, "build_artifacts", lambda *args: [])
+    monkeypatch.delenv("GAZZETTA_SERIES", raising=False)
+
+    cache = tmp_path / "cache"
+    work = tmp_path / "work"
+    expired = {"value": False}
+    monkeypatch.setattr(
+        pipeline, "_deadline_reached", lambda deadline: deadline is not None and expired["value"]
+    )
+    real_cache_discovery = pipeline._cache_discovery
+
+    def cache_then_expire(path: Path, checkpoint) -> None:
+        real_cache_discovery(path, checkpoint)
+        expired["value"] = True
+
+    monkeypatch.setattr(pipeline, "_cache_discovery", cache_then_expire)
+
+    with pytest.raises(pipeline.SnapshotDeadlineReached) as exc_info:
+        pipeline.publish_normattiva_snapshot(
+            str(work), None, dry_run=True, download_cache=cache, deadline_monotonic=150.0
+        )
+    assert exc_info.value.phase == "discovery"
+    assert exc_info.value.completed_collections == 1
+    assert exc_info.value.total_collections == 2
+    assert exc_info.value.saved_checkpoints == 1
+    assert pipeline._discovery_cache_path(cache, col1).is_file()
+    assert not pipeline._discovery_cache_path(cache, col2).is_file()
+
+
+def test_render_candidates_and_build_artifacts_respect_deadline_monotonic(tmp_path: Path) -> None:
+    from italia_corpus import snapshot as snapshots
+
+    report = ConversionReport()
+    chosen = select_canonical(discover_candidates([("Bench", "V", FIXTURES)], report), report)
+    cache_path = tmp_path / "render-cache.sqlite"
+    with pytest.raises(converter.SnapshotDeadlineReached):
+        render_candidates(
+            chosen, tmp_path / "snap-cut", report, render_cache_path=cache_path, deadline_monotonic=0.0
+        )
+    assert not cache_path.exists()
+
+    snap = tmp_path / "snap"
+    render_candidates(chosen, snap, ConversionReport())
+    manifest = write_indexes(snap, chosen, ConversionReport(), 1, 1)
+    snapshots.write_delta(None, manifest, snap)
+    with pytest.raises(converter.SnapshotDeadlineReached):
+        snapshots.build_artifacts(snap, tmp_path / "artifacts", deadline_monotonic=0.0)
+
+
+def test_snapshot_sqlite_deferred_indexes_exist_after_build(tmp_path: Path) -> None:
+    report = ConversionReport()
+    chosen = select_canonical(discover_candidates([("Bench", "V", FIXTURES)], report), report)
+    snap = tmp_path / "snap"
+    render_candidates(chosen, snap, report)
+    db_path = tmp_path / "corpus.sqlite"
+    build_sqlite(snap, db_path)
+    with sqlite3.connect(db_path) as db:
+        indexes = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='index'")}
+        assert {"documents_filters", "articles_validity"} <= indexes
+        assert db.execute("SELECT COUNT(*) FROM documents_fts WHERE documents_fts MATCH 'omicidio'").fetchone()[0] >= 1
+        assert db.execute("SELECT COUNT(*) FROM articles_fts WHERE articles_fts MATCH 'omicidio'").fetchone()[0] >= 1

@@ -58,7 +58,7 @@ def test_rss_upgrades_official_http_links_and_preserves_series(tmp_path, monkeyp
         ga.canonical_url('http://evil.test/a')
 
 
-def test_archive_discovers_only_the_five_normative_text_catalogs_by_default(tmp_path, monkeypatch):
+def test_archive_discovers_only_the_three_non_redundant_normative_text_catalogs_by_default(tmp_path, monkeypatch):
     seed_paths = (
         "/ricerca/atto/serie_generale/originario?normativi=true",
         "/ricerca/testuale/serie_generale",
@@ -69,9 +69,9 @@ def test_archive_discovers_only_the_five_normative_text_catalogs_by_default(tmp_
         "/ricerca/pdf/serie_generale/3/0/0",
     )
     expected_ids = (
-        "atto-serie_generale-originario", "testuale-serie_generale", "testuale-corte_costituzionale",
-        "testuale-unione_europea", "testuale-regioni",
+        "testuale-serie_generale", "testuale-corte_costituzionale", "testuale-regioni",
     )
+    default_seeds = {ga.BASE + seed_paths[i] for i in (1, 2, 4)}
     year = datetime.now(timezone.utc).year
     requested = []
 
@@ -93,10 +93,10 @@ def test_archive_discovers_only_the_five_normative_text_catalogs_by_default(tmp_
     assert ga.NORMATIVE_TEXT_SOURCES == expected_ids
     assert result["requested"]["kinds"] == ["text"]
     assert result["requested"]["sources"] == list(expected_ids)
-    assert result["requested_source_years"] == 5
+    assert result["requested_source_years"] == 3
     assert requested[:2] == ["/homePostLogin", "/homeArchivi"]
-    assert set(requested[2:7]) == {ga.BASE + seed for seed in seed_paths[:5]}
-    assert requested[7:] == [ga.BASE + f"/rss/{code}" for code in ("SG", "S1", "S2", "S3")]
+    assert set(requested[2:5]) == default_seeds
+    assert requested[5:] == [ga.BASE + f"/rss/{code}" for code in ("SG", "S1", "S3")]
 
     requested.clear()
     ga.archive(tmp_path, since_year=year, source_filter=("testuale-concorsi",))
@@ -104,7 +104,7 @@ def test_archive_discovers_only_the_five_normative_text_catalogs_by_default(tmp_
 
     requested.clear()
     ga.archive(tmp_path, since_year=year - 1, until_year=year - 1)
-    assert set(requested[2:]) == {ga.BASE + seed for seed in seed_paths[:5]}
+    assert set(requested[2:]) == default_seeds
 
     requested.clear()
     all_sources = ga.discover_sources(Collector(tmp_path))
@@ -754,3 +754,263 @@ def test_atomic_pdf_without_database_checkpoint_is_reused(tmp_path, monkeypatch)
     monkeypatch.setattr(c.session, 'get', lambda *a, **kw: pytest.fail('completed PDF downloaded again'))
     result = ga.download_publication(c,url,'pdf')
     assert result['sha256'] == hashlib.sha256(data).hexdigest() and result['bytes'] == len(data)
+
+
+def test_text_issue_skips_normattiva_acts_and_fetches_remaining_in_parallel(tmp_path, monkeypatch):
+    import threading
+
+    normattiva_ref = tmp_path / "normattiva-ref"
+    (normattiva_ref / "atti").mkdir(parents=True)
+    (normattiva_ref / "atti" / "26G00001.md").write_text(
+        "---\nurn: urn:nir:stato:legge:2026-01-10;1\ncodice_redazionale: 26G00001\n"
+        "data_pubblicazione: 2026-01-15\nfonte: Normattiva\n---\nTesto.\n",
+        encoding="utf-8",
+    )
+    acq = tmp_path / "acq"
+    acq.mkdir()
+    issue_url = ga.BASE + "/gazzetta/serie_generale/caricaDettaglio?dataPubblicazioneGazzetta=2026-01-15&numeroGazzetta=12"
+    skipped_act = ga.BASE + "/atto/serie_generale/caricaDettaglioAtto/originario?atto.dataPubblicazioneGazzetta=2026-01-15&atto.codiceRedazionale=26G00001"
+    act_a = ga.BASE + "/atto/serie_generale/caricaDettaglioAtto/originario?atto.dataPubblicazioneGazzetta=2026-01-15&atto.codiceRedazionale=26A00002"
+    act_b = ga.BASE + "/atto/serie_generale/caricaDettaglioAtto/originario?atto.dataPubblicazioneGazzetta=2026-01-15&atto.codiceRedazionale=26A00003"
+    issue_html = (
+        f'<a href="{skipped_act}">Legge</a>'
+        f'<a href="{act_a}">DM A</a>'
+        f'<a href="{act_b}">DM B</a>'
+    ).encode()
+
+    fetched: list[str] = []
+    barrier = threading.Barrier(2, timeout=3)
+
+    def fake_acquire(self, url, series):
+        fetched.append(url)
+        barrier.wait()
+        code = parse_qs(urlparse(url).query)["atto.codiceRedazionale"][0]
+        xml = self.destination / f"{code}.xml"
+        xml.write_bytes(b"<akn/>")
+        return {
+            "path": xml.name, "urn": f"urn:gu:{series}:2026-01-15;{code}",
+            "series": series, "articles": 1, "xml_bytes": 6, "xml_sha256": "a" * 64,
+        }
+
+    c = Collector(acq)
+    monkeypatch.setattr(c, "get", lambda url, **kw: issue_html)
+    monkeypatch.setattr(Collector, "acquire_act", fake_acquire)
+    db = ga._database(acq)
+    try:
+        from italia_corpus.hf_publish import normattiva_identity_index
+        skip = set(normattiva_identity_index(normattiva_ref))
+        info = ga.acquire_issue(
+            c, db, issue_url, "sg", source_id="testuale-serie_generale",
+            text_workers=2, skip_normattiva=skip,
+        )
+        assert info["skipped_normattiva"] == 1
+        assert sorted(fetched) == sorted([ga.canonical_url(act_a), ga.canonical_url(act_b)])
+        statuses = dict(db.execute("SELECT url, status FROM acts").fetchall())
+        assert statuses[ga.canonical_url(skipped_act)] == "covered_by_normattiva"
+        assert statuses[ga.canonical_url(act_a)] == "complete"
+        assert statuses[ga.canonical_url(act_b)] == "complete"
+    finally:
+        db.close()
+
+
+def test_archive_pauses_cleanly_at_deadline_monotonic(tmp_path, monkeypatch):
+    year = datetime.now(timezone.utc).year
+    monkeypatch.setattr(
+        ga, "discover_sources",
+        lambda *a, **kw: [{"id": "testuale-regioni", "url": ga.BASE + "/ricerca/testuale/regioni",
+                           "action": ga.BASE + "/do/search", "years": [year],
+                           "kind": "text", "series": "s3", "mode": "issues"}],
+    )
+    monkeypatch.setattr(ga, "rss_updates", lambda *a, **kw: {})
+    monkeypatch.setattr(Collector, "request", lambda *a, **kw: pytest.fail("should stop before discovery"))
+    result = ga.archive(
+        tmp_path, since_year=year, source_filter=("testuale-regioni",), deadline_monotonic=0.0,
+    )
+    assert result["bounded_or_interrupted"] is True
+    assert result["stopped_by_deadline"] is True
+    assert result["downloaded_this_run"] == 0
+
+
+def test_pacer_recovers_gradually_after_backoff_and_respects_deadline(monkeypatch):
+    clock = [0.0]
+    monkeypatch.setattr(ga.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(ga.time, "sleep", lambda seconds: clock.__setitem__(0, clock[0] + seconds))
+
+    p = ga.PDFRequestPacer(interval=0.1, recovery_window=3, recovery_factor=0.5)
+    p.backoff()
+    assert p.interval == pytest.approx(0.2)
+    p.on_success()
+    p.on_success()
+    assert p.interval == pytest.approx(0.2)
+    p.on_success()
+    assert p.interval == pytest.approx(0.1)
+    # Never decays below min_interval.
+    for _ in range(5):
+        p.on_success()
+    assert p.interval == pytest.approx(0.1)
+
+    p.next_request = 10.0
+    clock[0] = 2.0
+    with pytest.raises(ga.DeadlineReached):
+        p.wait(deadline_monotonic=5.0)
+    assert clock[0] == 2.0  # Did not sleep past deadline.
+
+
+def test_pipelined_multi_issue_acquisition_uses_fast_stampa_and_skips_http_cache(tmp_path, monkeypatch):
+    setup_http_archive(monkeypatch, "text", "testuale-serie_generale", [2025])
+    source = {
+        "id": "testuale-serie_generale", "kind": "text", "series": "sg",
+        "years": [2025], "action": ga.BASE + "/do/search", "mode": "issues",
+    }
+    monkeypatch.setattr(ga, "discover_sources", lambda c, **kwargs: [source])
+
+    normattiva_ref = tmp_path / "norm-ref"
+    (normattiva_ref / "atti").mkdir(parents=True)
+    (normattiva_ref / "atti" / "25G00001.md").write_text(
+        "---\nurn: urn:nir:stato:legge:2025-01-01;1\ncodice_redazionale: 25G00001\n"
+        "data_pubblicazione: 2025-01-02\nfonte: Normattiva\n---\nTesto.\n",
+        encoding="utf-8",
+    )
+    (normattiva_ref / "manifest.json").write_text('{"counts":{"acts":1}}', encoding="utf-8")
+
+    issue1 = "/gazzetta/serie_generale/caricaDettaglio?dataPubblicazioneGazzetta=2025-01-02&numeroGazzetta=1"
+    issue2 = "/gazzetta/serie_generale/caricaDettaglio?dataPubblicazioneGazzetta=2025-01-03&numeroGazzetta=2"
+    act_skip = "/atto/serie_generale/caricaDettaglioAtto/originario?atto.dataPubblicazioneGazzetta=2025-01-02&atto.codiceRedazionale=25G00001"
+    act_a = "/atto/serie_generale/caricaDettaglioAtto/originario?atto.dataPubblicazioneGazzetta=2025-01-02&atto.codiceRedazionale=25A00002"
+    act_b = "/atto/serie_generale/caricaDettaglioAtto/originario?atto.dataPubblicazioneGazzetta=2025-01-03&atto.codiceRedazionale=25A00003"
+
+    stampa_posts: list[str] = []
+
+    def post(session, url, *, data, **kwargs):
+        if "/do/search" in url:
+            body = f'<a href="{issue1}">I1</a><a href="{issue2}">I2</a>'.encode()
+            return http_response(url, body=body)
+        if "/atto/stampa/serie_generale/originario" in url:
+            code = data["codiceRedazionale"]
+            pub = data["dataPubblicazioneGazzetta"]
+            stampa_posts.append(code)
+            y, m, d = pub.split("-")
+            html = (
+                f'<div id="testa_atto_preview"><p class="grassetto">DECRETO 1 gennaio 2025</p>'
+                f'<pre>Atto {code}</pre><span class="riferimento">(GU n.1 del {int(d)}-{int(m)}-{y})</span>'
+                f'</div><div class="wrapper_pre"><PRE>Art. 1\nContenuto {code}.</PRE><PRE></PRE></div>'
+            )
+            return http_response(url, body=html.encode("utf-8"))
+        pytest.fail(f"unexpected POST {url}")
+
+    def get(session, url, **kwargs):
+        if "numeroGazzetta=1" in url:
+            return http_response(url, body=f'<a href="{act_skip}">L</a><a href="{act_a}">A</a>'.encode())
+        if "numeroGazzetta=2" in url:
+            return http_response(url, body=f'<a href="{act_b}">B</a>'.encode())
+        pytest.fail(f"unexpected GET {url}")
+
+    monkeypatch.setattr(requests.Session, "post", post)
+    monkeypatch.setattr(requests.Session, "get", get)
+
+    acq = tmp_path / "acq"
+    result = ga.archive(
+        acq, since_year=2025, until_year=2025,
+        source_filter=("testuale-serie_generale",),
+        text_workers=4, normattiva_reference=normattiva_ref,
+    )
+    assert result["bounded_or_interrupted"] is False
+    assert result["stopped_by_deadline"] is False
+    assert result["downloaded_this_run"] == 2
+    assert sorted(stampa_posts) == ["25A00002", "25A00003"]
+    assert {row["status"]: row["count"] for row in result["acts"]} == {
+        "complete": 2, "covered_by_normattiva": 1,
+    }
+    # Only the yearly discovery POST should have been cached in http/, NOT the issues or acts!
+    assert len(list((acq / "http").iterdir())) == 1
+    assert (acq / ".normattiva-identities-cache.json").is_file()
+
+
+def test_normattiva_identity_cache_reuses_manifest_fingerprint(tmp_path, monkeypatch):
+    ref = tmp_path / "norm-ref"
+    (ref / "atti").mkdir(parents=True)
+    (ref / "atti" / "25G00001.md").write_text(
+        "---\nurn: urn:nir:stato:legge:2025-01-01;1\ncodice_redazionale: 25G00001\n"
+        "data_pubblicazione: 2025-01-02\nfonte: Normattiva\n---\nTesto.\n",
+        encoding="utf-8",
+    )
+    (ref / "manifest.json").write_text('{"counts":{"acts":1}}', encoding="utf-8")
+    dest = tmp_path / "dest"
+    first = ga._load_normattiva_skip_set(ref, dest)
+    assert first == {("25G00001", "2025-01-02")}
+
+    import italia_corpus.hf_publish as hf_publish
+
+    monkeypatch.setattr(
+        hf_publish, "normattiva_identity_index",
+        lambda *a, **kw: pytest.fail("should load from cached identities json"),
+    )
+    second = ga._load_normattiva_skip_set(ref, dest)
+    assert second == first
+
+
+@pytest.mark.parametrize("status,body", [
+    (200, b"<title>Just a moment...</title>"),
+    (400, b"<title>Request Rejected</title>"),
+    (403, b"Forbidden"),
+])
+def test_block_stops_other_archive_workers(tmp_path, monkeypatch, status, body):
+    pacer = ga.PDFRequestPacer(interval=0.01)
+    first = Collector(tmp_path, pacer=pacer, cache_http=False)
+    other = Collector(tmp_path, pacer=pacer, cache_http=False)
+    monkeypatch.setattr(first.session, "get", lambda url, **kw: http_response(url, status, body))
+    monkeypatch.setattr(other.session, "get", lambda *a, **kw: pytest.fail("request after block"))
+    with pytest.raises((ValueError, requests.HTTPError)):
+        first.get("/issue")
+    assert pacer.interval == pytest.approx(0.02)
+    with pytest.raises(ValueError, match="stopped"):
+        other.get("/act")
+
+
+@pytest.mark.parametrize("status", [429, 500, 507])
+def test_archive_retries_respect_shared_backoff_and_stop(tmp_path, monkeypatch, status):
+    clock = [0.0]
+    monkeypatch.setattr(ga.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(ga.time, "sleep", lambda delay: clock.__setitem__(0, clock[0] + delay))
+    pacer = ga.PDFRequestPacer(interval=0.01)
+    collector = Collector(tmp_path, pacer=pacer, cache_http=False, fast_full_act=True)
+    attempts = []
+
+    def post(url, **kwargs):
+        attempts.append(clock[0])
+        response = http_response(url, status)
+        response.headers["Retry-After"] = "4"
+        return response
+
+    monkeypatch.setattr(collector.session, "post", post)
+    with pytest.raises(requests.HTTPError):
+        collector.acquire_act("/eli/id/2026/10/22/26A00001/sg", "sg")
+    assert attempts == [0, 4, 8]
+    assert pacer.blocked
+
+
+def test_archive_tls_pool_reuses_verified_store_only_for_default_trust(tmp_path):
+    import ssl
+
+    collector = Collector(tmp_path, cache_http=False, fast_full_act=True)
+    adapter = collector.session.get_adapter(ga.BASE)
+    request = requests.Request("GET", ga.BASE).prepare()
+    pool = adapter.get_connection_with_tls_context(request, True)
+    adapter.cert_verify(pool, ga.BASE, True, None)
+    context = pool.conn_kw["ssl_context"]
+    assert context.verify_mode == ssl.CERT_REQUIRED and context.check_hostname
+    assert context.cert_store_stats()["x509_ca"] > 0
+    assert pool.ca_certs is None
+    assert adapter.get_connection_with_tls_context(request, True) is pool
+    custom = adapter.get_connection_with_tls_context(request, "/custom/ca.pem")
+    assert custom.ca_certs == "/custom/ca.pem"
+    assert custom.conn_kw.get("ssl_context") is not context
+
+
+def test_text_rate_halves_then_adds_one_request_per_second_per_clean_window():
+    pacer = ga.PDFRequestPacer(interval=0.01, rate_increment=1.0)
+    pacer.backoff()
+    assert 1 / pacer.interval == pytest.approx(50)
+    for _ in range(40):
+        pacer.on_success()
+    assert 1 / pacer.interval == pytest.approx(52)

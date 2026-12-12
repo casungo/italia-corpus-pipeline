@@ -14,7 +14,7 @@ from dataclasses import fields
 from itertools import batched
 from pathlib import Path
 
-from .akn import AknFrontmatter, _anchor_tag, _iso_date
+from .akn import AknFrontmatter, _anchor_tag, _iso_date, format_frontmatter
 from .config import WORKER_PROCESSES
 from .frontmatter import parse_frontmatter, read_frontmatter
 
@@ -35,6 +35,9 @@ CHUNK_FIELDS = (
     "anchor", "version", "valid_from", "valid_to", "kind", "id", "document_urn", "title",
     "part", "source_sha256", "temporal_known", "source_url",
 )
+_DOC_CONSTANT_CHUNK_FIELDS = tuple(
+    field for field in DOCUMENT_FIELDS if field not in ("text", "sha256")
+)
 
 
 def load_json(path: Path, default=None):
@@ -47,6 +50,49 @@ def write_json(path: Path, value) -> None:
     temporary.write_text(json.dumps(value, ensure_ascii=False, sort_keys=True, indent=2)
                          + "\n", encoding="utf-8")
     temporary.replace(path)
+
+
+def document_record_from_akn(
+    path: str,
+    fm: AknFrontmatter,
+    body: str,
+    *,
+    collections: list[str] | None = None,
+    canonical_urn: str | None = None,
+    covered_by_normattiva: bool | None = None,
+    text_complete: bool | None = None,
+    snapshot_date: str | None = None,
+    fallback: dict | None = None,
+) -> dict:
+    """Build a document record directly from parsed AKN frontmatter and body without YAML round-trip."""
+    metadata: dict[str, object] = {}
+    for key in METADATA_FIELDS:
+        value = getattr(fm, key)
+        metadata[key] = None if value == "null" else value
+    urn = metadata.get("urn")
+    if not urn or not isinstance(urn, str):
+        raise ValueError(f"missing URN: {path}")
+    digest = hashlib.sha256()
+    digest.update(format_frontmatter(fm).encode("utf-8"))
+    digest.update(body.encode("utf-8"))
+    digest.update(b"\n")
+    fonte = metadata.get("fonte") or "Normattiva"
+    fonte_url = metadata.get("fonte_url") or (
+        f"https://www.normattiva.it/uri-res/N2Ls?{urn}" if urn.startswith("urn:nir:")
+        else None
+    )
+    return metadata | {
+        "schema_version": 5, "vigente": fm.vigente,
+        "urn": urn, "path": path, "canonical_urn": canonical_urn or urn,
+        "covered_by_normattiva": covered_by_normattiva,
+        "text_complete": text_complete,
+        "text": body.strip(),
+        "sha256": digest.hexdigest(),
+        "collections": collections or [], "fonte": fonte,
+        "fonte_url": fonte_url,
+        "snapshot_date": snapshot_date, "preserved": bool(fallback),
+        "preservation_reason": (fallback or {}).get("reason"),
+    }
 
 
 def document_record(
@@ -150,10 +196,11 @@ def article_records(document: dict) -> Iterator[dict]:
 
 def _pieces(text: str, max_chars: int) -> Iterator[str]:
     start, end = 0, len(text)
+    half = max_chars // 2
     while end - start > max_chars:
         stop = start + max_chars
         boundary = max(text.rfind("\n\n", start, stop), text.rfind(". ", start, stop))
-        if boundary < start + max_chars // 2:
+        if boundary < start + half:
             boundary = text.rfind(" ", start, stop)
         if boundary <= start:
             boundary = stop
@@ -167,27 +214,123 @@ def _pieces(text: str, max_chars: int) -> Iterator[str]:
         yield text[start:end]
 
 
-def chunk_records(document: dict, max_chars: int = 1200) -> Iterator[dict]:
-    if max_chars < 100:
-        raise ValueError("max_chars must be at least 100")
-    title = " · ".join(str(x) for x in (
+def _clean_article_text(text: str) -> str:
+    if "<a" in text:
+        text = EMPTY_ANCHOR.sub("", text)
+    if "](" in text:
+        text = MARKDOWN_LINK.sub(r"\1", text)
+    return text.strip()
+
+
+def _document_title(document: dict) -> str:
+    return " · ".join(str(x) for x in (
         document.get("tipo"), document.get("numero"), document.get("data"),
         document.get("titolo"),
     ) if x)
+
+
+def chunk_records(document: dict, max_chars: int = 1200) -> Iterator[dict]:
+    if max_chars < 100:
+        raise ValueError("max_chars must be at least 100")
+    title = _document_title(document)
+    urn = document["urn"]
+    source_sha256 = document.get("sha256")
+    source_url = document.get("fonte_url")
+    base_hash = hashlib.sha256((title + "\n").encode("utf-8"))
     metadata = {key: value for key, value in document.items() if key != "text"}
     for article in article_records(document):
-        text = MARKDOWN_LINK.sub(r'\1', EMPTY_ANCHOR.sub('', article["text"])).strip()
+        text = _clean_article_text(article["text"])
         article_metadata = metadata | article
+        anchor = article["anchor"]
+        version = article["version"]
+        temporal_known = bool(article["valid_from"])
+        prefix = f"{urn}#{anchor}:{version}:"
         for number, piece in enumerate(_pieces(text, max_chars)):
-            identifier = f"{document['urn']}#{article['anchor']}:{article['version']}:{number}"
+            digest = base_hash.copy()
+            digest.update(piece.encode("utf-8"))
             yield article_metadata | {
-                "id": identifier, "document_urn": document["urn"], "text": piece,
+                "id": f"{prefix}{number}", "document_urn": urn, "text": piece,
                 "title": title, "part": number,
-                "sha256": hashlib.sha256((title + "\n" + piece).encode()).hexdigest(),
-                "source_sha256": document.get("sha256"),
-                "temporal_known": bool(article["valid_from"]),
-                "source_url": document.get("fonte_url"),
+                "sha256": digest.hexdigest(),
+                "source_sha256": source_sha256,
+                "temporal_known": temporal_known,
+                "source_url": source_url,
             }
+
+
+def append_chunks_columnar(
+    columns: dict[str, list],
+    document: dict,
+    max_chars: int = 1200,
+) -> tuple[int, int, int]:
+    """Append a document's chunks directly into columnar lists.
+
+    Returns ``(chunk_count, known_start_count, total_text_bytes)``.
+    """
+    if max_chars < 100:
+        raise ValueError("max_chars must be at least 100")
+    title = _document_title(document)
+    urn = document["urn"]
+    source_sha256 = document.get("sha256")
+    source_url = document.get("fonte_url")
+    base_hash = hashlib.sha256((title + "\n").encode("utf-8"))
+
+    col_id = columns["id"]
+    col_text = columns["text"]
+    col_part = columns["part"]
+    col_sha256 = columns["sha256"]
+    col_anchor = columns["anchor"]
+    col_version = columns["version"]
+    col_valid_from = columns["valid_from"]
+    col_valid_to = columns["valid_to"]
+    col_kind = columns["kind"]
+    col_temporal = columns["temporal_known"]
+
+    doc_chunks = 0
+    known_start = 0
+    text_bytes = 0
+
+    for article in article_records(document):
+        text = _clean_article_text(article["text"])
+        pieces = list(_pieces(text, max_chars))
+        count = len(pieces)
+        if not count:
+            continue
+        anchor = article["anchor"]
+        version = article["version"]
+        valid_from = article["valid_from"]
+        valid_to = article["valid_to"]
+        kind = article["kind"]
+        temporal_known = bool(valid_from)
+        prefix = f"{urn}#{anchor}:{version}:"
+        for number, piece in enumerate(pieces):
+            piece_bytes = piece.encode("utf-8")
+            text_bytes += len(piece_bytes)
+            digest = base_hash.copy()
+            digest.update(piece_bytes)
+            col_id.append(f"{prefix}{number}")
+            col_text.append(piece)
+            col_part.append(number)
+            col_sha256.append(digest.hexdigest())
+        col_anchor.extend([anchor] * count)
+        col_version.extend([version] * count)
+        col_valid_from.extend([valid_from] * count)
+        col_valid_to.extend([valid_to] * count)
+        col_kind.extend([kind] * count)
+        col_temporal.extend([temporal_known] * count)
+        doc_chunks += count
+        if temporal_known:
+            known_start += count
+
+    if doc_chunks:
+        for field in _DOC_CONSTANT_CHUNK_FIELDS:
+            columns[field].extend([document.get(field)] * doc_chunks)
+        columns["document_urn"].extend([urn] * doc_chunks)
+        columns["title"].extend([title] * doc_chunks)
+        columns["source_sha256"].extend([source_sha256] * doc_chunks)
+        columns["source_url"].extend([source_url] * doc_chunks)
+
+    return doc_chunks, known_start, text_bytes
 
 
 @contextmanager

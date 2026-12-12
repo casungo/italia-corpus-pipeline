@@ -50,8 +50,15 @@ class RenderStats:
     article_intervals: list[dict[str, str | None]] = field(default_factory=list)
 
 
+_LOCAL_CACHE: dict[str, str] = {}
+
+
 def _local(tag: str) -> str:
-    return tag.rsplit("}", 1)[-1]
+    local = _LOCAL_CACHE.get(tag)
+    if local is None:
+        local = tag.rsplit("}", 1)[-1]
+        _LOCAL_CACHE[tag] = local
+    return local
 
 
 def attached_article(el: ET.Element) -> tuple[str, str] | None:
@@ -240,10 +247,17 @@ _INLINE = {"ref", "span", "b", "i", "u", "ins", "del", "quotedText", "date", "te
 _IGNORED = {"meta", "preface", "num", "heading"}
 
 
+_NUM_TAG = f"{{{AKN_NS}}}num"
+_HEADING_TAG = f"{{{AKN_NS}}}heading"
+
+
 def _render_inline(el: ET.Element, ctx: RefContext, stats: RenderStats) -> str:
-    if _local(el.tag) in {"br", "eol"}:
+    tag = _LOCAL_CACHE.get(el.tag)
+    if tag is None:
+        tag = _local(el.tag)
+    if tag == "br" or tag == "eol":
         return "\n"
-    if _local(el.tag) == "ref":
+    if tag == "ref":
         href = el.get("href") or ""
         label = _text(el) or href
         rendered, kind = resolve_ref(href, label, ctx, with_kind=True)
@@ -254,13 +268,16 @@ def _render_inline(el: ET.Element, ctx: RefContext, stats: RenderStats) -> str:
         else:
             stats.unresolved_links += 1
         return rendered
-    parts = [el.text or ""]
-    for child in el:
-        parts.append(_render_inline(child, ctx, stats))
-        parts.append(child.tail or "")
-    value = "".join(parts)
-    if _local(el.tag) in {"sup", "sub"}:
-        tag = _local(el.tag)
+    if not len(el):
+        value = el.text or ""
+    else:
+        parts = [el.text or ""]
+        for child in el:
+            parts.append(_render_inline(child, ctx, stats))
+            if child.tail:
+                parts.append(child.tail)
+        value = "".join(parts)
+    if tag == "sup" or tag == "sub":
         return f"<{tag}>{value}</{tag}>"
     return value
 
@@ -283,24 +300,21 @@ def _render_table(el: ET.Element, lines: list[str], ctx: RefContext, stats: Rend
 def _render_block(el: ET.Element, lines: list[str], ctx: RefContext, stats: RenderStats,
                   level: int = 2, ancestors: tuple[str, ...] = (),
                   intervals: dict[str, tuple[str | None, str | None]] | None = None) -> None:
-    tag = _local(el.tag)
+    tag = _LOCAL_CACHE.get(el.tag)
+    if tag is None:
+        tag = _local(el.tag)
     if tag in _IGNORED:
         return
-    if tag == "table":
-        _render_table(el, lines, ctx, stats)
+    if tag == "p":
+        text = _render_inline(el, ctx, stats).strip()
+        if text:
+            lines.extend([text, ""])
         return
-    if attached := attached_article(el):
-        anchor, title = attached
-        lines.extend([_anchor_tag(anchor, None, None, "article"), f"{'#' * min(level, 6)} {title}", ""])
-        stats.articles += 1
-        stats.article_intervals.append(
-            {"anchor": anchor, "valid_from": None, "valid_to": None}
-        )
     if tag in _HEADINGS:
         anchor = _anchor(el, ancestors)
         valid_from, valid_to = _validity(el, intervals or {})
-        num = _text(el.find(f"{{{AKN_NS}}}num"))
-        heading = _text(el.find(f"{{{AKN_NS}}}heading"))
+        num = _text(el.find(_NUM_TAG))
+        heading = _text(el.find(_HEADING_TAG))
         title = " — ".join(x for x in (num, heading) if x)
         if title:
             lines.extend([_anchor_tag(anchor, valid_from, valid_to, tag), f"{'#' * min(level, 6)} {title}", ""])
@@ -309,15 +323,24 @@ def _render_block(el: ET.Element, lines: list[str], ctx: RefContext, stats: Rend
             stats.article_intervals.append(
                 {"anchor": anchor, "valid_from": valid_from, "valid_to": valid_to}
             )
+        next_level = level + 1
+        next_ancestors = (*ancestors, anchor)
         for child in el:
-            if _local(child.tag) not in {"num", "heading"}:
-                _render_block(child, lines, ctx, stats, level + 1, (*ancestors, anchor), intervals)
+            ctag = _LOCAL_CACHE.get(child.tag) or _local(child.tag)
+            if ctag != "num" and ctag != "heading":
+                _render_block(child, lines, ctx, stats, next_level, next_ancestors, intervals)
         return
-    if tag == "p":
-        text = _render_inline(el, ctx, stats).strip()
-        if text:
-            lines.extend([text, ""])
+    if tag == "table":
+        _render_table(el, lines, ctx, stats)
         return
+    if tag == "doc":
+        if attached := attached_article(el):
+            anchor, title = attached
+            lines.extend([_anchor_tag(anchor, None, None, "article"), f"{'#' * min(level, 6)} {title}", ""])
+            stats.articles += 1
+            stats.article_intervals.append(
+                {"anchor": anchor, "valid_from": None, "valid_to": None}
+            )
     if tag in _INLINE:
         text = _render_inline(el, ctx, stats)
         if text:
@@ -325,9 +348,8 @@ def _render_block(el: ET.Element, lines: list[str], ctx: RefContext, stats: Rend
         return
     if tag not in _CONTAINERS:
         stats.unsupported_tags.add(tag)
-    children = list(el)
-    if children:
-        for child in children:
+    if len(el):
+        for child in el:
             _render_block(child, lines, ctx, stats, level, ancestors, intervals)
     else:
         text = (el.text or "").strip()

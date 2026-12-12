@@ -6,7 +6,7 @@ services:
     build: .
     init: true
     restart: unless-stopped
-    # i full run sono CPU-bound (discovery + rendering): il tappo lascia responsivo il resto
+    # Budget concorrente su 4 core (normattiva 2.5 + gazzetta ~0.6 + eurlex ~0.3 = ~3.4 core attivi)
     cpus: 2.5
     env_file:
       - path: ${ITALIA_CORPUS_ENV_FILE:-.env}
@@ -35,7 +35,7 @@ services:
     profiles: ["gazzetta"]
     init: true
     restart: unless-stopped
-    cpus: 1.0
+    cpus: 1.5
     env_file: ${ITALIA_CORPUS_ENV_FILE:-.env}
     environment:
       GITHUB_TOKEN_FILE: ""

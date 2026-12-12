@@ -3,11 +3,13 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import requests
 
 from italia_corpus import cli, eurlex_archive as el
 from italia_corpus.akn import akn_xml_to_markdown, extract_frontmatter, parse_akn_xml
@@ -176,12 +178,14 @@ def test_archive_resumes_handles_non_textual_verifies_and_refreshes_consolidatio
     )
     assert first["downloaded_this_run"] == 1
     assert first["bounded_or_interrupted"] is True
+    assert first["stopped_by_deadline"] is False
     assert progress_ticks >= 3
 
     # Second run skips already-complete act and marks second as non_textual.
     second = el.archive(tmp_path, since_year=year, until_year=year, doc_types=("R",))
     assert second["downloaded_this_run"] == 0
     assert second["bounded_or_interrupted"] is False
+    assert second["stopped_by_deadline"] is False
     assert fetches == [f"3{year}R0001", f"3{year}R0002"]
 
     # New consolidation triggers re-download of updated act only.
@@ -209,3 +213,509 @@ def test_archive_resumes_handles_non_textual_verifies_and_refreshes_consolidatio
     assert cli.main(["eurlex", str(tmp_path), "--since-year", str(year), "--types", "R"]) == 0
     status_file = json.loads((tmp_path / "archive-status.json").read_text(encoding="utf-8"))
     assert status_file["bounded_or_interrupted"] is False
+
+
+def _make_entry(doc_type: str, year: int, seq: int) -> dict:
+    celex = f"3{year}{doc_type}{seq:04d}"
+    return {
+        "celex": celex,
+        "doc_type": doc_type,
+        "year": year,
+        "doc_date": f"{year}-01-10",
+        "publication_date": f"{year}-01-11",
+        "entry_into_force": f"{year}-01-31",
+        "eli": None,
+        "number": str(seq),
+        "title": f"Atto {celex}",
+        "consolidated_celex": None,
+        "consolidated_date": None,
+        "target_celex": celex,
+        "source_format": "O",
+    }
+
+
+def _http_response(
+    url: str,
+    status: int = 200,
+    body: bytes = b"",
+    *,
+    headers: dict[str, str] | None = None,
+) -> requests.Response:
+    response = requests.Response()
+    response.url = url
+    response.status_code = status
+    response._content = body
+    response._content_consumed = True
+    if headers:
+        response.headers.update(headers)
+    return response
+
+
+def test_default_types_are_regulations_and_directives_while_decisions_stay_supported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    assert el.DEFAULT_TYPES == ("R", "L")
+    assert el.DEFAULT_WORKERS == 10
+    assert "D" in el.TYPE_LABELS
+
+    year = datetime.now(timezone.utc).year
+    discovered_calls: list[tuple[str, int]] = []
+
+    def fake_discover(self, doc_type: str, y: int) -> list[dict]:
+        discovered_calls.append((doc_type, y))
+        return [_make_entry(doc_type, y, 1)]
+
+    monkeypatch.setattr(el.EurlexClient, "discover_year", fake_discover)
+    monkeypatch.setattr(el.EurlexClient, "fetch_xhtml", lambda self, celex: ELI_XHTML.encode("utf-8"))
+    monkeypatch.setattr(el.shutil, "disk_usage", lambda _: SimpleNamespace(free=50 * 1024 ** 3))
+
+    default_dir = tmp_path / "default"
+    default_summary = el.archive(default_dir, since_year=year, until_year=year)
+    assert default_summary["requested"]["doc_types"] == ["R", "L"]
+    assert default_summary["workers"] == el.DEFAULT_WORKERS
+    assert default_summary["downloaded_this_run"] == 2
+    assert default_summary["bounded_or_interrupted"] is False
+    assert discovered_calls == [("R", year), ("L", year)]
+
+    discovered_calls.clear()
+    all_dir = tmp_path / "all"
+    all_summary = el.archive(
+        all_dir, since_year=year, until_year=year, doc_types=("D", "L", "R"),
+    )
+    assert all_summary["requested"]["doc_types"] == ["D", "L", "R"]
+    assert all_summary["downloaded_this_run"] == 3
+    assert all_summary["bounded_or_interrupted"] is False
+    assert discovered_calls == [("R", year), ("L", year), ("D", year)]
+
+    for bad_workers in (0, -1, 17, True, False):
+        with pytest.raises(ValueError, match="workers"):
+            el.archive(tmp_path / "bad", since_year=year, until_year=year, workers=bad_workers)
+
+
+def test_parallel_workers_acquire_multiple_acts_and_circuit_breaker_drains_inflight(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    year = datetime.now(timezone.utc).year
+    entries = [_make_entry("R", year, i) for i in range(1, 9)]
+    barrier = threading.Barrier(4)
+    seen_sessions: set[int] = set()
+    lock = threading.Lock()
+    adapter_retries: list[int] = []
+
+    def fake_fetch(self, celex: str) -> bytes:
+        https_adapter = self.session.get_adapter("https://publications.europa.eu")
+        http_adapter = self.session.get_adapter("http://publications.europa.eu")
+        with lock:
+            seen_sessions.add(id(self.session))
+            adapter_retries.append(https_adapter.max_retries.total)
+            adapter_retries.append(http_adapter.max_retries.total)
+        if celex in {e["celex"] for e in entries[:4]}:
+            barrier.wait(timeout=5)
+        return ELI_XHTML.encode("utf-8")
+
+    monkeypatch.setattr(el.EurlexClient, "discover_year", lambda self, dt, y: entries)
+    monkeypatch.setattr(el.EurlexClient, "fetch_xhtml", fake_fetch)
+    monkeypatch.setattr(el.shutil, "disk_usage", lambda _: SimpleNamespace(free=50 * 1024 ** 3))
+
+    ok_dir = tmp_path / "parallel"
+    summary = el.archive(ok_dir, since_year=year, until_year=year, doc_types=("R",), workers=4)
+    assert summary["workers"] == 4
+    assert summary["downloaded_this_run"] == 8
+    assert summary["bounded_or_interrupted"] is False
+    assert len(seen_sessions) == 4
+    assert all(total == 0 for total in adapter_retries)
+
+    with sqlite3.connect(ok_dir / "archive.sqlite") as db:
+        rows = db.execute("SELECT celex, status, record FROM acts ORDER BY celex").fetchall()
+    assert [(r[0], r[1]) for r in rows] == [(e["celex"], "complete") for e in entries]
+    for _, _, raw_rec in rows:
+        rec = json.loads(raw_rec)
+        xml_path = ok_dir / rec["path"]
+        assert xml_path.is_file()
+        assert hashlib.sha256(xml_path.read_bytes()).hexdigest() == rec["xml_sha256"]
+
+    # Circuit breaker drains in-flight work when the 3rd failure arrives.
+    cb_entries = [_make_entry("R", year, i) for i in range(1, 5)]
+    attempted: list[str] = []
+    inflight_started = threading.Event()
+    failing_celexes = {cb_entries[0]["celex"], cb_entries[1]["celex"], cb_entries[2]["celex"]}
+    slow_ok_celex = cb_entries[3]["celex"]
+
+    def cb_fetch(self, celex: str) -> bytes:
+        with lock:
+            attempted.append(celex)
+        if celex == cb_entries[2]["celex"]:
+            assert inflight_started.wait(timeout=5)
+        if celex in failing_celexes:
+            raise ValueError("upstream error")
+        if celex == slow_ok_celex:
+            inflight_started.set()
+        return ELI_XHTML.encode("utf-8")
+
+    monkeypatch.setattr(el.EurlexClient, "discover_year", lambda self, dt, y: cb_entries)
+    monkeypatch.setattr(el.EurlexClient, "fetch_xhtml", cb_fetch)
+
+    cb_dir = tmp_path / "circuit_breaker"
+    cb_summary = el.archive(cb_dir, since_year=year, until_year=year, doc_types=("R",), workers=2)
+    assert cb_summary["bounded_or_interrupted"] is True
+    assert cb_summary["downloaded_this_run"] == 1
+    assert sorted(attempted) == sorted(e["celex"] for e in cb_entries)
+    with sqlite3.connect(cb_dir / "archive.sqlite") as db:
+        statuses = dict(db.execute("SELECT celex, status FROM acts").fetchall())
+        win_status = db.execute(
+            "SELECT status FROM windows WHERE doc_type='R' AND year=?", (year,)
+        ).fetchone()[0]
+    assert statuses[slow_ok_celex] == "complete"
+    assert sum(1 for st in statuses.values() if st == "failed") == 3
+    assert win_status == "partial"
+
+    # Circuit breaker stops submitting further entries once failures reach 3.
+    attempted.clear()
+    cb_stop_dir = tmp_path / "circuit_breaker_stop"
+    cb_stop_entries = [_make_entry("R", year, i) for i in range(1, 6)]
+
+    def always_fail(self, celex: str) -> bytes:
+        with lock:
+            attempted.append(celex)
+        raise ValueError("upstream error")
+
+    monkeypatch.setattr(el.EurlexClient, "discover_year", lambda self, dt, y: cb_stop_entries)
+    monkeypatch.setattr(el.EurlexClient, "fetch_xhtml", always_fail)
+    cb_stop_summary = el.archive(
+        cb_stop_dir, since_year=year, until_year=year, doc_types=("R",), workers=1,
+    )
+    assert cb_stop_summary["bounded_or_interrupted"] is True
+    assert cb_stop_summary["downloaded_this_run"] == 0
+    assert attempted == [e["celex"] for e in cb_stop_entries[:3]]
+
+
+def test_pacer_backoff_and_fetch_xhtml_retries_on_429_503_and_network_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    clock = [0.0]
+    monkeypatch.setattr(el.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(el.time, "sleep", lambda seconds: clock.__setitem__(0, clock[0] + seconds))
+
+    pacer = el.EurlexRequestPacer(interval=0.02)
+    pacer.wait()
+    pacer.wait()
+    assert clock[0] == pytest.approx(0.02)
+
+    pacer.backoff("10")
+    assert pacer.interval == 1.0
+    pacer.wait()
+    assert clock[0] == pytest.approx(10.02)
+
+    # Exponential backoff up to 30.0s cap, ignoring invalid Retry-After headers.
+    pacer.backoff("not-valid")
+    assert pacer.interval == 2.0
+    for expected in (4.0, 8.0, 16.0, 30.0, 30.0):
+        pacer.backoff()
+        assert pacer.interval == expected
+
+    # fetch_xhtml retries 429 (with Retry-After) and 503 through the shared pacer.
+    client = el.EurlexClient(tmp_path)
+    client.session.mount("https://", el.HTTPAdapter(max_retries=0))
+    pacer_events: list[tuple[str, str | None]] = []
+    tracked_pacer = el.EurlexRequestPacer(interval=0.0)
+    monkeypatch.setattr(tracked_pacer, "wait", lambda: pacer_events.append(("wait", None)))
+    monkeypatch.setattr(tracked_pacer, "backoff", lambda header=None: pacer_events.append(("backoff", header)))
+
+    url = f"{el.CELLAR_CELEX_BASE}/32016R0679"
+    responses = iter([
+        _http_response(url, 429, headers={"Retry-After": "3"}),
+        _http_response(url, 503),
+        _http_response(
+            url, 200, ELI_XHTML.encode("utf-8"), headers={"Content-Type": "application/xhtml+xml"},
+        ),
+    ])
+    monkeypatch.setattr(client.session, "get", lambda *a, **kw: next(responses))
+    body = client.fetch_xhtml("32016R0679", pacer=tracked_pacer)
+    assert b"Articolo 1" in body
+    assert pacer_events == [
+        ("wait", None),
+        ("backoff", "3"),
+        ("wait", None),
+        ("backoff", None),
+        ("wait", None),
+    ]
+
+    # Network RequestException backs off and retries up to 3 attempts.
+    pacer_events.clear()
+    net_calls = 0
+
+    def flaky_get(*args, **kwargs):
+        nonlocal net_calls
+        net_calls += 1
+        if net_calls == 1:
+            raise requests.ConnectionError("transient reset")
+        return _http_response(
+            url, 200, ELI_XHTML.encode("utf-8"), headers={"Content-Type": "text/html"},
+        )
+
+    monkeypatch.setattr(client.session, "get", flaky_get)
+    assert b"Articolo 1" in client.fetch_xhtml("32016R0679", pacer=tracked_pacer)
+    assert net_calls == 2
+    assert pacer_events == [("wait", None), ("backoff", None), ("wait", None)]
+
+    # Exhausting 3 attempts on 503 raises HTTPError.
+    pacer_events.clear()
+    monkeypatch.setattr(client.session, "get", lambda *a, **kw: _http_response(url, 503))
+    with pytest.raises(requests.HTTPError):
+        client.fetch_xhtml("32016R0679", pacer=tracked_pacer)
+    assert pacer_events == [
+        ("wait", None),
+        ("backoff", None),
+        ("wait", None),
+        ("backoff", None),
+        ("wait", None),
+        ("backoff", None),
+    ]
+
+
+def test_deadline_monotonic_pauses_cleanly_before_window_and_mid_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    year = datetime.now(timezone.utc).year
+    entries = [_make_entry("R", year, i) for i in range(1, 4)]
+    monkeypatch.setattr(el.shutil, "disk_usage", lambda _: SimpleNamespace(free=50 * 1024 ** 3))
+
+    # Case 1: deadline already expired before starting any window.
+    clock = [100.0]
+    monkeypatch.setattr(el.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(el.EurlexClient, "discover_year", lambda *a, **kw: pytest.fail("should not discover"))
+
+    before_dir = tmp_path / "before_window"
+    before_summary = el.archive(
+        before_dir, since_year=year, until_year=year, doc_types=("R",), deadline_monotonic=99.0,
+    )
+    assert before_summary["bounded_or_interrupted"] is True
+    assert before_summary["stopped_by_deadline"] is True
+    assert before_summary["downloaded_this_run"] == 0
+    before_status = json.loads((before_dir / "archive-status.json").read_text(encoding="utf-8"))
+    assert before_status["bounded_or_interrupted"] is True
+    assert before_status["stopped_by_deadline"] is True
+    assert json.loads((before_dir / "archive-progress.json").read_text(encoding="utf-8"))["phase"] == "paused"
+
+    # Case 2: deadline expires mid-window after 1 act, committing completed work and resuming cleanly.
+    fetched: list[str] = []
+
+    def fake_discover(self, doc_type: str, y: int) -> list[dict]:
+        return entries
+
+    def fake_fetch(self, celex: str) -> bytes:
+        fetched.append(celex)
+        # Advance past the 105.0 deadline after the first download completes.
+        if len(fetched) == 1:
+            clock[0] = 110.0
+        return ELI_XHTML.encode("utf-8")
+
+    monkeypatch.setattr(el.EurlexClient, "discover_year", fake_discover)
+    monkeypatch.setattr(el.EurlexClient, "fetch_xhtml", fake_fetch)
+
+    mid_dir = tmp_path / "mid_window"
+    paused = el.archive(
+        mid_dir, since_year=year, until_year=year, doc_types=("R",), workers=1, deadline_monotonic=105.0,
+    )
+    assert paused["bounded_or_interrupted"] is True
+    assert paused["stopped_by_deadline"] is True
+    assert paused["downloaded_this_run"] == 1
+    assert fetched == [entries[0]["celex"]]
+    mid_status = json.loads((mid_dir / "archive-status.json").read_text(encoding="utf-8"))
+    assert mid_status["bounded_or_interrupted"] is True
+    assert mid_status["stopped_by_deadline"] is True
+    assert json.loads((mid_dir / "archive-progress.json").read_text(encoding="utf-8"))["phase"] == "paused"
+    with sqlite3.connect(mid_dir / "archive.sqlite") as db:
+        assert db.execute("SELECT celex, status FROM acts").fetchall() == [(entries[0]["celex"], "complete")]
+        assert db.execute("SELECT status FROM windows WHERE doc_type='R' AND year=?", (year,)).fetchone()[0] == "pending"
+
+    # Resume without deadline completes remaining 2 acts and marks window complete.
+    resumed = el.archive(mid_dir, since_year=year, until_year=year, doc_types=("R",), workers=2)
+    assert resumed["bounded_or_interrupted"] is False
+    assert resumed["stopped_by_deadline"] is False
+    assert resumed["downloaded_this_run"] == 2
+    assert sorted(fetched) == sorted(e["celex"] for e in entries)
+    with sqlite3.connect(mid_dir / "archive.sqlite") as db:
+        assert db.execute("SELECT count(*) FROM acts WHERE status='complete'").fetchone()[0] == 3
+        assert db.execute("SELECT status FROM windows WHERE doc_type='R' AND year=?", (year,)).fetchone()[0] == "complete"
+
+
+def test_pacer_aimd_recovers_after_clean_responses_and_respects_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    clock = [0.0]
+    monkeypatch.setattr(el.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(el.time, "sleep", lambda seconds: clock.__setitem__(0, clock[0] + seconds))
+
+    pacer = el.EurlexRequestPacer(interval=0.01, recovery_streak=3, recovery_factor=0.5)
+    pacer.backoff()
+    assert pacer.interval == 1.0
+
+    # Partial streak does not decay; another backoff resets streak and doubles interval.
+    pacer.record_success()
+    pacer.record_success()
+    assert pacer.interval == 1.0
+    pacer.backoff()
+    assert pacer.interval == 2.0
+
+    # Consecutive clean responses decay exponentially back to base_interval.
+    for expected in (1.0, 0.5, 0.25, 0.125, 0.0625, 0.01):
+        for _ in range(3):
+            pacer.record_success()
+        assert pacer.interval == pytest.approx(expected)
+
+    # Extra successes stay pinned at base_interval.
+    for _ in range(5):
+        pacer.record_success()
+    assert pacer.interval == pytest.approx(0.01)
+
+    # fetch_xhtml drives record_success on 200 and 404 responses, recovering from 429.
+    client = el.EurlexClient(tmp_path)
+    client.session.mount("https://", el.HTTPAdapter(max_retries=0))
+    live_pacer = el.EurlexRequestPacer(interval=0.01, recovery_streak=2, recovery_factor=0.5)
+    url = f"{el.CELLAR_CELEX_BASE}/32016R0679"
+    responses = iter([
+        _http_response(url, 429),
+        _http_response(url, 200, ELI_XHTML.encode("utf-8"), headers={"Content-Type": "application/xhtml+xml"}),
+        _http_response(url, 404),
+    ])
+    monkeypatch.setattr(client.session, "get", lambda *a, **kw: next(responses))
+    assert b"Articolo 1" in client.fetch_xhtml("32016R0679", pacer=live_pacer)
+    assert live_pacer.interval == 1.0
+    with pytest.raises(el.NonTextualEurlexAct):
+        client.fetch_xhtml("32016R0679", pacer=live_pacer)
+    assert live_pacer.interval == pytest.approx(0.5)
+
+    # Deadline-aware pacer aborts wait cleanly instead of sleeping past deadline_monotonic.
+    clock[0] = 50.0
+    deadline_pacer = el.EurlexRequestPacer(interval=0.01, deadline_monotonic=55.0)
+    deadline_pacer.backoff("20")
+    with pytest.raises(el._DeadlineReached):
+        deadline_pacer.wait()
+    assert clock[0] == 50.0
+
+
+def test_batched_sparql_year_range_discovery_and_per_year_checkpoints(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    type_order = {code: idx for idx, code in enumerate(el.TYPE_LABELS)}
+    # Contiguous stale windows are grouped into bounded chunks; gaps split chunks.
+    chunks = el._stale_year_chunks(
+        [("R", 2024), ("R", 2023), ("R", 2022), ("R", 2021), ("R", 2020), ("R", 2018), ("L", 2024), ("L", 2010)],
+        type_order,
+    )
+    assert chunks == [
+        ("R", [2024, 2023, 2022, 2021]),
+        ("L", [2024]),
+        ("R", [2020]),
+        ("R", [2018]),
+        ("L", [2010]),
+    ]
+
+    # discover_year_range queries a multi-year FILTER range in one SPARQL POST and buckets by year.
+    queries: list[str] = []
+
+    def fake_post(self, url, data=None, headers=None, timeout=None):
+        queries.append(data["query"])
+        payload = {
+            "results": {
+                "bindings": [
+                    {
+                        "celex": {"value": "32023R0001"},
+                        "year": {"value": "2023"},
+                        "title": {"value": "Regolamento 2023"},
+                        "latest_cons": {"value": "2024-03-01|02023R0001-20240301"},
+                    },
+                    {
+                        "celex": {"value": "32024R0002"},
+                        "year": {"value": "2024"},
+                        "title": {"value": "Regolamento 2024"},
+                    },
+                ],
+            },
+        }
+        return _http_response(
+            url, 200, json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/sparql-results+json"},
+        )
+
+    monkeypatch.setattr(requests.Session, "post", fake_post)
+    monkeypatch.setattr(el.EurlexClient, "fetch_xhtml", lambda self, celex: ELI_XHTML.encode("utf-8"))
+    monkeypatch.setattr(el.shutil, "disk_usage", lambda _: SimpleNamespace(free=50 * 1024 ** 3))
+
+    summary = el.archive(tmp_path, since_year=2022, until_year=2024, doc_types=("R",), workers=2)
+    assert len(queries) == 1
+    assert 'FILTER(?year >= "2022"^^xsd:gYear && ?year <= "2024"^^xsd:gYear)' in queries[0]
+    assert summary["downloaded_this_run"] == 2
+    assert summary["bounded_or_interrupted"] is False
+    assert summary["stopped_by_deadline"] is False
+    with sqlite3.connect(tmp_path / "archive.sqlite") as db:
+        win_statuses = dict(
+            db.execute("SELECT year, status FROM windows WHERE doc_type='R' ORDER BY year").fetchall()
+        )
+        acts = dict(db.execute("SELECT celex, target_celex FROM acts ORDER BY celex").fetchall())
+    assert win_statuses == {2022: "complete", 2023: "complete", 2024: "complete"}
+    assert acts == {"32023R0001": "02023R0001-20240301", "32024R0002": "32024R0002"}
+
+    # Multi-chunk concurrent SPARQL prefetch across R + L completes all per-year windows.
+    multi_queries: list[str] = []
+    q_lock = threading.Lock()
+
+    def fake_multi_post(self, url, data=None, headers=None, timeout=None):
+        query = data["query"]
+        with q_lock:
+            multi_queries.append(query)
+        bindings = []
+        if '"R"^^xsd:string' in query and '"2024"^^xsd:gYear' in query:
+            bindings.append({"celex": {"value": "32024R0010"}, "year": {"value": "2024"}, "title": {"value": "R24"}})
+        if '"L"^^xsd:string' in query:
+            bindings.append({"celex": {"value": "32024L0005"}, "year": {"value": "2024"}, "title": {"value": "L24"}})
+        return _http_response(
+            url, 200, json.dumps({"results": {"bindings": bindings}}).encode("utf-8"),
+            headers={"Content-Type": "application/sparql-results+json"},
+        )
+
+    monkeypatch.setattr(requests.Session, "post", fake_multi_post)
+    multi_dir = tmp_path / "multi_chunk"
+    multi_summary = el.archive(multi_dir, since_year=2020, until_year=2024, doc_types=("R", "L"), workers=2)
+    # R 2020..2024 splits into 2 chunks ([2024..2021], [2020]) + L 2020..2024 = 1 chunk -> 3 queries total.
+    assert len(multi_queries) == 3
+    assert multi_summary["downloaded_this_run"] == 2
+    assert multi_summary["bounded_or_interrupted"] is False
+    assert multi_summary["stopped_by_deadline"] is False
+    with sqlite3.connect(multi_dir / "archive.sqlite") as db:
+        assert db.execute("SELECT count(*) FROM windows WHERE status='complete'").fetchone()[0] == 10
+
+
+def test_pacer_deadline_cutoff_does_not_mark_acts_failed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    year = datetime.now(timezone.utc).year
+    entries = [_make_entry("R", year, i) for i in range(1, 3)]
+    clock = [10.0]
+    monkeypatch.setattr(el.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(el.shutil, "disk_usage", lambda _: SimpleNamespace(free=50 * 1024 ** 3))
+    monkeypatch.setattr(el.EurlexClient, "discover_year", lambda self, dt, y: entries)
+
+    url_prefix = f"{el.CELLAR_CELEX_BASE}/"
+    calls = 0
+
+    def fake_get(self, url, headers=None, timeout=None):
+        nonlocal calls
+        calls += 1
+        assert url.startswith(url_prefix)
+        # First request hits 429 with Retry-After pushing next_request past deadline (15.0).
+        return _http_response(url, 429, headers={"Retry-After": "30"})
+
+    monkeypatch.setattr(requests.Session, "get", fake_get)
+    summary = el.archive(
+        tmp_path, since_year=year, until_year=year, doc_types=("R",),
+        workers=1, deadline_monotonic=15.0,
+    )
+    assert calls == 1
+    assert summary["bounded_or_interrupted"] is True
+    assert summary["stopped_by_deadline"] is True
+    assert summary["downloaded_this_run"] == 0
+    with sqlite3.connect(tmp_path / "archive.sqlite") as db:
+        assert db.execute("SELECT count(*) FROM acts WHERE status='failed'").fetchone()[0] == 0
+        assert db.execute("SELECT status FROM windows WHERE doc_type='R' AND year=?", (year,)).fetchone()[0] == "pending"
