@@ -817,3 +817,37 @@ def test_eurlex_archive_loop_handles_backfill_failures_and_opt_in_hf(
     assert len(uploads) == 1
     assert "--eurlex" in uploads[0]
     assert healthcheck.read_failures(healthcheck.state_path(heartbeat)) == 0
+
+
+@pytest.mark.parametrize("kind", ["gazzetta", "eurlex"])
+def test_archive_loops_wait_for_scheduled_slot_when_run_at_is_set(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, kind: str,
+) -> None:
+    from italia_corpus import eurlex_archive, gazzetta_archive
+
+    prefix = kind.upper()
+    heartbeat = tmp_path / "heartbeat"
+    monkeypatch.setenv("HEARTBEAT_FILE", str(heartbeat))
+    monkeypatch.delenv("RUNNER_STATE_FILE", raising=False)
+    monkeypatch.setenv(f"{prefix}_RUN_AT", "09:00")
+    monkeypatch.setenv(f"{prefix}_RUN_DAYS", "mon,wed,thu")
+    monkeypatch.delenv(f"{prefix}_PUBLISH_HF", raising=False)
+    monkeypatch.delenv(f"{prefix}_HF_DATASET_REPO", raising=False)
+    now = time.mktime((2026, 12, 12, 14, 0, 0, 0, 0, -1))  # Saturday 14:00
+    monkeypatch.setattr(runner.time, "time", lambda: now)
+    sleeps = _interrupt_on_sleep(monkeypatch)
+
+    def unexpected(*args: object, **kwargs: object) -> dict[str, object]:
+        pytest.fail("Archive started before scheduled RUN_AT slot")
+
+    if kind == "gazzetta":
+        monkeypatch.setattr(gazzetta_archive, "archive", unexpected)
+        with pytest.raises(KeyboardInterrupt):
+            runner.run_gazzetta_archive_loop(tmp_path / "acquisition")
+    else:
+        monkeypatch.setattr(eurlex_archive, "archive", unexpected)
+        with pytest.raises(KeyboardInterrupt):
+            runner.run_eurlex_archive_loop(tmp_path / "acquisition")
+
+    assert sleeps == [3600]
+    assert heartbeat.is_file()

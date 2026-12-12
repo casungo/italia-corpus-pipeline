@@ -795,6 +795,8 @@ def run_gazzetta_archive_loop(
         except OSError as state_error:
             logger.warning("Cannot reset runner state %s: %s", state, state_error)
 
+    if run_at:
+        wait_for_next_check()
     while True:
         _touch_heartbeat(heartbeat)
         _retry_archive_hf_publication(
@@ -931,6 +933,8 @@ def run_eurlex_archive_loop(
         except OSError as state_error:
             logger.warning("Cannot reset runner state %s: %s", state, state_error)
 
+    if run_at:
+        wait_for_next_check()
     while True:
         _touch_heartbeat(heartbeat)
         _retry_archive_hf_publication(
