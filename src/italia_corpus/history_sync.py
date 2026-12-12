@@ -22,6 +22,7 @@ from .history import (
     _identities,
     _index_members,
     _schema,
+    _stems,
     _timeline,
     _write_commits,
     event_time,
@@ -141,15 +142,16 @@ def _plan(
     direct: Path,
     download: bool,
     fingerprints: dict,
+    assigned: dict[str, str],
 ) -> tuple[list[tuple], dict]:
     report: dict = {"until": str(until), "collections": {}, "unresolved": [], "future_versions": 0}
-    owners: dict[str, str] = {}
+    owners = {stem: urn for urn, stem in assigned.items()}
     paths: dict[str, str] = {}
     changes: dict[tuple[str, str], tuple] = {}
     for name in sorted(archives, key=lambda n: (n != "Codici", n)):
         key = _key(name)
         formats = "".join(sorted(archives[name]))
-        identities: dict[str, str] = {}
+        codes: dict[str, str] = {}
         for kind in formats:
             archive = f"{key}-{kind}"
             rows = db.execute("SELECT DISTINCT code,urn FROM versions WHERE archive=?", (archive,))
@@ -160,8 +162,11 @@ def _plan(
                     f"{name}-{kind}: expected {count} acts, found {len(members)}"
                 )
             for code, urn in members:
-                if identities.setdefault(code, urn) != urn or paths.setdefault(urn, code) != code:
+                codes[urn] = code
+                if paths.setdefault(urn, code) != code:
                     raise QualityGateError(f"Ambiguous URN or editorial code: {name} {code}")
+        stems = _stems(codes)
+        identities = {stem: urn for urn, stem in stems.items()}
         if formats == "V":
             report["unresolved"].append(f"{name}: V alone cannot date a version")
             continue
@@ -184,6 +189,7 @@ def _plan(
                 collection=key,
                 formats=formats,
                 continuous=True,
+                stems=stems,
             )
             due = []
             for kind in formats:
@@ -219,8 +225,15 @@ def _plan(
                 report["unresolved"].append(f"{name}/{code}")
         for day, code, event, rowid, digest in events:
             urn = identities[code]
-            if owners.setdefault(code, urn) != urn:
-                code += "-" + hashlib.sha256(urn.encode()).hexdigest()[:16]
+            if urn not in assigned:
+                if owners.setdefault(code, urn) != urn:
+                    code = paths[urn] + "-" + hashlib.sha256(urn.encode()).hexdigest()[:12]
+                    if owners.setdefault(code, urn) != urn:
+                        raise QualityGateError(f"Conflicting historical path: {code}")
+                assigned[urn] = code
+            code = assigned[urn]
+            if code.split("-")[0] != paths[urn]:
+                raise QualityGateError(f"Editorial code changed for {urn}")
             item = (day, code, event, rowid, digest, urn)
             old = changes.setdefault((urn, day[:10]), item)
             if old != item and _text(db, old[3]) != _text(db, rowid):
@@ -382,7 +395,16 @@ def _sync(
                         json.dumps(sources, sort_keys=True).encode()
                     ).hexdigest()
                     direct = direct / edition
-                events, report = _plan(db, archives, until, direct, download, fingerprints)
+                state = root / "state.json"
+                assigned = {}
+                if state.exists():
+                    assigned = {
+                        record[0]: key.split("/", 1)[0]
+                        for key, record in json.loads(state.read_text())["events"].items()
+                    }
+                events, report = _plan(
+                    db, archives, until, direct, download, fingerprints, assigned
+                )
                 db.commit()
                 due = [
                     row[0]

@@ -50,6 +50,19 @@ def _members(archive: ZipFile) -> list[str]:
     return sorted(names)
 
 
+def _stems(codes: dict[str, str]) -> dict[str, str]:
+    """Map each URN to an unambiguous Markdown basename within the collection."""
+    from collections import Counter
+
+    counts = Counter(codes.values())
+    return {
+        urn: code
+        if counts[code] == 1
+        else f"{code}-{hashlib.sha256(urn.encode()).hexdigest()[:12]}"
+        for urn, code in codes.items()
+    }
+
+
 def _identities(path: Path) -> dict[str, str]:
     identities: dict[str, str] = {}
     with ZipFile(path) as archive:
@@ -57,15 +70,10 @@ def _identities(path: Path) -> dict[str, str]:
             _, code, _ = _identity(name)
             root = parse_akn_xml(_source_xml_text(archive.read(name)))
             fm = extract_frontmatter(root)
-            if (
-                not fm.urn
-                or fm.codice_redazionale != code
-                or code in identities
-                or fm.urn in identities.values()
-            ):
+            if not fm.urn or fm.codice_redazionale != code or fm.urn in identities:
                 raise QualityGateError(f"Ambiguous current identity: {name}")
-            identities[code] = fm.urn
-    return identities
+            identities[fm.urn] = code
+    return _stems(identities)
 
 
 @lru_cache(maxsize=1)
@@ -84,11 +92,11 @@ def _render(args: tuple[Path, str, dict[str, str] | None]) -> tuple:
     if (
         fm.codice_redazionale != code
         or not fm.urn
-        or (identities is not None and fm.urn != identities.get(code))
+        or (identities is not None and identities.get(fm.urn, "").split("-")[0] != code)
         or (fm.data_pubblicazione and (not published or str(published.date()) != publication))
     ):
         raise QualityGateError(f"Identity or publication mismatch: {name}")
-    index = {urn: f"atti/{key}.md" for key, urn in (identities or {code: fm.urn}).items()}
+    index = {urn: f"atti/{key}.md" for urn, key in (identities or {fm.urn: code}).items()}
     _add_date_number_aliases(index)
     body, stats = body_to_markdown(root, RefContext(index, index[fm.urn]))
     if not stats.articles or not body.strip():
@@ -133,10 +141,35 @@ def _render(args: tuple[Path, str, dict[str, str] | None]) -> tuple:
 
 
 def _schema(db: sqlite3.Connection) -> None:
-    db.execute("""CREATE TABLE IF NOT EXISTS versions (
+    schema = """CREATE TABLE IF NOT EXISTS versions (
         archive TEXT, member TEXT, code TEXT, urn TEXT, day TEXT, event TEXT, articles INTEGER,
         source_sha256 TEXT, body_sha256 TEXT, markdown_sha256 TEXT, markdown BLOB,
-        PRIMARY KEY (archive,member), UNIQUE (archive,code,day,event))""")
+        PRIMARY KEY (archive,member), UNIQUE (archive,urn,day,event))"""
+    db.execute(schema)
+    # Older checkpoints indexed a non-unique editorial code. Cached plans reference
+    # rowids, so preserve those too, including gaps left by replaced archives.
+    if db.execute(
+        """SELECT 1 FROM pragma_index_list('versions') i
+           JOIN pragma_index_info(i.name) c WHERE i.origin='u' AND c.name='code'"""
+    ).fetchone():
+        logger.info("Migrating historical versions to URN keys")
+        db.execute("SAVEPOINT migrate_versions")
+        try:
+            db.execute("ALTER TABLE versions RENAME TO previous_versions")
+            db.execute(schema)
+            db.execute(
+                "INSERT INTO versions(rowid,archive,member,code,urn,day,event,articles,"
+                "source_sha256,body_sha256,markdown_sha256,markdown) "
+                "SELECT rowid,* FROM previous_versions"
+            )
+            db.execute("DROP TABLE previous_versions")
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='plans'").fetchone():
+                db.execute("DELETE FROM plans")
+        except Exception:
+            db.execute("ROLLBACK TO migrate_versions")
+            raise
+        finally:
+            db.execute("RELEASE migrate_versions")
     db.execute("CREATE TABLE IF NOT EXISTS sources (archive TEXT PRIMARY KEY, sha256 TEXT)")
 
     db.execute("""CREATE TABLE IF NOT EXISTS dates (
@@ -195,24 +228,24 @@ def _confirm_latest(
     active: list[tuple],
     until: date,
     download: bool,
-    collection: str = "Codici",
+    collection: str,
+    expected_urn: str,
+    stems: dict[str, str],
 ) -> tuple[tuple, dict]:
     """Resolve conflicting exports only with the same text on both requested dates."""
     latest = active[-1]
     day, code, event, multi_digest, _, _ = latest
     current = db.execute(
         "SELECT member, body_sha256, rowid, markdown_sha256 FROM versions "
-        "WHERE archive=? AND code=?",
-        (collection + "-V", code),
+        "WHERE archive=? AND urn=?",
+        (collection + "-V", expected_urn),
     ).fetchone()
-    publication, _, _ = _identity(current[0])
-    index = dict(
-        db.execute(
-            "SELECT urn, 'atti/' || code || '.md' FROM versions WHERE archive=? AND (code=? OR ?='Codici')",
-            (collection + "-V", code, collection),
-        )
+    publication, editorial_code, _ = _identity(current[0])
+    index = (
+        {urn: f"atti/{stem}.md" for urn, stem in stems.items()}
+        if collection == "Codici"
+        else {expected_urn: f"atti/{code}.md"}
     )
-    expected_urn = next(urn for urn, path in index.items() if path == f"atti/{code}.md")
     _add_date_number_aliases(index)
 
     def direct(query: str) -> tuple[str, str]:
@@ -231,7 +264,7 @@ def _confirm_latest(
         fm = extract_frontmatter(root)
         target = f"atti/{code}.md"
         if (
-            fm.codice_redazionale != code
+            fm.codice_redazionale != editorial_code
             or not fm.urn
             or fm.urn != expected_urn
             or fm.data_pubblicazione != publication
@@ -290,6 +323,7 @@ def _timeline(
     collection: str = "Codici",
     formats: str = "MOV",
     continuous: bool = False,
+    stems: dict[str, str] | None = None,
 ) -> tuple[list[tuple], dict]:
     if not START <= until <= datetime.now(ROME).date():
         raise ValueError("Invalid history cutoff")
@@ -298,7 +332,7 @@ def _timeline(
         return (
             dict(
                 db.execute(
-                    "SELECT code,body_sha256 FROM versions WHERE archive=?",
+                    "SELECT urn,body_sha256 FROM versions WHERE archive=?",
                     (collection + "-" + kind,),
                 )
             )
@@ -309,13 +343,13 @@ def _timeline(
     current = inventory("V")
     originals = inventory("O")
     base = collection + ("-M" if "M" in formats else "-O")
-    codes = {
-        row[0] for row in db.execute("SELECT DISTINCT code FROM versions WHERE archive=?", (base,))
-    }
+    codes = dict(db.execute("SELECT DISTINCT urn,code FROM versions WHERE archive=?", (base,)))
+    if stems is None:
+        stems = _stems(codes)
     if (
         not codes
-        or ("V" in formats and current.keys() != codes)
-        or ("O" in formats and originals.keys() != codes)
+        or ("V" in formats and current.keys() != codes.keys())
+        or ("O" in formats and originals.keys() != codes.keys())
     ):
         raise QualityGateError(f"Different act inventories across {collection} archives")
     latest_export = db.execute(
@@ -323,8 +357,8 @@ def _timeline(
     ).fetchone()[0]
     compare_current = "V" in formats and until.isoformat() >= latest_export
     rows = db.execute(
-        """SELECT day, code, event, body_sha256, rowid, markdown_sha256
-                         FROM versions WHERE archive=? ORDER BY code,day,event""",
+        """SELECT day, urn, event, body_sha256, rowid, markdown_sha256
+                         FROM versions WHERE archive=? ORDER BY urn,day,event""",
         (base,),
     )
     events = []
@@ -336,21 +370,22 @@ def _timeline(
         "future_versions": 0,
         "unchanged_versions": 0,
     }
-    for code, group in groupby(rows, key=lambda row: row[1]):
-        versions = list(group)
+    for urn, group in groupby(rows, key=lambda row: row[1]):
+        code = stems[urn]
+        versions = [(v[0], code, *v[2:]) for v in group]
         if versions[0][2] != "pubblicazione" or any(v[2] == "pubblicazione" for v in versions[1:]):
             raise QualityGateError(f"Missing or ambiguous original: {code}")
         active = [v for v in versions if v[0] <= until.isoformat()]
         report["future_versions"] += len(versions) - len(active)
         if not active:
             continue
-        original_match = "O" not in formats or originals[code] == versions[0][3]
+        original_match = "O" not in formats or originals[urn] == versions[0][3]
         if not original_match:
             # One archive places "Capo I" in the heading, another in the number.
             # Accept only equivalent headings, with every other line identical.
             original = db.execute(
-                "SELECT rowid,markdown_sha256,markdown FROM versions WHERE code=? AND archive=?",
-                (code, collection + "-O"),
+                "SELECT rowid,markdown_sha256,markdown FROM versions WHERE urn=? AND archive=?",
+                (urn, collection + "-O"),
             ).fetchone()
             multi = db.execute(
                 "SELECT markdown FROM versions WHERE rowid=?", (versions[0][4],)
@@ -362,14 +397,14 @@ def _timeline(
 
             if headings(original[2]) != headings(multi):
                 raise QualityGateError(f"Original text mismatch for {code}")
-            active[0] = (*active[0][:3], originals[code], original[0], original[1])
-        match = current[code] == active[-1][3] if compare_current else None
+            active[0] = (*active[0][:3], originals[urn], original[0], original[1])
+        match = current[urn] == active[-1][3] if compare_current else None
         resolution: dict = {}
         if match is False:
             if "M" not in formats:
                 raise QualityGateError(f"{code}: missing dated versions between O and V")
             active[-1], resolution = _confirm_latest(
-                db, sources, active, until, download, collection
+                db, sources, active, until, download, collection, urn, stems
             )
         baseline = [v for v in active if v[0] <= START.isoformat()]
         previous = None
@@ -421,7 +456,7 @@ def _timeline(
         }
     if not events and not continuous:
         raise QualityGateError("No act before the cutoff")
-    if compare_current and set(report["acts"]) != set(current):
+    if compare_current and set(report["acts"]) != {stems[urn] for urn in current}:
         raise QualityGateError("Missing current acts in the timeline")
     return sorted(events), report
 

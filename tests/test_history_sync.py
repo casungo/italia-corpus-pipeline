@@ -236,3 +236,64 @@ def test_publication_requires_snapshot_gate_and_explicit_opt_in(tmp_path, monkey
     monkeypatch.setenv("PUBLISH_HISTORY", "0")
     runner.run_normattiva_snapshot(str(tmp_path), tmp_path)
     assert calls == ["snapshot", "published"]
+
+
+def test_urn_collision_keeps_both_decrees_and_published_paths(tmp_path):
+    from pathlib import Path
+
+    name = "DL decaduti"
+    paths = {kind: tmp_path / f"{sync._key(name)}-{kind}.zip" for kind in "MOV"}
+    template = (Path(__file__).parent / "fixtures/first_version.akn").read_text()
+    urns = [
+        "urn:nir:stato:decreto.legge:1994-03-17;181",
+        "urn:nir:stato:decreto.legge:1994-01-17;35",
+    ]
+    for i, urn in enumerate(urns):
+        publication = ("1994-03-18", "1994-01-18")[i]
+        prefix = f"{publication}_094G0047_"
+        xml = (
+            template.replace("090G0294", "094G0047")
+            .replace("urn:nir:stato:legge:1990-08-07;241", urn)
+            .replace("1990-08-18", publication)
+        )
+        for kind, path in paths.items():
+            with ZipFile(path, "a") as archive:
+                if kind in "OM":
+                    archive.writestr(prefix + "ORIGINALE_V0.xml", xml)
+                if kind in "MV":
+                    archive.writestr(
+                        prefix + "VIGENZA_1994-07-16_V2.xml",
+                        xml.replace("Testo iniziale", f"Testo {i}"),
+                    )
+        result = sync.sync_history(tmp_path, CUTOFF, archives={name: paths})
+        assert result["added"] == 2
+        assert urns[0] in git(tmp_path, "show", "HEAD:atti/094G0047.md")
+    assert result["acts"] == 2
+    filenames = git(tmp_path, "ls-tree", "-r", "--name-only", "HEAD").splitlines()
+    assert len(filenames) == 2
+    second = next(f for f in filenames if f.startswith("atti/094G0047-"))
+    assert urns[1] in git(tmp_path, "show", "HEAD:" + second)
+    assert "Testo 1" in git(tmp_path, "show", "HEAD:" + second)
+    assert sync.sync_history(tmp_path, CUTOFF, archives={name: paths})["added"] == 0
+    git(tmp_path, "fsck", "--strict")
+
+
+def test_migration_preserves_rowids_and_rejects_duplicate_urn(tmp_path):
+    import sqlite3
+    from italia_corpus.history import _schema
+
+    with sqlite3.connect(tmp_path / "old.sqlite") as db:
+        db.execute("""CREATE TABLE versions (
+            archive TEXT, member TEXT, code TEXT, urn TEXT, day TEXT, event TEXT, articles INTEGER,
+            source_sha256 TEXT, body_sha256 TEXT, markdown_sha256 TEXT, markdown BLOB,
+            PRIMARY KEY (archive,member), UNIQUE (archive,code,day,event))""")
+        db.execute("""INSERT INTO versions(rowid,archive,member,code,urn,day,event,markdown)
+                      VALUES(42,'M','old','094G0047','urn:a','1994-07-16','versione',x'AB')""")
+        _schema(db)
+        _schema(db)
+        assert db.execute("SELECT rowid,markdown FROM versions").fetchone() == (42, b"\xab")
+        sql = """INSERT INTO versions(archive,member,code,urn,day,event)
+                 VALUES('M',?,'094G0047',?,'1994-07-16','versione')"""
+        db.execute(sql, ("new", "urn:b"))
+        with pytest.raises(sqlite3.IntegrityError):
+            db.execute(sql, ("another", "urn:a"))
