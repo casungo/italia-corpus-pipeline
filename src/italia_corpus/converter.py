@@ -13,7 +13,7 @@ import sqlite3
 import time
 import xml.etree.ElementTree as ET
 import zlib
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from contextlib import ExitStack, closing
 from dataclasses import asdict, dataclass, field, replace
 from functools import lru_cache
@@ -106,8 +106,9 @@ class Candidate:
     def repo_path(self) -> str:
         return f"atti/{self.metadata.codice_redazionale}{self.path_suffix}.md"
 
-    def rank(self) -> tuple[int, int, str, str]:
-        priorities = _collection_priorities(os.getenv("CANONICAL_COLLECTION_PRIORITY", "Codici"))
+    def rank(self, priorities: tuple[str, ...] | None = None) -> tuple[int, int, str, str]:
+        if priorities is None:
+            priorities = _collection_priorities(os.getenv("CANONICAL_COLLECTION_PRIORITY", "Codici"))
         collection = self.collection.casefold()
         primary_rank = next(
             (index for index, name in enumerate(priorities) if name in collection),
@@ -264,8 +265,12 @@ def select_canonical(candidates: list[Candidate], report: ConversionReport,
     for candidate in candidates:
         urn = candidate.metadata.urn or ""
         by_urn.setdefault(urn, []).append(candidate)
+    priorities = _collection_priorities(os.getenv("CANONICAL_COLLECTION_PRIORITY", "Codici"))
     report.duplicates = sum(max(0, len(group) - 1) for group in by_urn.values())
-    chosen = [min(group, key=Candidate.rank) for _, group in sorted(by_urn.items())]
+    chosen = [
+        group[0] if len(group) == 1 else min(group, key=lambda c: c.rank(priorities))
+        for _, group in sorted(by_urn.items())
+    ]
 
     by_code: dict[str, list[Candidate]] = {}
     for candidate in chosen:
@@ -402,8 +407,12 @@ def _load_render_cache(
                 FROM entries
                 """
             ):
-                tags = tuple(json.loads(row[10])) if row[10] else ()
-                ext_keys = tuple(json.loads(row[11])) if row[11] is not None else None
+                tags = () if not row[10] or row[10] == "[]" else tuple(json.loads(row[10]))
+                ext_keys = (
+                    None if row[11] is None
+                    else () if row[11] == "[]"
+                    else tuple(json.loads(row[11]))
+                )
                 entries[row[0]] = _CachedRenderEntry(
                     xml_sha256=row[1],
                     source_format=row[2],
@@ -742,26 +751,56 @@ def render_candidates(
 
     local_candidates: list[Candidate] = []
     archive_candidates: dict[str, list[Candidate]] = {}
-    for index, candidate in enumerate(sorted(candidates, key=lambda c: c.repo_path)):
-        if index % 512 == 0:
-            check_deadline()
-        if reuse_source is not None and cached_entries:
-            reused = _try_reuse_cached_render(
-                candidate,
-                cached_entries.get(candidate.repo_path),
-                reuse_source,
-                output,
-                moved_or_removed,
-                added_keys,
-            )
-            if reused is not None:
-                _apply_outcome(report, reused)
-                reused_count += 1
-                continue
-        if candidate.archive_name is None:
-            local_candidates.append(candidate)
-        else:
-            archive_candidates.setdefault(candidate.archive_name, []).append(candidate)
+    ordered_candidates = sorted(candidates, key=lambda c: c.repo_path)
+    if reuse_source is not None and cached_entries and len(ordered_candidates) >= 256:
+        from itertools import batched
+
+        # Pre-create parent directories on the main thread before parallel cache reuse.
+        for candidate in ordered_candidates:
+            _ensure_parent_dir(output / candidate.repo_path)
+        reuse_workers = min(4, max(1, os.cpu_count() or 1))
+        with ThreadPoolExecutor(max_workers=reuse_workers) as reuse_pool:
+            def _reuse_one(cand: Candidate) -> tuple[Candidate, _RenderOutcome | None]:
+                return cand, _try_reuse_cached_render(
+                    cand,
+                    cached_entries.get(cand.repo_path),
+                    reuse_source,
+                    output,
+                    moved_or_removed,
+                    added_keys,
+                )
+
+            for reuse_batch in batched(ordered_candidates, 512):
+                check_deadline()
+                for candidate, reused in reuse_pool.map(_reuse_one, reuse_batch):
+                    if reused is not None:
+                        _apply_outcome(report, reused)
+                        reused_count += 1
+                    elif candidate.archive_name is None:
+                        local_candidates.append(candidate)
+                    else:
+                        archive_candidates.setdefault(candidate.archive_name, []).append(candidate)
+    else:
+        for index, candidate in enumerate(ordered_candidates):
+            if index % 512 == 0:
+                check_deadline()
+            if reuse_source is not None and cached_entries:
+                reused = _try_reuse_cached_render(
+                    candidate,
+                    cached_entries.get(candidate.repo_path),
+                    reuse_source,
+                    output,
+                    moved_or_removed,
+                    added_keys,
+                )
+                if reused is not None:
+                    _apply_outcome(report, reused)
+                    reused_count += 1
+                    continue
+            if candidate.archive_name is None:
+                local_candidates.append(candidate)
+            else:
+                archive_candidates.setdefault(candidate.archive_name, []).append(candidate)
 
     if reused_count:
         logger.info(

@@ -936,7 +936,7 @@ def _normattiva_reference_path() -> Path | None:
     if not raw:
         return None
     path = Path(raw)
-    return path if (path / "atti").is_dir() else None
+    return path if (path / "atti").is_dir() or (path / "corpus.sqlite").is_file() else None
 
 
 @_report_abnormal_stop("Gazzetta Ufficiale")

@@ -200,3 +200,42 @@ def test_first_consolidated_version_is_not_backdated_to_publication() -> None:
         candidate, "", render(candidate), date(1990, 8, 17), date(1990, 9, 3), {}, fetch
     )
     assert [(r.event, r.stamp) for r in revisions] == [("versione", "1990-09-02")]
+
+
+def test_dated_import_groups_changes_without_touching_head_or_index(tmp_path):
+    from datetime import datetime
+
+    from italia_corpus.git_ops import _commit_revisions
+    from italia_corpus.law_history import ROME, ActRevision
+
+    cwd = str(tmp_path)
+    for args in (
+        ["init", "-b", "main"], ["config", "user.name", "Unità"],
+        ["config", "user.email", "test@example.com"], ["commit", "--allow-empty", "-m", "base"],
+    ):
+        git(args, cwd)
+    (tmp_path / "manifest.json").write_text("{}")
+    git(["add", "."], cwd)
+    tree = git(["write-tree"], cwd).stdout
+    parent = git(["rev-parse", "HEAD"], cwd).stdout.strip()
+    first = datetime(2026, 3, 10, 15, 30, tzinfo=ROME)
+    second = datetime(2026, 6, 10, 15, 30, tzinfo=ROME)
+    path = 'atti/atto "è".md'
+    revisions = [
+        ActRevision(first, "versione", path, "urn:a", "Città", False),
+        ActRevision(first, "versione", "atti/b.md", "urn:b", "B\n", False),
+        ActRevision(second, "versione", path, "urn:a", "Nuova città.\n", False),
+    ]
+    head = _commit_revisions(cwd, parent, revisions)
+    assert git(["show-ref"], cwd).stdout == f"{parent} refs/heads/main\n"
+    assert git(["write-tree"], cwd).stdout == tree
+    assert git(["rev-parse", f"{head}~2"], cwd).stdout.strip() == parent
+    assert git(["show", f"{head}~1:{path}"], cwd).stdout == "Città"
+    assert git(["show", f"{head}:{path}"], cwd).stdout == "Nuova città.\n"
+    assert git(["show", f"{head}:atti/b.md"], cwd).stdout == "B\n"
+    assert git(["log", "-2", "--format=%aI %cI", head], cwd).stdout.splitlines() == [
+        f"{stamp.isoformat()} {stamp.isoformat()}" for stamp in (second, first)
+    ]
+    assert git(["log", "-1", "--format=%s", f"{head}~1"], cwd).stdout == (
+        "atti: 2026-03-10 · 2 atti\n"
+    )

@@ -9,9 +9,15 @@ import shutil
 import sqlite3
 import sys
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 DEFAULT_REPO = "casungo/italia-corpus"
+# Keep the public JSON shape stable across release database versions.
+_DOCUMENT_FIELDS = (
+    "d.urn, d.codice_redazionale, d.tipo, d.data, d.titolo, d.stato_atto, "
+    "d.valid_from, d.valid_to, d.path, d.text"
+)
 REQUIRED_ASSETS = ("corpus.sqlite", "manifest.json", "urn-index.json")
 
 
@@ -44,7 +50,10 @@ def _get(args: argparse.Namespace) -> int:
             sql += " ORDER BY COALESCE(valid_from, '') DESC, version DESC LIMIT 1"
             row = db.execute(sql, values).fetchone()
         else:
-            row = db.execute("SELECT * FROM documents WHERE urn = ?", (args.urn,)).fetchone()
+            fields = _DOCUMENT_FIELDS if db.execute("PRAGMA user_version").fetchone()[0] == 1 else "d.*"
+            row = db.execute(
+                f"SELECT {fields} FROM documents d WHERE d.urn = ?", (args.urn,)
+            ).fetchone()
     if not row:
         return 1
     value = dict(row)
@@ -53,30 +62,41 @@ def _get(args: argparse.Namespace) -> int:
 
 
 def _search(args: argparse.Namespace) -> int:
-    fields = "d.*" if args.json else "d.urn, d.titolo"
-    sql = f"""
-        SELECT {fields} FROM documents_fts f JOIN documents d ON d.urn = f.urn
-        WHERE documents_fts MATCH ?
-    """
-    values: list[str] = [args.query]
     if args.vigente_al:
         from .akn import _iso_date
         if _iso_date(args.vigente_al) != args.vigente_al:
             raise ValueError("vigente-al must be YYYY-MM-DD")
-        # Deduplicate article hits before fetching potentially multi-MB documents.
-        sql = f"""
-            SELECT {fields} FROM documents d WHERE d.urn IN (
-                SELECT a.document_urn FROM articles_fts f
-                JOIN articles a ON a.document_urn=f.document_urn
-                    AND a.anchor=f.anchor AND a.version=f.version
-                WHERE articles_fts MATCH ?
-                    AND a.valid_from<=? AND (a.valid_to IS NULL OR a.valid_to>?)
-            )
-        """
-        values.extend([args.vigente_al, args.vigente_al])
-    sql += " ORDER BY d.urn LIMIT ?" if args.vigente_al else " ORDER BY rank LIMIT ?"
-    values.append(str(args.limit))
     with _connect(args.database) as db:
+        # Only external-content release indexes guarantee matching rowids.
+        shared_rowids = db.execute("PRAGMA user_version").fetchone()[0] == 1
+        fields = (_DOCUMENT_FIELDS if shared_rowids else "d.*") if args.json else "d.urn, d.titolo"
+        values: tuple[str | int, ...]
+        if args.vigente_al:
+            if shared_rowids and not db.execute(
+                "SELECT 1 FROM articles WHERE valid_from<=? LIMIT 1", (args.vigente_al,)
+            ).fetchone():
+                # Even snapshots without dated articles must reject invalid FTS syntax.
+                db.execute("SELECT rowid FROM articles_fts WHERE articles_fts MATCH ? LIMIT 1",
+                           (args.query,))
+                return 1
+            join = "a.rowid=f.rowid" if shared_rowids else (
+                "a.document_urn=f.document_urn AND a.anchor=f.anchor AND a.version=f.version"
+            )
+            sql = f"""
+                SELECT {fields} FROM documents d WHERE d.urn IN (
+                    SELECT a.document_urn FROM articles_fts f JOIN articles a ON {join}
+                    WHERE articles_fts MATCH ?
+                        AND a.valid_from<=? AND (a.valid_to IS NULL OR a.valid_to>?)
+                ) ORDER BY d.urn LIMIT ?
+            """
+            values = (args.query, args.vigente_al, args.vigente_al, args.limit)
+        else:
+            join = "d.rowid=f.rowid" if shared_rowids else "d.urn=f.urn"
+            sql = f"""
+                SELECT {fields} FROM documents_fts f JOIN documents d ON {join}
+                WHERE documents_fts MATCH ? ORDER BY rank LIMIT ?
+            """
+            values = (args.query, args.limit)
         rows = [dict(row) for row in db.execute(sql, values)]
     if not rows:
         return 1
@@ -94,6 +114,8 @@ def _verify(args: argparse.Namespace) -> int:
         failures.append("SHA256SUMS missing")
     else:
         checksums = set()
+        entries: list[tuple[str, str, Path] | str] = []
+        to_hash: list[Path] = []
         for line in sums.read_text(encoding="ascii").splitlines():
             try:
                 digest, name = line.split("  ", 1)
@@ -101,12 +123,25 @@ def _verify(args: argparse.Namespace) -> int:
                 if Path(name).name != name or len(digest) != 64:
                     raise ValueError
                 checksums.add(name)
-                if (name in REQUIRED_ASSETS or path.exists()) and (
-                    not path.is_file() or sha256_file(path) != digest
-                ):
-                    failures.append(f"checksum: {name}")
+                entries.append((name, digest, path))
+                if (name in REQUIRED_ASSETS or path.exists()) and path.is_file():
+                    to_hash.append(path)
             except ValueError:
-                failures.append(f"malformed checksum line: {line}")
+                entries.append(f"malformed checksum line: {line}")
+        if len(to_hash) > 1:
+            with ThreadPoolExecutor(max_workers=min(4, len(to_hash))) as pool:
+                digests = dict(zip(to_hash, pool.map(sha256_file, to_hash), strict=True))
+        else:
+            digests = {path: sha256_file(path) for path in to_hash}
+        for entry in entries:
+            if isinstance(entry, str):
+                failures.append(entry)
+                continue
+            name, digest, path = entry
+            if (name in REQUIRED_ASSETS or path.exists()) and (
+                not path.is_file() or digests.get(path) != digest
+            ):
+                failures.append(f"checksum: {name}")
         for name in REQUIRED_ASSETS:
             if name not in checksums:
                 failures.append(f"checksum missing: {name}")

@@ -25,6 +25,19 @@ La Costituzione è acquisita dall'AKN ufficiale, controllando URN, codice e alme
 Il codice `047U0001` è condiviso con un'altra legge: l'identità è la URN. I percorsi già
 pubblicati sono mantenuti e il nuovo documento riceve un suffisso, senza spostare quello esistente.
 
+## Indici della release
+
+Nei nuovi file `corpus.sqlite` (`PRAGMA user_version = 1`), gli indici FTS5 leggono il testo
+dalle tabelle `documents` e `articles` tramite lo stesso `rowid`. Il database è un artefatto
+di sola lettura. Per aggiornare i testi e i relativi indici si rigenera la release.
+La CLI continua a leggere le versioni precedenti con le chiavi logiche originali.
+
+La tabella `documents` include anche `data_pubblicazione` e `fonte`. Per confrontare la
+Gazzetta con Normattiva si può indicare a `--normattiva-reference` o
+`NORMATTIVA_REFERENCE_PATH` la cartella della nuova release verificata. Se la fonte
+omette la data di pubblicazione, il solo codice redazionale non identifica una corrispondenza.
+Con le vecchie release serve ancora lo snapshot con la cartella `atti/`.
+
 ## Gazzetta Ufficiale
 
 Per il recupero storico dal 1861, fascicoli integrali, supplementi, volumi RUAN e RSS,
@@ -124,6 +137,12 @@ italia-corpus benchmark-sample /percorso/snapshot benchmarks/legal-retrieval-it.
 italia-corpus prepare /percorso/campione /percorso/dataset-campione --max-chars 1000
 italia-corpus benchmark benchmarks/legal-retrieval-it.jsonl --database /percorso/dataset-campione/search.sqlite --mode lexical --output /percorso/testuale.json
 ```
+
+Il benchmark riusa il modello tra domande. In modalità semantica e ibrida, le domande
+consecutive con lo stesso filtro temporale condividono la lettura dei vettori in gruppi
+di massimo 64. In `details`, `elapsed_seconds` indica il tempo medio per domanda nel gruppo.
+Il valore complessivo misura la durata effettiva del benchmark. Per misurare la latenza
+di una singola richiesta, usare `retrieve`.
 
 Ripetere `embed` e `benchmark` per ciascun modello e per le modalità semantica e ibrida.
 `italia-corpus compare benchmarks/legal-retrieval-it.jsonl --database /percorso/dataset-campione/search.sqlite --output /percorso/confronto.json`

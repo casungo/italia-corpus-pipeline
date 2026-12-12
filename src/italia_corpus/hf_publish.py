@@ -9,7 +9,7 @@ import sqlite3
 import time
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator
-from concurrent.futures import Future, ProcessPoolExecutor
+from concurrent.futures import Future, ProcessPoolExecutor, ThreadPoolExecutor
 from contextlib import closing
 from importlib.resources import files
 from itertools import batched, groupby
@@ -55,7 +55,7 @@ def hf_token() -> str:
 def normattiva_identity_index(snapshot: Path) -> dict[tuple[str, str], set[str]]:
     """Index Normattiva acts by (codice_redazionale, data_pubblicazione) -> set of urn:nir."""
     identities: dict[tuple[str, str], set[str]] = {}
-    sqlite_path = snapshot / "corpus.sqlite"
+    sqlite_path = snapshot.resolve() / "corpus.sqlite"
     if sqlite_path.is_file():
         with closing(sqlite3.connect(sqlite_path.as_uri() + "?mode=ro", uri=True)) as db:
             columns = {row[1] for row in db.execute("PRAGMA table_info(documents)")}
@@ -65,9 +65,9 @@ def normattiva_identity_index(snapshot: Path) -> dict[tuple[str, str], set[str]]
                     SELECT urn, codice_redazionale, data_pubblicazione
                     FROM documents
                     WHERE fonte = 'Normattiva'
-                      AND urn LIKE 'urn:nir:%'
-                      AND codice_redazionale IS NOT NULL AND codice_redazionale != ''
-                      AND data_pubblicazione IS NOT NULL AND data_pubblicazione != ''
+                      AND urn GLOB 'urn:nir:*'
+                      AND codice_redazionale IS NOT NULL AND codice_redazionale NOT IN ('', 'null')
+                      AND data_pubblicazione IS NOT NULL AND data_pubblicazione NOT IN ('', 'null')
                     """
                 )
                 for urn, code, pub_date in rows:
@@ -643,58 +643,87 @@ def _write_config_columnar(
     doc_count = chunk_count = known_start = 0
     writer_options = {"compression": "zstd", "compression_level": 3}
 
-    def flush_docs(writer: pq.ParquetWriter) -> None:
-        nonlocal doc_batch_len, doc_bytes
-        if not doc_batch_len:
-            return
-        writer.write_table(pa.Table.from_pydict(doc_columns, schema=schema))
-        for values in doc_columns.values():
-            values.clear()
-        doc_batch_len = 0
-        doc_bytes = 0
+    doc_pending: Future[None] | None = None
+    chunk_pending: Future[None] | None = None
 
-    def flush_chunks(writer: pq.ParquetWriter) -> None:
-        nonlocal chunk_batch_len, chunk_bytes
-        if not chunk_batch_len:
-            return
-        writer.write_table(pa.Table.from_pydict(chunk_columns, schema=schema))
-        for values in chunk_columns.values():
-            values.clear()
-        chunk_batch_len = 0
-        chunk_bytes = 0
+    def write_table(writer: pq.ParquetWriter, cols: dict[str, list]) -> None:
+        writer.write_table(pa.Table.from_pydict(cols, schema=schema))
 
     with (
         pq.ParquetWriter(doc_path, schema, **writer_options) as doc_writer,
         pq.ParquetWriter(chunk_path, schema, **writer_options) as chunk_writer,
+        ThreadPoolExecutor(max_workers=1) as doc_pool,
+        ThreadPoolExecutor(max_workers=1) as chunk_pool,
     ):
-        for sub_docs, sub_chunks, d_bytes, c_bytes, d_count, c_count, k_count in batches:
-            if d_count:
-                if doc_batch_len and (
-                    doc_batch_len + d_count > 2048 or doc_bytes + d_bytes > BATCH_TEXT_BYTES
-                ):
-                    flush_docs(doc_writer)
-                for field in ALL_FIELDS:
-                    doc_columns[field].extend(sub_docs[field])
-                doc_batch_len += d_count
-                doc_bytes += d_bytes
-                doc_count += d_count
-                if doc_batch_len >= 2048 or doc_bytes >= BATCH_TEXT_BYTES:
-                    flush_docs(doc_writer)
-            if c_count:
-                if chunk_batch_len and (
-                    chunk_batch_len + c_count > 8192 or chunk_bytes + c_bytes > BATCH_TEXT_BYTES
-                ):
-                    flush_chunks(chunk_writer)
-                for field in ALL_FIELDS:
-                    chunk_columns[field].extend(sub_chunks[field])
-                chunk_batch_len += c_count
-                chunk_bytes += c_bytes
-                chunk_count += c_count
-                known_start += k_count
-                if chunk_batch_len >= 8192 or chunk_bytes >= BATCH_TEXT_BYTES:
-                    flush_chunks(chunk_writer)
-        flush_docs(doc_writer)
-        flush_chunks(chunk_writer)
+        def flush_docs(*, wait: bool = False) -> None:
+            nonlocal doc_columns, doc_batch_len, doc_bytes, doc_pending
+            if doc_pending is not None:
+                pending, doc_pending = doc_pending, None
+                pending.result()
+            if not doc_batch_len:
+                return
+            batch_cols = doc_columns
+            doc_columns = _empty_columns()
+            doc_batch_len = 0
+            doc_bytes = 0
+            if wait:
+                write_table(doc_writer, batch_cols)
+            else:
+                doc_pending = doc_pool.submit(write_table, doc_writer, batch_cols)
+
+        def flush_chunks(*, wait: bool = False) -> None:
+            nonlocal chunk_columns, chunk_batch_len, chunk_bytes, chunk_pending
+            if chunk_pending is not None:
+                pending, chunk_pending = chunk_pending, None
+                pending.result()
+            if not chunk_batch_len:
+                return
+            batch_cols = chunk_columns
+            chunk_columns = _empty_columns()
+            chunk_batch_len = 0
+            chunk_bytes = 0
+            if wait:
+                write_table(chunk_writer, batch_cols)
+            else:
+                chunk_pending = chunk_pool.submit(write_table, chunk_writer, batch_cols)
+
+        try:
+            for sub_docs, sub_chunks, d_bytes, c_bytes, d_count, c_count, k_count in batches:
+                if d_count:
+                    if doc_batch_len and (
+                        doc_batch_len + d_count > 2048 or doc_bytes + d_bytes > BATCH_TEXT_BYTES
+                    ):
+                        flush_docs()
+                    for field in ALL_FIELDS:
+                        doc_columns[field].extend(sub_docs[field])
+                    doc_batch_len += d_count
+                    doc_bytes += d_bytes
+                    doc_count += d_count
+                    if doc_batch_len >= 2048 or doc_bytes >= BATCH_TEXT_BYTES:
+                        flush_docs()
+                if c_count:
+                    if chunk_batch_len and (
+                        chunk_batch_len + c_count > 8192 or chunk_bytes + c_bytes > BATCH_TEXT_BYTES
+                    ):
+                        flush_chunks()
+                    for field in ALL_FIELDS:
+                        chunk_columns[field].extend(sub_chunks[field])
+                    chunk_batch_len += c_count
+                    chunk_bytes += c_bytes
+                    chunk_count += c_count
+                    known_start += k_count
+                    if chunk_batch_len >= 8192 or chunk_bytes >= BATCH_TEXT_BYTES:
+                        flush_chunks()
+            flush_docs(wait=True)
+            flush_chunks(wait=True)
+        except BaseException:
+            for pending in (doc_pending, chunk_pending):
+                if pending is not None:
+                    try:
+                        pending.result()
+                    except BaseException:
+                        pass
+            raise
 
     result = {
         "schema_version": 1, "documents": doc_count, "chunks": chunk_count,

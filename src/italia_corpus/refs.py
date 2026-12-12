@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Literal, overload
 
 NORMATTIVA_URI_RES = "https://www.normattiva.it/uri-res/N2Ls"
@@ -29,8 +30,13 @@ _HREF_ENCODE: dict[str, str] = {
 }
 
 
+_HREF_TRANSLATE = str.maketrans(_HREF_ENCODE)
+_CAMEL_TO_DOTS = re.compile(r"([a-z0-9])([A-Z])")
+_FRAGMENT_CLEAN = re.compile(r"[^a-z0-9]+")
+
+
 def _encode_href(href: str) -> str:
-    return "".join(_HREF_ENCODE.get(c, c) for c in href)
+    return href.translate(_HREF_TRANSLATE)
 
 
 @dataclass(frozen=True)
@@ -39,9 +45,9 @@ class RefContext:
     source_repo_path: str
 
 
+@lru_cache(maxsize=256)
 def _camel_to_dots(value: str) -> str:
-    value = re.sub(r"([a-z0-9])([A-Z])", r"\1.\2", value)
-    return value.lower()
+    return _CAMEL_TO_DOTS.sub(r"\1.\2", value).lower()
 
 
 def href_to_urn(href: str) -> str | None:
@@ -66,13 +72,22 @@ def _path_to_urn(path: str) -> str | None:
 
 
 def _relative_link(source_repo_path: str, target_repo_path: str) -> str:
+    if (
+        source_repo_path.startswith("atti/")
+        and target_repo_path.startswith("atti/")
+        and "/" not in source_repo_path[5:]
+        and "/" not in target_repo_path[5:]
+    ):
+        basename = target_repo_path[5:]
+        if basename not in {"", ".", ".."}:
+            return basename.translate(_HREF_TRANSLATE)
     source_dir = os.path.dirname(source_repo_path)
     target_dir, basename = os.path.split(target_repo_path)
     if source_dir == target_dir and basename not in {"", ".", ".."}:
-        return _encode_href(basename)
+        return basename.translate(_HREF_TRANSLATE)
     start = source_dir or "."
     rel = os.path.relpath(target_repo_path, start=start).replace(os.sep, "/")
-    return _encode_href(rel)
+    return rel.translate(_HREF_TRANSLATE)
 
 
 def normattiva_url(href: str) -> str:
@@ -116,8 +131,8 @@ def resolve_ref(
     if target:
         link = _relative_link(ctx.source_repo_path, target)
         if fragment:
-            stable_fragment = re.sub(r"[^a-z0-9]+", "-", fragment.lower()).strip("-")
-            link = f"{link}#{_encode_href(stable_fragment)}"
+            stable_fragment = _FRAGMENT_CLEAN.sub("-", fragment.lower()).strip("-")
+            link = f"{link}#{stable_fragment}"
         rendered = f"[{label}]({link})"
         return (rendered, "internal") if with_kind else rendered
 

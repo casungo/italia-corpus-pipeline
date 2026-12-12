@@ -1031,3 +1031,73 @@ def test_verify_groups_shared_xml_and_reopens_all_damaged_urls(tmp_path):
         assert dict(db.execute("SELECT url,status FROM acts")) == {
             "a": "pending", "b": "pending", "c": "complete", "d": "complete", "e": "pending",
         }
+
+
+def test_verify_mixed_issue_links_only_falls_back_for_unlinked_acts(tmp_path):
+    prefix = f"{ga.BASE}/gazzetta/serie_generale/caricaDettaglio?"
+    date = "dataPubblicazioneGazzetta=2024-01-03"
+    first = prefix + date + "&numero=1"
+    last = prefix + "numero=2&" + date
+    repeated = prefix + "dataPubblicazioneGazzetta=2024-01-01&" + date
+    modern = prefix + "dataPubblicazioneGazzetta=2024-01-04"
+    absent = prefix + "dataPubblicazioneGazzetta=2024-01-05"
+    unrelated = [modern, absent, first.replace("serie_generale", "regioni"),
+                 prefix + date + "0", prefix + date.replace("=", "=%20")]
+    with closing(ga._database(tmp_path)) as db:
+        db.executemany(
+            "INSERT INTO publications(url,kind,status) VALUES (?,'issue','complete')",
+            ((url,) for url in [first, last, repeated, "linked1", "linked2", *unrelated]),
+        )
+        db.execute("INSERT INTO publications(url,kind,status) VALUES ('direct','act','complete')")
+        db.execute(
+            "INSERT INTO publications(url,kind,status) VALUES (?,'issue','non_textual')",
+            (prefix + date,),
+        )
+        for url, day in (("direct", "03"), ("alternate", "03"), ("modern", "04"), ("lost", "05")):
+            record = {"path": "missing.xml", "publication_date": f"2024-01-{day}"}
+            db.execute("INSERT INTO acts(url,status,series,record) VALUES (?,'complete','sg',?)",
+                       (url, json.dumps(record)))
+        db.executemany("INSERT INTO issue_acts VALUES (?,?)",
+                       [("linked1", "modern"), ("linked2", "modern"), ("missing", "lost")])
+        assert ga.verify_archive(db, tmp_path) == 1
+        assert dict(db.execute("SELECT url,status FROM publications")) == {
+            **dict.fromkeys(unrelated, "complete"),
+            **dict.fromkeys([first, last, repeated, "linked1", "linked2", "direct"], "pending"),
+            prefix + date: "non_textual",
+        }
+        assert ga.verify_archive(db, tmp_path) == 0
+
+
+def test_verify_checks_standalone_files_and_reopens_only_affected_windows(tmp_path):
+    (tmp_path / "intact").write_bytes(b"ok")
+    digest = hashlib.sha256(b"ok").hexdigest()
+    with closing(ga._database(tmp_path)) as db:
+        for url, kind, path in (("a", "pdf", "missing"), ("b", "act", "missing"),
+                                ("c", "pdf", "intact"), ("d", "p7m", "missing")):
+            db.execute(
+                "INSERT INTO publications(url,kind,status,path,sha256) VALUES (?,?,'complete',?,?)",
+                (url, kind, path, digest),
+            )
+            db.execute("INSERT INTO windows(source,year,status) VALUES (?,2024,'complete')", (url,))
+            db.execute("INSERT INTO window_items VALUES (?,2024,?)", (url, url))
+        assert ga.verify_archive(db, tmp_path) == 2
+        expected = {"a": "pending", "b": "pending", "c": "complete", "d": "complete"}
+        assert dict(db.execute("SELECT url,status FROM publications")) == expected
+        assert dict(db.execute("SELECT source,status FROM windows")) == expected
+
+
+def test_verify_rolls_back_if_window_reopen_fails(tmp_path):
+    with closing(ga._database(tmp_path)) as db:
+        db.executescript("""
+            INSERT INTO acts(url,status,record) VALUES ('a','complete','{"path":"missing.xml"}');
+            INSERT INTO publications(url,kind,status) VALUES ('a','act','complete');
+            INSERT INTO windows(source,year,status) VALUES ('sg',2024,'complete');
+            INSERT INTO window_items VALUES ('sg',2024,'a');
+            CREATE TRIGGER interrupt_repair BEFORE UPDATE ON windows
+            BEGIN SELECT RAISE(FAIL,'interrupted'); END;
+        """)
+        with pytest.raises(sqlite3.IntegrityError, match="interrupted"):
+            ga.verify_archive(db, tmp_path)
+        db.commit()
+        for table in ("acts", "publications", "windows"):
+            assert db.execute(f"SELECT status FROM {table}").fetchone()[0] == "complete"

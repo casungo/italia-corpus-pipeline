@@ -519,6 +519,57 @@ def test_benchmark_rejects_missing_qrels_and_scores_real_targets(tmp_path):
         evaluate(database, questions, mode="lexical")
 
 
+@pytest.mark.parametrize("mode", ["semantic", "hybrid"])
+def test_benchmark_reuses_encoder_and_scans_once_per_date(tmp_path, monkeypatch, mode):
+    source = snapshot(tmp_path / "source")
+    destination = tmp_path / "dataset"
+    prepare_dataset(source, destination, index_only=True)
+    database = destination / "search.sqlite"
+    encoder = FakeEncoder()
+    build_embeddings(database, encoder)
+    questions = tmp_path / "questions.jsonl"
+    rows = [
+        {"id": str(index), "query": query, "vigente_al": date}
+        for index, (query, date) in enumerate([
+            ("capacità", None), ("omicidio", None),
+            ("abrogato", "2021-01-01"), ("capacità", "2021-01-01"),
+            ("abrogato", "2023-01-01"),
+        ])
+    ]
+    questions.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    expected = [
+        [{"id": hit["id"], "similarity": hit["similarity"]} for hit in search(
+            database, row["query"], mode=mode, vigente_al=row["vigente_al"], encoder=encoder,
+        )]
+        for row in rows
+    ]
+    loads = []
+    statements = []
+
+    def load_encoder(*args, **kwargs):
+        loads.append(args)
+        return encoder
+
+    @contextmanager
+    def trace_search(path):
+        with dataset.open_index(path) as db:
+            db.set_trace_callback(statements.append)
+            yield db
+
+    monkeypatch.setattr(retrieval, "Encoder", load_encoder)
+    monkeypatch.setattr(retrieval, "open_index", trace_search)
+    details = evaluate(database, questions, mode=mode)["details"]
+    assert [detail["results"] for detail in details] == expected
+    assert len(loads) == 1
+    assert sum("SELECT chunk_id,vector FROM" in sql for sql in statements) == 1
+    assert sum("SELECT c.id,e.vector FROM" in sql for sql in statements) == 2
+
+    with sqlite3.connect(database) as db:
+        db.execute("DELETE FROM embeddings WHERE chunk_id=(SELECT min(chunk_id) FROM embeddings)")
+    with pytest.raises(ValueError, match="incomplete or stale"):
+        evaluate(database, questions, mode=mode)
+
+
 def test_freshness_preserves_unknown_previous_refresh_and_flags_individual_fallbacks(tmp_path):
     report = ConversionReport(collections={"Frozen": {}, "Fresh": {}})
     manifest = write_indexes(tmp_path, [], report, 2, 2, fallbacks=[

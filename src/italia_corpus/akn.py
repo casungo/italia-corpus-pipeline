@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import re
-from datetime import date
-import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
+from datetime import date
+from functools import lru_cache
+import xml.etree.ElementTree as ET
 
 from .refs import RefContext, resolve_ref
 
@@ -176,37 +177,74 @@ def format_frontmatter(fm: AknFrontmatter) -> str:
     return "\n".join(lines + ["---", ""])
 
 
+_SLUG_CLEAN = re.compile(r"[^a-z0-9]+")
+_ISO_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
+_META_TAG = f"{{{AKN_NS}}}meta"
+_LIFECYCLE_TAG = f"{{{AKN_NS}}}lifecycle"
+_TEMPORAL_DATA_TAG = f"{{{AKN_NS}}}temporalData"
+_EVENT_REF_TAG = f"{{{AKN_NS}}}eventRef"
+_TIME_INTERVAL_TAG = f"{{{AKN_NS}}}timeInterval"
+
+
+@lru_cache(maxsize=4096)
 def _slug(value: str) -> str:
     value = value.lower().replace("°", "")
-    return re.sub(r"[^a-z0-9]+", "-", value).strip("-") or "x"
+    return _SLUG_CLEAN.sub("-", value).strip("-") or "x"
 
 
 def _anchor(el: ET.Element, ancestors: tuple[str, ...]) -> str:
     eid = el.get("eId") or el.get("id")
     if eid:
         return _slug(eid.replace("__", "-"))
-    num = _text(el.find(f"{{{AKN_NS}}}num")) or str(len(ancestors) + 1)
+    num = _text(el.find(_NUM_TAG)) or str(len(ancestors) + 1)
     names = {"article": "art", "paragraph": "comma", "point": "punto", "item": "item"}
-    return "-".join((*ancestors, names.get(_local(el.tag), _local(el.tag)), _slug(num)))
+    local = _LOCAL_CACHE.get(el.tag) or _local(el.tag)
+    return "-".join((*ancestors, names.get(local, local), _slug(num)))
 
 
-def _temporal_intervals(root: ET.Element) -> dict[str, tuple[str | None, str | None]]:
-    events = {
-        (event.get("eId") or event.get("id") or "").lstrip("#"): event.get("date")
-        for event in root.findall(".//akn:meta/akn:lifecycle//akn:eventRef", NS)
-    }
+_ATTACHMENTS_TAG = f"{{{AKN_NS}}}attachments"
+
+
+def _temporal_intervals(
+    root: ET.Element, document: ET.Element | None = None,
+) -> dict[str, tuple[str | None, str | None]]:
+    target = document if document is not None else root
+    metas: list[ET.Element] = []
+    if (meta := target.find(_META_TAG)) is not None:
+        metas.append(meta)
+    elif target is not root and (meta := root.find(_META_TAG)) is not None:
+        metas.append(meta)
+    else:
+        metas.extend(root.iter(_META_TAG))
+    if metas and (attachments := target.find(_ATTACHMENTS_TAG)) is not None:
+        metas.extend(attachments.iter(_META_TAG))
+    if not metas:
+        return {}
+    events: dict[str, str | None] = {}
     intervals: dict[str, tuple[str | None, str | None]] = {}
-    for interval in root.findall(".//akn:meta/akn:temporalData//akn:timeInterval", NS):
-        identifier = (interval.get("eId") or interval.get("id") or "").lstrip("#")
-        start = (interval.get("start") or "").lstrip("#")
-        end = (interval.get("end") or "").lstrip("#")
-        if identifier:
-            intervals[identifier] = (_iso_date(events.get(start, start)), _iso_date(events.get(end, end)))
+    for meta in metas:
+        lifecycle = meta.find(_LIFECYCLE_TAG)
+        if lifecycle is not None:
+            for event in lifecycle.iter(_EVENT_REF_TAG):
+                events[(event.get("eId") or event.get("id") or "").lstrip("#")] = event.get("date")
+    for meta in metas:
+        temporal = meta.find(_TEMPORAL_DATA_TAG)
+        if temporal is not None:
+            for interval in temporal.iter(_TIME_INTERVAL_TAG):
+                identifier = (interval.get("eId") or interval.get("id") or "").lstrip("#")
+                start = (interval.get("start") or "").lstrip("#")
+                end = (interval.get("end") or "").lstrip("#")
+                if identifier:
+                    intervals[identifier] = (
+                        _iso_date(events.get(start, start)),
+                        _iso_date(events.get(end, end)),
+                    )
     return intervals
 
 
+@lru_cache(maxsize=8192)
 def _iso_date(value: str | None) -> str | None:
-    if not value or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+    if not value or not _ISO_DATE_RE.fullmatch(value):
         return None
     try:
         return date.fromisoformat(value).isoformat()
@@ -360,8 +398,8 @@ def _render_block(el: ET.Element, lines: list[str], ctx: RefContext, stats: Rend
 def body_to_markdown(root: ET.Element, ctx: RefContext) -> tuple[str, RenderStats]:
     lines: list[str] = []
     stats = RenderStats()
-    intervals = _temporal_intervals(root)
     document = next((child for child in root if _local(child.tag) in {"act", "doc"}), root)
+    intervals = _temporal_intervals(root, document)
     for child in document:
         if _local(child.tag) not in {"meta", "preface"}:
             _render_block(child, lines, ctx, stats, intervals=intervals)

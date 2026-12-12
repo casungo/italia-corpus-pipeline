@@ -11,7 +11,7 @@ import subprocess
 from datetime import date
 from itertools import groupby
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from uuid import uuid4
 
 from .config import logger
 from .github_client import primary_token
@@ -186,29 +186,51 @@ def _only_markdown_link_changes(clone: Path) -> bool:
     return True
 
 
-def _commit_revisions(
-    cwd: str, parent: str, revisions: list[ActRevision], index: str,
-) -> str:
-    """Build intermediate trees without touching the validated snapshot index."""
-    env = {"GIT_INDEX_FILE": index}
-    git(["read-tree", parent], cwd, extra_env=env)
-    for when, group in groupby(revisions, key=lambda revision: revision.when):
-        entries = []
-        descriptions = []
-        for revision in group:
-            blob = git(["hash-object", "-w", "--stdin"], cwd, stdin=revision.markdown).stdout.strip()
-            entries.append(f"100644 {blob}\t{revision.path}\0")
-            descriptions.append(f"{revision.stamp} {revision.event} {revision.urn}")
-        git(["update-index", "-z", "--index-info"], cwd, stdin="".join(entries), extra_env=env)
-        tree = git(["write-tree"], cwd, extra_env=env).stdout.strip()
-        title = descriptions[0] if len(entries) == 1 else f"{when.date()} · {len(entries)} atti"
-        message = f"atti: {title}"
-        if len(entries) > 1:
-            message += "\n\n" + "\n".join(descriptions)
-        dates = {"GIT_AUTHOR_DATE": when.isoformat(), "GIT_COMMITTER_DATE": when.isoformat()}
-        parent = git(["commit-tree", tree, "-p", parent], cwd, stdin=message + "\n",
-                     extra_env=dates).stdout.strip()
-    return parent
+def _commit_revisions(cwd: str, parent: str, revisions: list[ActRevision]) -> str:
+    """Stream dated trees without changing HEAD or the validated snapshot index."""
+    if not revisions:
+        return parent
+    author = git(["var", "GIT_AUTHOR_IDENT"], cwd).stdout.rstrip().rsplit(" ", 2)[0]
+    committer = git(["var", "GIT_COMMITTER_IDENT"], cwd).stdout.rstrip().rsplit(" ", 2)[0]
+    ref = f"refs/italia-corpus/revisions-{uuid4().hex}"
+    with subprocess.Popen(
+        ["git", "fast-import", "--quiet", "--done"], cwd=cwd,
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+    ) as process:
+        assert process.stdin and process.stdout
+        stream = process.stdin
+        groups = groupby(revisions, key=lambda revision: revision.when)
+        for mark, (when, group) in enumerate(groups, 1):
+            changes = list(group)
+            descriptions = [f"{r.stamp} {r.event} {r.urn}" for r in changes]
+            title = descriptions[0] if len(changes) == 1 else f"{when.date()} · {len(changes)} atti"
+            message = f"atti: {title}"
+            if len(changes) > 1:
+                message += "\n\n" + "\n".join(descriptions)
+            encoded = (message + "\n").encode()
+            stamp = f"{int(when.timestamp())} {when:%z}"
+            stream.write((
+                f"commit {ref}\nmark :{mark}\n"
+                f"author {author} {stamp}\ncommitter {committer} {stamp}\n"
+                f"data {len(encoded)}\n"
+            ).encode())
+            stream.write(encoded)
+            if mark == 1:
+                stream.write(f"from {parent}\n".encode())
+            for revision in changes:
+                path = json.dumps(revision.path, ensure_ascii=False)
+                markdown = revision.markdown.encode()
+                stream.write(f"M 100644 inline {path}\ndata {len(markdown)}\n".encode())
+                stream.write(markdown)
+                stream.write(b"\n")
+            stream.write(b"\n")
+        # Obtain the last commit directly, dropping the private ref before the import ends.
+        stream.write(f"get-mark :{mark}\nreset {ref}\nfrom {'0' * len(parent)}\n\ndone\n".encode())
+        stream.close()
+        head = process.stdout.readline().decode("ascii").strip()
+        if process.wait() or not re.fullmatch(r"[a-f0-9]+", head) or len(head) != len(parent):
+            raise QualityGateError("Git revision import failed")
+        return head
 
 
 def stage_snapshot(
@@ -260,8 +282,7 @@ def stage_snapshot(
     message = f"snapshot: {date.today().isoformat()}"
     if revisions:
         tree = git(["write-tree"], cwd).stdout.strip()
-        with TemporaryDirectory() as directory:
-            parent = _commit_revisions(cwd, previous_sha, revisions, str(Path(directory) / "index"))
+        parent = _commit_revisions(cwd, previous_sha, revisions)
         commit = git(["commit-tree", tree, "-p", parent, "-m", message], cwd).stdout.strip()
         git(["update-ref", "HEAD", commit, previous_sha], cwd)
     else:

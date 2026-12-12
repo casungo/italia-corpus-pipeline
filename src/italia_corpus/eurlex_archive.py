@@ -27,6 +27,7 @@ from urllib3.exceptions import InvalidHeader
 from urllib3.util.retry import Retry
 
 from .akn import AKN_NS, ELI_NS, _iso_date
+from .archive_files import archive_sha256, matches_archive_size
 from .dataset import write_json
 
 logger = logging.getLogger(__name__)
@@ -821,41 +822,46 @@ def _database(destination: Path) -> sqlite3.Connection:
     return db
 
 
-def _file_checksum(destination: Path, relative: str | None) -> str | None:
-    if not relative or not (path := destination / relative).is_file():
-        return None
-    with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
-
-
 def verify_archive(db: sqlite3.Connection, destination: Path) -> int:
     """Audit archived EUR-Lex XML checksums and reopen damaged acts/windows."""
     damaged = 0
     # Finish each page before changing status, which affects the export index.
     last_rowid = None
-    while True:
-        where = "WHERE status='complete'" if last_rowid is None else "WHERE status='complete' AND rowid>?"
-        rows = db.execute(
-            f"SELECT rowid,celex,doc_type,year,record FROM acts NOT INDEXED {where} "
-            "ORDER BY rowid LIMIT 512",
-            () if last_rowid is None else (last_rowid,),
-        ).fetchall()
-        if not rows:
-            break
-        last_rowid = rows[-1]["rowid"]
-        for row in rows:
-            record = json.loads(row["record"]) if row["record"] else {}
-            digest = _file_checksum(destination, record.get("path"))
-            if digest is None or digest != record.get("xml_sha256"):
-                damaged += 1
-                db.execute(
-                    "UPDATE acts SET status='pending', error='disk verification failed' WHERE celex=?",
-                    (row["celex"],),
+    hash_workers = min(4, max(1, os.cpu_count() or 1))
+    with ThreadPoolExecutor(max_workers=hash_workers) as hash_pool:
+        while True:
+            where = "WHERE status='complete'" if last_rowid is None else "WHERE status='complete' AND rowid>?"
+            rows = db.execute(
+                f"SELECT rowid,doc_type,year,record FROM acts NOT INDEXED {where} "
+                "ORDER BY rowid LIMIT 512",
+                () if last_rowid is None else (last_rowid,),
+            ).fetchall()
+            if not rows:
+                break
+            last_rowid = rows[-1]["rowid"]
+            records = [json.loads(row["record"]) if row["record"] else {} for row in rows]
+            paths = [record.get("path") for record in records]
+            if len(paths) > 16 and hash_workers > 1:
+                digests = list(hash_pool.map(lambda rel: archive_sha256(destination, rel), paths))
+            else:
+                digests = [archive_sha256(destination, rel) for rel in paths]
+            invalid = []
+            reopened: set[tuple[str, int]] = set()
+            for row, record, digest in zip(rows, records, digests, strict=True):
+                if digest is None or digest != record.get("xml_sha256"):
+                    invalid.append((row["rowid"],))
+                    reopened.add((row["doc_type"], row["year"]))
+            if invalid:
+                # The runner commits on interruption. Reopen each affected window before
+                # marking its acts pending so no repair is hidden behind a complete window.
+                db.executemany(
+                    "UPDATE windows SET status='pending' WHERE doc_type=? AND year=?", reopened
                 )
-                db.execute(
-                    "UPDATE windows SET status='pending' WHERE doc_type=? AND year=?",
-                    (row["doc_type"], row["year"]),
+                db.executemany(
+                    "UPDATE acts SET status='pending', error='disk verification failed' WHERE rowid=?",
+                    invalid,
                 )
+                damaged += len(invalid)
     db.commit()
     return damaged
 
@@ -1089,9 +1095,7 @@ def archive(
                                         rec = json.loads(existing["record"]) if existing["record"] else {}
                                         rel = rec.get("path")
                                         size = rec.get("xml_bytes")
-                                        if rel and (destination / rel).is_file() and (
-                                            size is None or (destination / rel).stat().st_size == size
-                                        ):
+                                        if rel and matches_archive_size(destination / rel, size):
                                             continue
                                 pending_entries.append(entry)
 

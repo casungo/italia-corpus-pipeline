@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import sqlite3
 import sys
-from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from dataclasses import fields
 from itertools import batched
@@ -112,12 +113,14 @@ def document_record(
     urn = metadata.get("urn")
     if not urn:
         raise ValueError(f"missing URN: {path}")
+    sep = raw.find("\n---\n")
+    body = (raw[sep + 5:] if sep != -1 else raw).strip()
     return metadata | {
         "schema_version": 5, "vigente": metadata.get("vigente") == "true",
         "urn": urn, "path": path, "canonical_urn": canonical_urn or urn,
         "covered_by_normattiva": covered_by_normattiva,
         "text_complete": text_complete,
-        "text": raw.split("\n---\n", 1)[-1].strip(),
+        "text": body,
         "sha256": hashlib.sha256(raw.encode()).hexdigest(),
         "collections": collections or [], "fonte": metadata.get("fonte") or "Normattiva",
         "fonte_url": metadata.get("fonte_url") or (
@@ -142,14 +145,21 @@ def document_records(snapshot: Path, *, include_originals: bool = True) -> Itera
     has_aliases = aliases_path.is_file()
     aliases = load_json(aliases_path, {})
     gazzetta = {s["urn"]: s for s in load_json(snapshot / "gazzetta-provenance.json", {}).get("acts", {}).values()}
-    paths = sorted((snapshot / "atti").glob("*.md"))
-    if include_originals:
+    atti_dir = snapshot / "atti"
+    paths = [
+        atti_dir / name
+        for name in sorted(entry.name for entry in os.scandir(atti_dir) if entry.name.endswith(".md"))
+    ]
+    if include_originals and (snapshot / "originals").is_dir():
         paths.extend(sorted((snapshot / "originals").rglob("*.md")))
     seen: dict[str, str] = {}
     for path in paths:
         relative = path.relative_to(snapshot)
-        document = document_record(relative.as_posix(),
-                                   path.read_text(encoding="utf-8"))
+        with path.open("rb") as stream:
+            raw = stream.read().decode("utf-8")
+        if "\r" in raw:
+            raw = raw.replace("\r\n", "\n").replace("\r", "\n")
+        document = document_record(relative.as_posix(), raw)
         urn = document["urn"]
         body_hash = hashlib.sha256(document["text"].encode()).hexdigest()
         if urn in seen:
@@ -177,19 +187,24 @@ def document_records(snapshot: Path, *, include_originals: bool = True) -> Itera
 
 def article_records(document: dict) -> Iterator[dict]:
     body = document["text"]
-    matches = list(ARTICLE.finditer(body))
-    versions: Counter[str] = Counter()
+    matches = list(ARTICLE.finditer(body)) if 'data-akn-name="article"' in body else []
     if not matches:
         yield {"anchor": "documento", "version": 1, "valid_from": None,
                "valid_to": None, "text": body, "kind": "document"}
         return
-    if body[:matches[0].start()].strip():
+    versions: dict[str, int] = {}
+    preamble = body[:matches[0].start()].strip()
+    if preamble:
         yield {"anchor": "preambolo", "version": 1, "valid_from": None,
-               "valid_to": None, "text": body[:matches[0].start()].strip(), "kind": "preamble"}
+               "valid_to": None, "text": preamble, "kind": "preamble"}
+    last = len(matches) - 1
+    body_len = len(body)
     for index, match in enumerate(matches):
-        end = matches[index + 1].start() if index + 1 < len(matches) else len(body)
-        versions[match[1]] += 1
-        yield {"anchor": match[1], "version": versions[match[1]],
+        end = matches[index + 1].start() if index < last else body_len
+        anchor = match[1]
+        version = versions.get(anchor, 0) + 1
+        versions[anchor] = version
+        yield {"anchor": anchor, "version": version,
                "valid_from": _iso_date(match[2]), "valid_to": _iso_date(match[3]),
                "text": body[match.end():end].strip(), "kind": "article"}
 
@@ -356,6 +371,7 @@ def open_index(path: Path) -> Iterator[sqlite3.Connection]:
         CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(id UNINDEXED, title, text);
     """)
     if new:
+        db.execute("INSERT INTO chunks_fts(chunks_fts, rank) VALUES('pgsz', 16384)")
         db.execute("INSERT OR IGNORE INTO index_meta VALUES ('storage_schema','2')")
         db.commit()
     try:
@@ -384,39 +400,65 @@ def _parquet_rows(target: Path, batch_size: int) -> Iterator[Callable[[dict], No
     import pyarrow.parquet as pq
 
     pa.set_cpu_count(WORKER_PROCESSES)
-    rows: list[dict] = []
+    columns: dict[str, list] | None = None
+    keys: tuple[str, ...] = ()
+    row_count = 0
     text_bytes = 0
     byte_limit = 64 * 1024**2
     writer = None
+    pending: Future[None] | None = None
+    executor = ThreadPoolExecutor(max_workers=1)
 
-    def flush() -> None:
-        nonlocal writer, text_bytes
-        if rows:
-            if writer is None:
-                # Keep stable types even if the first batch has only nulls in some fields.
-                writer = pq.ParquetWriter(
-                    target, parquet_schema(rows[0]), compression="zstd", compression_level=3,
-                )
-            writer.write_table(pa.Table.from_pylist(rows, schema=writer.schema))
-            rows.clear()
+    def write_batch(table_cols: dict[str, list], pq_writer: pq.ParquetWriter) -> None:
+        pq_writer.write_table(pa.Table.from_pydict(table_cols, schema=pq_writer.schema))
+
+    def flush(*, wait: bool = False) -> None:
+        nonlocal columns, row_count, text_bytes, pending
+        if pending is not None:
+            fut, pending = pending, None
+            fut.result()
+        if row_count and columns is not None and writer is not None:
+            batch_cols = columns
+            columns = {key: [] for key in keys}
+            row_count = 0
             text_bytes = 0
+            if wait:
+                write_batch(batch_cols, writer)
+            else:
+                pending = executor.submit(write_batch, batch_cols, writer)
 
     def append(row: dict) -> None:
-        nonlocal text_bytes
+        nonlocal writer, columns, keys, row_count, text_bytes
+        if writer is None:
+            keys = tuple(row.keys())
+            # Keep stable types even if the first batch has only nulls in some fields.
+            writer = pq.ParquetWriter(
+                target, parquet_schema(keys), compression="zstd", compression_level=3,
+            )
+            columns = {key: [] for key in keys}
         size = len((row.get("text") or "").encode())
-        if text_bytes + size > byte_limit:
+        if row_count and text_bytes + size > byte_limit:
             flush()
-        rows.append(row)
+        assert columns is not None
+        for key in keys:
+            columns[key].append(row.get(key))
+        row_count += 1
         text_bytes += size
-        if len(rows) == batch_size or text_bytes >= byte_limit:
+        if row_count == batch_size or text_bytes >= byte_limit:
             flush()
 
     try:
         yield append
-        flush()
+        flush(wait=True)
         if writer is None:
             pq.write_table(pa.table({}), target, compression="zstd", compression_level=3)
     finally:
+        if pending is not None:
+            try:
+                pending.result()
+            except BaseException:
+                pass
+        executor.shutdown(wait=True)
         if writer is not None:
             writer.close()
 
@@ -431,7 +473,7 @@ def _parquet(jsonl: Path, target: Path) -> None:
 def _export_records(
     destination: Path, name: str, batch_size: int,
 ) -> Iterator[Callable[[dict], None]]:
-    with (destination / f"{name}.jsonl.partial").open("w", encoding="utf-8") as stream, \
+    with (destination / f"{name}.jsonl.partial").open("w", encoding="utf-8", buffering=262144) as stream, \
             _parquet_rows(destination / f"{name}.parquet.partial", batch_size) as append:
 
         def write(row: dict) -> None:
@@ -456,30 +498,69 @@ def _chunk_record(row: sqlite3.Row, document: dict | None, slim: bool) -> dict:
     }
 
 
+def _flush_chunk_buffers(
+    db: sqlite3.Connection,
+    fts_rows: list[tuple],
+    chunk_rows: list[tuple],
+) -> None:
+    if not chunk_rows:
+        return
+    db.executemany("INSERT INTO chunks_fts(rowid,id,title,text) VALUES (?,?,?,?)", fts_rows)
+    db.executemany("""
+        INSERT INTO chunks (
+            id,document_urn,anchor,valid_from,valid_to,temporal_known,fonte,fonte_versione,
+            tipo,data,title,text,sha256,record,fts_rowid
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+    """, chunk_rows)
+    fts_rows.clear()
+    chunk_rows.clear()
+
+
+def _buffer_chunks(
+    chunks: list[dict],
+    slim: bool,
+    next_rowid: int,
+    fts_rows: list[tuple],
+    chunk_rows: list[tuple],
+) -> int:
+    for chunk in chunks:
+        rowid = next_rowid
+        next_rowid += 1
+        fts_rows.append((rowid, chunk["id"], chunk["title"], chunk["text"]))
+        chunk_rows.append((
+            chunk["id"], chunk["document_urn"], chunk["anchor"], chunk["valid_from"],
+            chunk["valid_to"], chunk["temporal_known"], chunk["fonte"], chunk.get("fonte_versione"),
+            chunk.get("tipo"), chunk.get("data"), chunk["title"], chunk["text"], chunk["sha256"],
+            json.dumps(
+                {key: chunk[key] for key in ("version", "kind", "part")} if slim else chunk,
+                ensure_ascii=False,
+            ),
+            rowid,
+        ))
+    return next_rowid
+
+
+def _export_chunk_dict(chunk: dict, metadata: dict, slim: bool) -> dict:
+    if not slim:
+        return chunk | {key: metadata.get(key) for key in (*VOLATILE_FIELDS, "source_sha256")}
+    return metadata | {
+        "anchor": chunk["anchor"], "version": chunk["version"], "valid_from": chunk["valid_from"],
+        "valid_to": chunk["valid_to"], "text": chunk["text"], "kind": chunk["kind"],
+        "id": chunk["id"], "document_urn": chunk["document_urn"], "title": chunk["title"],
+        "part": chunk["part"], "sha256": chunk["sha256"],
+        "temporal_known": bool(chunk["temporal_known"]),
+        "source_url": metadata.get("fonte_url"),
+    }
+
+
 def _insert_chunks(
     db: sqlite3.Connection, document: dict, max_chars: int, slim: bool, next_rowid: int,
 ) -> int:
+    fts_rows: list[tuple] = []
+    chunk_rows: list[tuple] = []
     for batch in batched(chunk_records(document, max_chars), 512):
-        indexed = list(zip(range(next_rowid, next_rowid + len(batch)), batch, strict=True))
-        db.executemany("INSERT INTO chunks_fts(rowid,id,title,text) VALUES (?,?,?,?)", (
-            (rowid, chunk["id"], chunk["title"], chunk["text"]) for rowid, chunk in indexed
-        ))
-        db.executemany("""
-            INSERT INTO chunks (
-                id,document_urn,anchor,valid_from,valid_to,temporal_known,fonte,fonte_versione,
-                tipo,data,title,text,sha256,record,fts_rowid
-            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-        """, (
-            (chunk["id"], chunk["document_urn"], chunk["anchor"], chunk["valid_from"],
-             chunk["valid_to"], chunk["temporal_known"], chunk["fonte"], chunk.get("fonte_versione"),
-             chunk.get("tipo"), chunk.get("data"), chunk["title"], chunk["text"], chunk["sha256"],
-             json.dumps(
-                 {key: chunk[key] for key in ("version", "kind", "part")} if slim else chunk,
-                 ensure_ascii=False,
-             ), rowid)
-            for rowid, chunk in indexed
-        ))
-        next_rowid += len(batch)
+        next_rowid = _buffer_chunks(list(batch), slim, next_rowid, fts_rows, chunk_rows)
+        _flush_chunk_buffers(db, fts_rows, chunk_rows)
     return next_rowid
 
 
@@ -545,11 +626,14 @@ def prepare_dataset(
         prior = dict(db.execute("SELECT urn,sha256 FROM indexed_documents"))
         seen: set[str] = set()
         indexed: list[tuple[str, str, str]] = []
+        fts_buffer: list[tuple] = []
+        chunk_buffer: list[tuple] = []
         volatile = {*VOLATILE_FIELDS, "sha256"}
         next_rowid = 1
         if not index_only:
-            write_document = exports.enter_context(_export_records(destination, "documents", 512))
-            write_chunk = exports.enter_context(_export_records(destination, "chunks", 4096))
+            write_document = exports.enter_context(_export_records(destination, "documents", 2048))
+            write_chunk = exports.enter_context(_export_records(destination, "chunks", 8192))
+        db.execute("PRAGMA synchronous=NORMAL")
         for document in document_records(snapshot):
             if documents % 1000 == 0:
                 db.execute("BEGIN IMMEDIATE")
@@ -563,29 +647,40 @@ def prepare_dataset(
             fingerprint = hashlib.sha256(json.dumps(
                 {k: v for k, v in document.items() if k not in volatile}, sort_keys=True
             ).encode()).hexdigest()
+            fresh_chunks: list[dict] | None = None
             if prior.get(urn) != fingerprint:
                 changed += 1
                 if not has_fts_rowids:
                     _restore_fts_rowids(db)
                     has_fts_rowids = True
                 if urn in prior:
+                    _flush_chunk_buffers(db, fts_buffer, chunk_buffer)
                     _delete_chunks(db, (urn,))
-                next_rowid = _insert_chunks(db, document, max_chars, slim, next_rowid)
+                fresh_chunks = list(chunk_records(document, max_chars))
+                next_rowid = _buffer_chunks(fresh_chunks, slim, next_rowid, fts_buffer, chunk_buffer)
+                if len(chunk_buffer) >= 4096:
+                    _flush_chunk_buffers(db, fts_buffer, chunk_buffer)
             metadata = {k: v for k, v in document.items() if k not in {"text", "sha256"}}
             metadata["source_sha256"] = document["sha256"]
             indexed.append((urn, fingerprint, json.dumps(metadata, ensure_ascii=False)))
             if not index_only:
                 write_document(document)
-                for row in db.execute("""
-                    SELECT id,document_urn,anchor,valid_from,valid_to,temporal_known,
-                           title,text,sha256,record
-                    FROM chunks WHERE document_urn=? ORDER BY id
-                """, (urn,)):
-                    write_chunk(_chunk_record(row, metadata, slim))
+                if fresh_chunks is not None:
+                    for chunk in sorted(fresh_chunks, key=lambda item: item["id"]):
+                        write_chunk(_export_chunk_dict(chunk, metadata, slim))
+                else:
+                    for row in db.execute("""
+                        SELECT id,document_urn,anchor,valid_from,valid_to,temporal_known,
+                               title,text,sha256,record
+                        FROM chunks WHERE document_urn=? ORDER BY id
+                    """, (urn,)):
+                        write_chunk(_chunk_record(row, metadata, slim))
             if documents % 1000 == 0:
+                _flush_chunk_buffers(db, fts_buffer, chunk_buffer)
                 _write_indexed_documents(db, indexed)
                 db.commit()
 
+        _flush_chunk_buffers(db, fts_buffer, chunk_buffer)
         _write_indexed_documents(db, indexed)
         removed = prior.keys() - seen
         if removed and not has_fts_rowids:

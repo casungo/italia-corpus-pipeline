@@ -113,6 +113,19 @@ def _recover_truncated_xml(
     return fetched
 
 
+_WORKER_INDEX_CACHE: tuple[dict[str, str] | None, dict[str, str]] | None = None
+
+
+def _identities_urn_index(identities: dict[str, str]) -> dict[str, str]:
+    global _WORKER_INDEX_CACHE
+    if _WORKER_INDEX_CACHE is not None and _WORKER_INDEX_CACHE[0] == identities:
+        return _WORKER_INDEX_CACHE[1]
+    index = {urn: f"atti/{key}.md" for urn, key in identities.items()}
+    _add_date_number_aliases(index)
+    _WORKER_INDEX_CACHE = (identities, index)
+    return index
+
+
 def _render(
     args: tuple[Path, str, dict[str, str] | None]
     | tuple[Path, str, dict[str, str] | None, Path | None],
@@ -140,8 +153,11 @@ def _render(
         or (fm.data_pubblicazione and (not published or str(published.date()) != publication))
     ):
         raise QualityGateError(f"Identity or publication mismatch: {name}")
-    index = {urn: f"atti/{key}.md" for urn, key in (identities or {fm.urn: code}).items()}
-    _add_date_number_aliases(index)
+    if identities is not None:
+        index = _identities_urn_index(identities)
+    else:
+        index = {fm.urn: f"atti/{code}.md"}
+        _add_date_number_aliases(index)
     body, stats = body_to_markdown(root, RefContext(index, index[fm.urn]))
     if not stats.articles or not body.strip():
         raise QualityGateError(f"Empty historical text: {name}")
@@ -261,14 +277,22 @@ def _index_members(
     logger.info("%s: %d/%d indexed", path.stem, len(done), len(names))
 
     i = len(done)
-    for batch in batched(todo, 64):
+    for batch in batched(todo, 256):
         if deadline_monotonic is not None and time_mod.monotonic() >= deadline_monotonic:
             db.commit()
             raise SnapshotDeadlineReached("history_index")
         tasks = ((path, name, identities, recovery_dir) for name in batch)
-        for row in pool.map(_render, tasks, chunksize=2):
-            i += 1
-            _insert(db, row)
+        rows = list(pool.map(_render, tasks, chunksize=4))
+        i += len(rows)
+        if rows:
+            db.executemany(
+                "INSERT INTO versions VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (row[:11] for row in rows),
+            )
+            db.executemany(
+                "INSERT INTO dates VALUES (?,?,?,?,?)",
+                ((*row[:2], *row[11:]) for row in rows),
+            )
         db.commit()
         if i % 256 == 0:
             logger.info("%s: %d/%d indexed", path.stem, i, len(names))

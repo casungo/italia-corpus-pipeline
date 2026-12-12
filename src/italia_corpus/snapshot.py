@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 import re
 import shutil
 import sqlite3
@@ -13,8 +14,8 @@ import tarfile
 import time
 from collections import Counter, deque
 from collections.abc import Callable, Iterator
-from concurrent.futures import Future, ProcessPoolExecutor
-from contextlib import closing, contextmanager
+from concurrent.futures import Future, ProcessPoolExecutor, ThreadPoolExecutor
+from contextlib import ExitStack, closing, contextmanager
 from datetime import date, datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import BinaryIO, cast
@@ -352,52 +353,119 @@ def write_delta(previous: dict | None, current: dict, output: Path) -> Path:
     return path
 
 
+_SNAPSHOT_INDEX_SQL = """
+    CREATE INDEX documents_publication
+        ON documents(fonte, data_pubblicazione, codice_redazionale, urn)
+        WHERE data_pubblicazione IS NOT NULL;
+    CREATE INDEX articles_start ON articles(valid_from) WHERE valid_from IS NOT NULL;
+    CREATE INDEX documents_filters ON documents(tipo, data, stato_atto, valid_from, valid_to);
+    CREATE INDEX articles_validity ON articles(document_urn, valid_from, valid_to);
+"""
+_FTS_SHADOW_SUFFIXES = ("data", "idx", "docsize", "config")
+
+
 @contextmanager
-def _snapshot_database(destination: Path) -> Iterator[sqlite3.Connection]:
-    with closing(sqlite3.connect(destination)) as connection:
-        connection.executescript("""
+def _snapshot_database(
+    destination: Path, *, external_articles_fts: bool = False,
+) -> Iterator[sqlite3.Connection]:
+    # The batch writer hands the connection to one thread at a time.
+    with closing(sqlite3.connect(destination, check_same_thread=False)) as connection:
+        articles_fts_opts = "" if external_articles_fts else """
+            INSERT INTO articles_fts(articles_fts, rank) VALUES('automerge', 0);
+            INSERT INTO articles_fts(articles_fts, rank) VALUES('pgsz', 16384);
+        """
+        connection.executescript(f"""
+            PRAGMA page_size=8192;
             PRAGMA journal_mode=OFF;
             PRAGMA synchronous=OFF;
             PRAGMA temp_store=MEMORY;
             PRAGMA cache_size=-262144;
             PRAGMA locking_mode=EXCLUSIVE;
+            PRAGMA user_version=1;
             CREATE TABLE documents (
               urn TEXT PRIMARY KEY, codice_redazionale TEXT NOT NULL,
               tipo TEXT, data TEXT, titolo TEXT, stato_atto TEXT,
-              valid_from TEXT, valid_to TEXT, path TEXT NOT NULL, text TEXT NOT NULL
+              valid_from TEXT, valid_to TEXT, path TEXT NOT NULL, text TEXT NOT NULL,
+              data_pubblicazione TEXT, fonte TEXT
             );
-            CREATE VIRTUAL TABLE documents_fts USING fts5(urn UNINDEXED, titolo, text);
+            CREATE VIRTUAL TABLE documents_fts USING fts5(
+                urn UNINDEXED, titolo, text, content='documents'
+            );
             CREATE TABLE articles (
               document_urn TEXT NOT NULL REFERENCES documents(urn), anchor TEXT NOT NULL,
               version INTEGER NOT NULL, valid_from TEXT, valid_to TEXT, text TEXT NOT NULL,
               PRIMARY KEY (document_urn, anchor, version)
             );
             CREATE VIRTUAL TABLE articles_fts USING fts5(
-                document_urn UNINDEXED, anchor UNINDEXED, version UNINDEXED, text
+                document_urn UNINDEXED, anchor UNINDEXED, version UNINDEXED, text, content='articles'
             );
+            -- Bulk build: larger FTS5 pages and crisis-only merges cut build time and query I/O.
+            INSERT INTO documents_fts(documents_fts, rank) VALUES('automerge', 0);
+            INSERT INTO documents_fts(documents_fts, rank) VALUES('pgsz', 16384);
+            {articles_fts_opts}
         """)
-        with connection:
+        connection.execute("BEGIN")
+        try:
             yield connection
-            connection.executescript("""
-                CREATE INDEX documents_filters ON documents(tipo, data, stato_atto, valid_from, valid_to);
-                CREATE INDEX articles_validity ON articles(document_urn, valid_from, valid_to);
-            """)
+        except BaseException:
+            if connection.in_transaction:
+                connection.rollback()
+            raise
+        if connection.in_transaction:
+            connection.commit()
+        with connection:
+            connection.executescript(_SNAPSHOT_INDEX_SQL)
         connection.execute("PRAGMA locking_mode=NORMAL")
         connection.execute("PRAGMA synchronous=FULL")
         connection.execute("PRAGMA journal_mode=DELETE")
 
 
-class _SqliteBatchWriter:
-    """Batch document and article inserts into SQLite + FTS5 tables."""
+def _extract_article_rows(urn: str | None, body: str) -> list[tuple]:
+    if 'data-akn-name="article"' not in body:
+        return []
+    from .dataset import ARTICLE
 
-    def __init__(self, connection: sqlite3.Connection, *, doc_batch: int = 500, art_batch: int = 10_000) -> None:
+    matches = list(ARTICLE.finditer(body))
+    if not matches:
+        return []
+    versions: dict[str, int] = {}
+    art_rows: list[tuple] = []
+    last = len(matches) - 1
+    body_len = len(body)
+    for index, match in enumerate(matches):
+        end = matches[index + 1].start() if index < last else body_len
+        anchor = match[1]
+        version = versions.get(anchor, 0) + 1
+        versions[anchor] = version
+        art_rows.append((urn, anchor, version, match[2], match[3], body[match.end():end].strip()))
+    return art_rows
+
+
+class _SqliteBatchWriter:
+    """Batch inserts with explicit rowids and optional dual-connection parallel FTS5 indexing."""
+
+    def __init__(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        doc_batch: int = 500,
+        art_batch: int = 10_000,
+        executor: ThreadPoolExecutor | None = None,
+        aux_connection: sqlite3.Connection | None = None,
+        aux_executor: ThreadPoolExecutor | None = None,
+    ) -> None:
+        self._executor = executor
+        self._aux_connection = aux_connection
+        self._aux_executor = aux_executor
+        self._pending: Future[None] | None = None
+        self._aux_pending: Future[None] | None = None
         self._connection = connection
         self._doc_batch = doc_batch
         self._art_batch = art_batch
+        self._doc_rowid: int = connection.execute("SELECT COALESCE(MAX(rowid), 0) FROM documents").fetchone()[0]
+        self._art_rowid: int = connection.execute("SELECT COALESCE(MAX(rowid), 0) FROM articles").fetchone()[0]
         self._documents: list[tuple] = []
-        self._documents_fts: list[tuple] = []
         self._articles: list[tuple] = []
-        self._articles_fts: list[tuple] = []
 
     def add_document(
         self,
@@ -411,26 +479,18 @@ class _SqliteBatchWriter:
         valid_to: str | None,
         relative: str,
         body: str,
+        publication_date: str | None,
+        fonte: str | None,
     ) -> None:
-        from .dataset import ARTICLE
-
         self._documents.append((
             urn, codice_redazionale, tipo, doc_date, titolo, stato_atto,
-            valid_from, valid_to, relative, body,
+            valid_from, valid_to, relative, body, publication_date, fonte,
         ))
-        self._documents_fts.append((urn, titolo, body))
-        matches = list(ARTICLE.finditer(body))
-        versions: Counter[str] = Counter()
-        for index, match in enumerate(matches):
-            end = matches[index + 1].start() if index + 1 < len(matches) else len(body)
-            article_text = body[match.end():end].strip()
-            anchor = match[1]
-            versions[anchor] += 1
-            version = versions[anchor]
-            self._articles.append((urn, anchor, version, match[2], match[3], article_text))
-            self._articles_fts.append((urn, anchor, version, article_text))
+        art_rows = _extract_article_rows(urn, body)
+        if art_rows:
+            self._articles.extend(art_rows)
         if len(self._documents) >= self._doc_batch or len(self._articles) >= self._art_batch:
-            self.flush()
+            self._submit_batch()
 
     def add_record(self, relative: str, document: dict) -> None:
         self.add_document(
@@ -444,16 +504,17 @@ class _SqliteBatchWriter:
             document.get("abrogazione_data"),
             relative,
             document["text"],
+            document.get("data_pubblicazione"),
+            document.get("fonte"),
         )
 
     def add_raw(self, relative: str, raw: str, body: str) -> None:
         from .frontmatter import parse_frontmatter
 
         metadata = parse_frontmatter(raw, relative)
-
-        def nullable(key: str) -> str | None:
-            value = metadata.get(key)
-            return None if value == "null" else value
+        ev = metadata.get("entrata_in_vigore")
+        ab = metadata.get("abrogazione_data")
+        dp = metadata.get("data_pubblicazione")
 
         self.add_document(
             metadata.get("urn"),
@@ -462,45 +523,203 @@ class _SqliteBatchWriter:
             metadata.get("data"),
             metadata.get("titolo"),
             metadata.get("stato_atto"),
-            nullable("entrata_in_vigore"),
-            nullable("abrogazione_data"),
+            None if ev == "null" else ev,
+            None if ab == "null" else ab,
             relative,
             body,
+            None if dp == "null" else dp,
+            metadata.get("fonte") or "Normattiva",
         )
 
-    def add_prebuilt(
-        self,
-        doc_row: tuple,
-        doc_fts_row: tuple,
-        art_rows: list[tuple],
-        art_fts_rows: list[tuple],
-    ) -> None:
+    def add_prebuilt(self, doc_row: tuple, art_rows: list[tuple]) -> None:
         self._documents.append(doc_row)
-        self._documents_fts.append(doc_fts_row)
-        self._articles.extend(art_rows)
-        self._articles_fts.extend(art_fts_rows)
+        if art_rows:
+            self._articles.extend(art_rows)
         if len(self._documents) >= self._doc_batch or len(self._articles) >= self._art_batch:
-            self.flush()
+            self._submit_batch()
+
+    def add_prebuilt_batch(self, doc_rows: list[tuple], art_rows: list[tuple]) -> None:
+        self._documents.extend(doc_rows)
+        if art_rows:
+            self._articles.extend(art_rows)
+        if len(self._documents) >= self._doc_batch or len(self._articles) >= self._art_batch:
+            self._submit_batch()
+
+    def _prepare_rows(
+        self, documents: list[tuple], articles: list[tuple],
+    ) -> tuple[list[tuple], list[tuple], list[tuple], list[tuple]]:
+        doc_start = self._doc_rowid + 1
+        art_start = self._art_rowid + 1
+        self._doc_rowid += len(documents)
+        self._art_rowid += len(articles)
+        doc_rows = [(doc_start + i, *row) for i, row in enumerate(documents)]
+        dfts_rows = [(doc_start + i, row[4], row[9]) for i, row in enumerate(documents)]
+        art_rows = [(art_start + i, *row) for i, row in enumerate(articles)]
+        afts_rows = [(art_start + i, row[5]) for i, row in enumerate(articles)]
+        return doc_rows, dfts_rows, art_rows, afts_rows
+
+    def _wait_pending(self) -> None:
+        if self._pending is not None:
+            pending, self._pending = self._pending, None
+            pending.result()
+        if self._aux_pending is not None:
+            aux_pending, self._aux_pending = self._aux_pending, None
+            aux_pending.result()
 
     def flush(self) -> None:
-        if self._documents:
-            self._connection.executemany(
-                "INSERT INTO documents VALUES (?,?,?,?,?,?,?,?,?,?)", self._documents
-            )
-            self._connection.executemany(
-                "INSERT INTO documents_fts VALUES (?,?,?)", self._documents_fts
+        self._wait_pending()
+        if self._documents or self._articles:
+            doc_rows, dfts_rows, art_rows, afts_rows = self._prepare_rows(
+                self._documents, self._articles,
             )
             self._documents.clear()
-            self._documents_fts.clear()
-        if self._articles:
-            self._connection.executemany(
-                "INSERT INTO articles VALUES (?,?,?,?,?,?)", self._articles
-            )
-            self._connection.executemany(
-                "INSERT INTO articles_fts VALUES (?,?,?,?)", self._articles_fts
-            )
             self._articles.clear()
-            self._articles_fts.clear()
+            if self._aux_connection is not None:
+                self._write_main(doc_rows, dfts_rows, art_rows, None)
+                self._write_aux(afts_rows)
+            else:
+                self._write_main(doc_rows, dfts_rows, art_rows, afts_rows)
+
+    def _submit_batch(self) -> None:
+        if self._executor is None:
+            self.flush()
+            return
+        doc_rows, dfts_rows, art_rows, afts_rows = self._prepare_rows(
+            self._documents, self._articles,
+        )
+        self._documents, self._articles = [], []
+        # Keep only one batch in flight per connection. Propagate errors before queuing more.
+        if self._pending is not None:
+            pending, self._pending = self._pending, None
+            pending.result()
+        if self._aux_connection is not None and self._aux_executor is not None:
+            self._pending = self._executor.submit(
+                self._write_main, doc_rows, dfts_rows, art_rows, None,
+            )
+            if self._aux_pending is not None:
+                aux_pending, self._aux_pending = self._aux_pending, None
+                aux_pending.result()
+            self._aux_pending = self._aux_executor.submit(self._write_aux, afts_rows)
+        else:
+            self._pending = self._executor.submit(
+                self._write_main, doc_rows, dfts_rows, art_rows, afts_rows,
+            )
+
+    def _write_main(
+        self,
+        doc_rows: list[tuple],
+        dfts_rows: list[tuple],
+        art_rows: list[tuple],
+        afts_rows: list[tuple] | None,
+    ) -> None:
+        if doc_rows:
+            self._connection.executemany(
+                "INSERT INTO documents(rowid,urn,codice_redazionale,tipo,data,titolo,stato_atto,"
+                "valid_from,valid_to,path,text,data_pubblicazione,fonte) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                doc_rows,
+            )
+            self._connection.executemany(
+                "INSERT INTO documents_fts(rowid, titolo, text) VALUES (?,?,?)",
+                dfts_rows,
+            )
+        if art_rows:
+            self._connection.executemany(
+                "INSERT INTO articles(rowid,document_urn,anchor,version,valid_from,valid_to,text) "
+                "VALUES (?,?,?,?,?,?,?)",
+                art_rows,
+            )
+            if afts_rows:
+                self._connection.executemany(
+                    "INSERT INTO articles_fts(rowid, text) VALUES (?,?)",
+                    afts_rows,
+                )
+
+    def _write_aux(self, afts_rows: list[tuple]) -> None:
+        if afts_rows and self._aux_connection is not None:
+            self._aux_connection.executemany(
+                "INSERT INTO articles_fts(rowid, text) VALUES (?,?)",
+                afts_rows,
+            )
+
+
+def _open_articles_fts_aux(path: Path) -> sqlite3.Connection:
+    path.unlink(missing_ok=True)
+    connection = sqlite3.connect(path, check_same_thread=False)
+    connection.executescript("""
+        PRAGMA page_size=8192;
+        PRAGMA journal_mode=OFF;
+        PRAGMA synchronous=OFF;
+        PRAGMA temp_store=MEMORY;
+        PRAGMA cache_size=-131072;
+        PRAGMA locking_mode=EXCLUSIVE;
+        CREATE TABLE articles (
+          document_urn TEXT NOT NULL, anchor TEXT NOT NULL,
+          version INTEGER NOT NULL, valid_from TEXT, valid_to TEXT, text TEXT NOT NULL
+        );
+        CREATE VIRTUAL TABLE articles_fts USING fts5(
+            document_urn UNINDEXED, anchor UNINDEXED, version UNINDEXED, text, content='articles'
+        );
+        INSERT INTO articles_fts(articles_fts, rank) VALUES('automerge', 0);
+        INSERT INTO articles_fts(articles_fts, rank) VALUES('pgsz', 16384);
+    """)
+    connection.execute("BEGIN")
+    return connection
+
+
+@contextmanager
+def _snapshot_writer(destination: Path) -> Iterator[_SqliteBatchWriter]:
+    aux_path = destination.with_name(f".{destination.name}.{os.getpid()}.{id(destination)}.fts.tmp")
+    aux_conn: sqlite3.Connection | None = None
+    try:
+        aux_conn = _open_articles_fts_aux(aux_path)
+        with (
+            _snapshot_database(destination, external_articles_fts=True) as db,
+            ThreadPoolExecutor(max_workers=1) as main_executor,
+            ThreadPoolExecutor(max_workers=1) as aux_executor,
+        ):
+            writer = _SqliteBatchWriter(
+                db,
+                executor=main_executor,
+                aux_connection=aux_conn,
+                aux_executor=aux_executor,
+            )
+            try:
+                yield writer
+                writer.flush()
+            except BaseException:
+                # Ensure background SQLite work finishes before tearing down connections.
+                try:
+                    writer._wait_pending()
+                except BaseException:
+                    pass
+                raise
+            if aux_conn.in_transaction:
+                aux_conn.commit()
+            aux_conn.close()
+            aux_conn = None
+            if db.in_transaction:
+                db.commit()
+            db.execute("ATTACH DATABASE ? AS aux_fts", (str(aux_path),))
+            try:
+                with db:
+                    for suffix in _FTS_SHADOW_SUFFIXES:
+                        db.execute(f"DELETE FROM main.articles_fts_{suffix}")
+                        db.execute(
+                            f"INSERT INTO main.articles_fts_{suffix} "
+                            f"SELECT * FROM aux_fts.articles_fts_{suffix}"
+                        )
+            except sqlite3.OperationalError:
+                with db:
+                    db.execute("INSERT INTO articles_fts(articles_fts, rank) VALUES('automerge', 0)")
+                    db.execute("INSERT INTO articles_fts(articles_fts, rank) VALUES('pgsz', 16384)")
+                    db.execute("INSERT INTO articles_fts(articles_fts) VALUES('rebuild')")
+            finally:
+                db.execute("DETACH DATABASE aux_fts")
+    finally:
+        if aux_conn is not None:
+            aux_conn.close()
+        aux_path.unlink(missing_ok=True)
 
 
 def _write_sqlite_document(
@@ -511,17 +730,79 @@ def _write_sqlite_document(
     writer.flush()
 
 
+def _parse_sqlite_md_batch(atti_prefix: str, names: list[str]) -> tuple[list[tuple], list[tuple]]:
+    from .frontmatter import parse_frontmatter
+
+    docs: list[tuple] = []
+    arts: list[tuple] = []
+    for name in names:
+        with open(atti_prefix + name, "rb") as stream:
+            raw = stream.read().decode("utf-8")
+        if "\r" in raw:
+            raw = raw.replace("\r\n", "\n").replace("\r", "\n")
+        relative = "atti/" + name
+        metadata = parse_frontmatter(raw, relative)
+        sep = raw.find("\n---\n")
+        body = (raw[sep + 5:] if sep != -1 else raw).strip()
+        urn = metadata.get("urn")
+        ev = metadata.get("entrata_in_vigore")
+        ab = metadata.get("abrogazione_data")
+        dp = metadata.get("data_pubblicazione")
+        docs.append((
+            urn,
+            metadata.get("codice_redazionale"),
+            metadata.get("tipo"),
+            metadata.get("data"),
+            metadata.get("titolo"),
+            metadata.get("stato_atto"),
+            None if ev == "null" else ev,
+            None if ab == "null" else ab,
+            relative,
+            body,
+            None if dp == "null" else dp,
+            metadata.get("fonte") or "Normattiva",
+        ))
+        art_rows = _extract_article_rows(urn, body)
+        if art_rows:
+            arts.extend(art_rows)
+    return docs, arts
+
+
 def build_sqlite(snapshot: Path, destination: Path) -> None:
-    with _snapshot_database(destination) as connection:
-        writer = _SqliteBatchWriter(connection)
-        for path in sorted((snapshot / "atti").glob("*.md")):
-            raw = path.read_text(encoding="utf-8")
-            writer.add_raw(
-                path.relative_to(snapshot).as_posix(),
-                raw,
-                raw.split("\n---\n", 1)[-1].strip(),
-            )
-        writer.flush()
+    atti = snapshot / "atti"
+    names = sorted(entry.name for entry in os.scandir(atti) if entry.name.endswith(".md"))
+    atti_prefix = f"{atti}{os.sep}"
+    with _snapshot_writer(destination) as writer:
+        if len(names) < 256:
+            docs, arts = _parse_sqlite_md_batch(atti_prefix, names)
+            writer.add_prebuilt_batch(docs, arts)
+            return
+        batch_size = 500
+        chunks = [names[i:i + batch_size] for i in range(0, len(names), batch_size)]
+        reader_workers = min(2, max(1, os.cpu_count() or 1))
+        max_in_flight = reader_workers * 2
+        with ThreadPoolExecutor(max_workers=reader_workers) as reader_pool:
+            pending: deque[Future[tuple[list[tuple], list[tuple]]]] = deque()
+            chunk_iter = iter(chunks)
+            try:
+                for _ in range(max_in_flight):
+                    chunk = next(chunk_iter, None)
+                    if chunk is None:
+                        break
+                    pending.append(reader_pool.submit(_parse_sqlite_md_batch, atti_prefix, chunk))
+                while pending:
+                    future = pending.popleft()
+                    chunk = next(chunk_iter, None)
+                    if chunk is not None:
+                        pending.append(
+                            reader_pool.submit(_parse_sqlite_md_batch, atti_prefix, chunk)
+                        )
+                    docs, arts = future.result()
+                    writer.add_prebuilt_batch(docs, arts)
+            except BaseException:
+                for future in pending:
+                    future.cancel()
+                raise
 
 
 def _add_tar_file(archive: tarfile.TarFile, path: Path, root: Path, stream: BinaryIO) -> None:
@@ -689,6 +970,21 @@ def _add_tar_bytes(
     archive.addfile(info, io.BytesIO(content))
 
 
+def _iter_sorted_snapshot_files(root: Path) -> Iterator[tuple[str, Path]]:
+    """Yield (rel_posix, path) in exact sorted(root.rglob('*')) order using os.scandir."""
+    def walk(directory: Path, prefix: str) -> Iterator[tuple[str, Path]]:
+        with os.scandir(directory) as it:
+            entries = sorted(it, key=lambda entry: entry.name)
+        for entry in entries:
+            rel = f"{prefix}{entry.name}" if prefix else entry.name
+            if entry.is_dir(follow_symlinks=False):
+                yield from walk(Path(entry.path), f"{rel}/")
+            elif entry.is_file(follow_symlinks=True):
+                yield rel, Path(entry.path)
+
+    yield from walk(root, "")
+
+
 _ARTIFACT_WORKER_STATE: dict[str, object] = {}
 
 
@@ -719,10 +1015,23 @@ def _init_artifact_worker(
     })
 
 
+_VARYING_CHUNK_FIELDS = (
+    "anchor", "version", "valid_from", "valid_to", "kind",
+    "id", "text", "part", "sha256", "temporal_known",
+)
+
+
 def _process_artifact_md_batch(
     items: list[tuple[str, bool, bool]],
 ) -> list[tuple]:
-    from .dataset import ARTICLE, chunk_records, document_record
+    from .akn import _iso_date
+    from .dataset import (
+        ARTICLE,
+        _clean_article_text,
+        _document_title,
+        _pieces,
+        document_record,
+    )
 
     state = _ARTIFACT_WORKER_STATE
     snapshot = cast(Path, state["snapshot"])
@@ -735,6 +1044,8 @@ def _process_artifact_md_batch(
     has_aliases = cast(bool, state["has_aliases"])
     doc_fields = cast(tuple[str, ...], state["doc_fields"])
     chunk_fields = cast(tuple[str, ...], state["chunk_fields"])
+    const_chunk_fields = tuple(f for f in chunk_fields if f not in _VARYING_CHUNK_FIELDS)
+    text_doc_idx = doc_fields.index("text")
 
     results: list[tuple] = []
     for rel_posix, canonical, original in items:
@@ -750,6 +1061,20 @@ def _process_artifact_md_batch(
         body = document["text"]
         body_hash = hashlib.sha256(body.encode("utf-8")).hexdigest()
 
+        # Parse article spans once and share between SQLite and chunk exports.
+        matches = list(ARTICLE.finditer(body)) if 'data-akn-name="article"' in body else []
+        art_spans: list[tuple[str, int, str | None, str | None, str]] = []
+        if matches:
+            versions: dict[str, int] = {}
+            last = len(matches) - 1
+            body_len = len(body)
+            for idx, match in enumerate(matches):
+                end = matches[idx + 1].start() if idx < last else body_len
+                anchor = match[1]
+                version = versions.get(anchor, 0) + 1
+                versions[anchor] = version
+                art_spans.append((anchor, version, match[2], match[3], body[match.end():end].strip()))
+
         sqlite_payload = None
         if canonical:
             doc_row = (
@@ -763,21 +1088,11 @@ def _process_artifact_md_batch(
                 document.get("abrogazione_data"),
                 rel_posix,
                 body,
+                document.get("data_pubblicazione"),
+                document.get("fonte"),
             )
-            doc_fts_row = (urn, document.get("titolo"), body)
-            matches = list(ARTICLE.finditer(body))
-            versions: Counter[str] = Counter()
-            art_rows: list[tuple] = []
-            art_fts_rows: list[tuple] = []
-            for idx, match in enumerate(matches):
-                end = matches[idx + 1].start() if idx + 1 < len(matches) else len(body)
-                article_text = body[match.end():end].strip()
-                anchor = match[1]
-                versions[anchor] += 1
-                version = versions[anchor]
-                art_rows.append((urn, anchor, version, match[2], match[3], article_text))
-                art_fts_rows.append((urn, anchor, version, article_text))
-            sqlite_payload = (doc_row, doc_fts_row, art_rows, art_fts_rows)
+            art_rows = [(urn, a, v, vf, vt, txt) for a, v, vf, vt, txt in art_spans]
+            sqlite_payload = (doc_row, art_rows)
 
         collections = memberships.get(urn, [])
         reason = preserved.get(urn)
@@ -801,15 +1116,97 @@ def _process_artifact_md_batch(
         if canonical:
             doc_jsonl = (json.dumps(enriched, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
             doc_vals = [enriched.get(name) for name in doc_fields]
+            # Avoid pickling the full document text twice; consumer fills from sqlite_payload.
+            doc_vals[text_doc_idx] = None
 
-        chunks = list(chunk_records(enriched, 1_000))
-        chunks_jsonl = "".join(
-            json.dumps(chunk, ensure_ascii=False) + "\n" for chunk in chunks
-        ).encode("utf-8")
-        chunk_cols: dict[str, list] = {name: [chunk.get(name) for chunk in chunks] for name in chunk_fields}
+        title = _document_title(enriched)
+        source_sha256 = enriched.get("sha256")
+        source_url = enriched.get("fonte_url")
+        base_hash = hashlib.sha256((title + "\n").encode("utf-8"))
+
+        # Preserve exact dict key order of dataset.chunk_records for identical JSONL bytes.
+        chunk_row: dict[str, object] = {k: v for k, v in enriched.items() if k != "text"}
+        chunk_row["anchor"] = None
+        chunk_row["version"] = 0
+        chunk_row["valid_from"] = None
+        chunk_row["valid_to"] = None
+        chunk_row["text"] = ""
+        chunk_row["kind"] = ""
+        chunk_row["id"] = ""
+        chunk_row["document_urn"] = urn
+        chunk_row["title"] = title
+        chunk_row["part"] = 0
+        chunk_row["source_sha256"] = source_sha256
+        chunk_row["temporal_known"] = False
+        chunk_row["source_url"] = source_url
+
+        if not matches:
+            chunk_articles: list[tuple[str, int, str | None, str | None, str, str]] = [
+                ("documento", 1, None, None, body, "document"),
+            ]
+        else:
+            chunk_articles = []
+            preamble = body[:matches[0].start()].strip()
+            if preamble:
+                chunk_articles.append(("preambolo", 1, None, None, preamble, "preamble"))
+            for anchor, version, raw_vf, raw_vt, txt in art_spans:
+                chunk_articles.append(
+                    (anchor, version, _iso_date(raw_vf), _iso_date(raw_vt), txt, "article")
+                )
+
+        col_anchor: list = []
+        col_version: list = []
+        col_valid_from: list = []
+        col_valid_to: list = []
+        col_kind: list = []
+        col_id: list = []
+        col_text: list = []
+        col_part: list = []
+        col_sha256: list = []
+        col_temporal: list = []
+        chunks_jsonl_parts: list[str] = []
+
+        for anchor, version, valid_from, valid_to, raw_text, kind in chunk_articles:
+            cleaned = _clean_article_text(raw_text)
+            temporal_known = bool(valid_from)
+            prefix = f"{urn}#{anchor}:{version}:"
+            chunk_row["anchor"] = anchor
+            chunk_row["version"] = version
+            chunk_row["valid_from"] = valid_from
+            chunk_row["valid_to"] = valid_to
+            chunk_row["kind"] = kind
+            chunk_row["temporal_known"] = temporal_known
+            for number, piece in enumerate(_pieces(cleaned, 1_000)):
+                digest = base_hash.copy()
+                digest.update(piece.encode("utf-8"))
+                piece_sha = digest.hexdigest()
+                piece_id = f"{prefix}{number}"
+                chunk_row["id"] = piece_id
+                chunk_row["text"] = piece
+                chunk_row["part"] = number
+                chunk_row["sha256"] = piece_sha
+                chunks_jsonl_parts.append(json.dumps(chunk_row, ensure_ascii=False) + "\n")
+                col_anchor.append(anchor)
+                col_version.append(version)
+                col_valid_from.append(valid_from)
+                col_valid_to.append(valid_to)
+                col_kind.append(kind)
+                col_id.append(piece_id)
+                col_text.append(piece)
+                col_part.append(number)
+                col_sha256.append(piece_sha)
+                col_temporal.append(temporal_known)
+
+        n_chunks = len(col_id)
+        chunks_jsonl = "".join(chunks_jsonl_parts).encode("utf-8") if n_chunks else b""
+        varying_cols = (
+            col_anchor, col_version, col_valid_from, col_valid_to, col_kind,
+            col_id, col_text, col_part, col_sha256, col_temporal,
+        )
+        const_vals = tuple(chunk_row.get(name) for name in const_chunk_fields) if n_chunks else ()
         results.append((
             rel_posix, st_mode, content, canonical, urn, body_hash,
-            sqlite_payload, doc_jsonl, doc_vals, chunks_jsonl, chunk_cols, len(chunks),
+            sqlite_payload, doc_jsonl, doc_vals, chunks_jsonl, varying_cols, const_vals, n_chunks,
         ))
     return results
 
@@ -821,15 +1218,10 @@ def build_artifacts(
     deadline_monotonic: float | None = None,
 ) -> list[Path]:
     """Build release files. zstandard and pyarrow are required distribution dependencies."""
-    import pyarrow
-    import pyarrow.parquet as pq
-    import zstandard
-
     from .dataset import CHUNK_FIELDS, DOCUMENT_FIELDS, load_json, parquet_schema
 
     if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
         raise SnapshotDeadlineReached("artifacts")
-    pyarrow.set_cpu_count(WORKER_PROCESSES)
     artifacts.mkdir(parents=True, exist_ok=True)
     tar_path = artifacts / "markdown.tar.zst"
     jsonl_path = artifacts / "corpus.jsonl.zst"
@@ -840,10 +1232,12 @@ def build_artifacts(
 
     manifest = load_json(snapshot / "manifest.json", {})
     memberships: dict[str, list[str]] = {}
-    for path in sorted((snapshot / "collections").glob("*.json")):
-        collection = load_json(path)
-        for urn in collection["urns"]:
-            memberships.setdefault(urn, []).append(collection["name"])
+    collections_dir = snapshot / "collections"
+    if collections_dir.is_dir():
+        for path in sorted(collections_dir.glob("*.json")):
+            collection = load_json(path)
+            for urn in collection["urns"]:
+                memberships.setdefault(urn, []).append(collection["name"])
     fallbacks = manifest.get("fallbacks", [])
     preserved = {row["urn"]: row.get("reason") for row in fallbacks if row.get("urn")}
     frozen = {row["collection"] for row in fallbacks if not row.get("urn")}
@@ -856,22 +1250,20 @@ def build_artifacts(
 
     doc_fields = tuple(sorted(DOCUMENT_FIELDS))
     chunk_fields = DOCUMENT_FIELDS + CHUNK_FIELDS
-    doc_schema = parquet_schema(doc_fields)
-    chunk_schema = parquet_schema(chunk_fields)
+    const_chunk_fields = tuple(f for f in chunk_fields if f not in _VARYING_CHUNK_FIELDS)
+    text_doc_idx = doc_fields.index("text")
 
     # Group files in exact sorted order into non-md files and bounded md batches.
     segments: list[tuple[str, object]] = []
     md_batch: list[tuple[str, bool, bool]] = []
-    md_batch_size = 32
+    md_batch_size = 64
     md_file_count = 0
-    for path in sorted(snapshot.rglob("*")):
-        if not path.is_file():
-            continue
-        relative = path.relative_to(snapshot)
-        canonical = relative.parent == Path("atti") and path.suffix == ".md"
-        original = relative.parts[0] == "originals" and path.suffix == ".md"
+    for rel_posix, path in _iter_sorted_snapshot_files(snapshot):
+        is_md = rel_posix.endswith(".md")
+        canonical = is_md and rel_posix.startswith("atti/") and "/" not in rel_posix[5:]
+        original = is_md and rel_posix.startswith("originals/")
         if canonical or original:
-            md_batch.append((relative.as_posix(), canonical, original))
+            md_batch.append((rel_posix, canonical, original))
             md_file_count += 1
             if len(md_batch) >= md_batch_size:
                 segments.append(("md", md_batch))
@@ -884,121 +1276,189 @@ def build_artifacts(
     if md_batch:
         segments.append(("md", md_batch))
 
-    def compress(sink: _HashingWriter):
-        compressor = zstandard.ZstdCompressor(level=3, threads=WORKER_PROCESSES)
-        return compressor.stream_writer(cast(BinaryIO, sink), closefd=False)
-
     initargs = (
         str(snapshot), memberships, preserved, frozen, aliases,
         text_complete, coverage_date, has_aliases, doc_fields, chunk_fields,
     )
     workers = max(1, WORKER_PROCESSES)
     use_pool = workers > 1 and md_file_count >= 64
-    if not use_pool:
-        _init_artifact_worker(*initargs)
 
-    with (
-        _HashingWriter(tar_path.open("wb")) as tar_sink,
-        _HashingWriter(jsonl_path.open("wb")) as jsonl_sink,
-        _HashingWriter(chunks_jsonl.open("wb")) as chunk_sink,
-    ):
-        with (
-            compress(tar_sink) as tar_stream,
-            tarfile.open(fileobj=tar_stream, mode="w|") as archive,
-            compress(jsonl_sink) as jsonl_stream,
-            pq.ParquetWriter(parquet_path, doc_schema, compression="zstd") as doc_parquet,
-            compress(chunk_sink) as chunk_stream,
-            pq.ParquetWriter(chunks_parquet, chunk_schema, compression="zstd") as chunk_parquet_writer,
-            _snapshot_database(sqlite_path) as connection,
-        ):
-            sqlite_writer = _SqliteBatchWriter(connection)
-            doc_columns: dict[str, list] = {name: [] for name in doc_fields}
-            chunk_columns: dict[str, list] = {name: [] for name in chunk_fields}
-            doc_rows = doc_bytes = 0
-            chunk_rows = chunk_bytes = 0
-            row_limit = 8_192
-            byte_limit = 32 * 1024 * 1024
-            seen: dict[str, str] = {}
-
-            def flush_docs() -> None:
-                nonlocal doc_rows, doc_bytes
-                if doc_rows:
-                    doc_parquet.write_table(pyarrow.Table.from_pydict(doc_columns, schema=doc_schema))
-                    for values in doc_columns.values():
-                        values.clear()
-                    doc_rows = 0
-                    doc_bytes = 0
-
-            def flush_chunks() -> None:
-                nonlocal chunk_rows, chunk_bytes
-                if chunk_rows:
-                    chunk_parquet_writer.write_table(
-                        pyarrow.Table.from_pydict(chunk_columns, schema=chunk_schema)
-                    )
-                    for values in chunk_columns.values():
-                        values.clear()
-                    chunk_rows = 0
-                    chunk_bytes = 0
-
-            def consume_md_results(results: list[tuple]) -> None:
-                nonlocal doc_rows, doc_bytes, chunk_rows, chunk_bytes
-                for (
-                    rel_posix, st_mode, content, canonical, urn, body_hash,
-                    sqlite_payload, doc_jsonl, doc_vals, chunks_jsonl_b, sub_chunk_cols, n_chunks,
-                ) in results:
-                    _add_tar_bytes(archive, rel_posix, st_mode, content)
-                    if canonical and sqlite_payload is not None:
-                        sqlite_writer.add_prebuilt(*sqlite_payload)
-                    if urn in seen:
-                        if body_hash != seen[urn]:
-                            raise ValueError(
-                                f"conflicting representations for the same document identity: {urn}"
-                            )
-                        continue
-                    seen[urn] = body_hash
-                    if canonical and doc_vals is not None:
-                        jsonl_stream.write(doc_jsonl)
-                        if doc_rows and doc_bytes + len(doc_jsonl) > byte_limit:
-                            flush_docs()
-                        for name, val in zip(doc_fields, doc_vals, strict=True):
-                            doc_columns[name].append(val)
-                        doc_rows += 1
-                        doc_bytes += len(doc_jsonl)
-                        if doc_rows >= row_limit or doc_bytes >= byte_limit:
-                            flush_docs()
-                    if n_chunks:
-                        chunk_stream.write(chunks_jsonl_b)
-                        if chunk_rows and chunk_bytes + len(chunks_jsonl_b) > byte_limit:
-                            flush_chunks()
-                        for name in chunk_fields:
-                            chunk_columns[name].extend(sub_chunk_cols[name])
-                        chunk_rows += n_chunks
-                        chunk_bytes += len(chunks_jsonl_b)
-                        if chunk_rows >= row_limit or chunk_bytes >= byte_limit:
-                            flush_chunks()
-
-            if use_pool:
-                max_in_flight = workers * 4
-                md_indices = [i for i, (kind, _) in enumerate(segments) if kind == "md"]
-                in_flight: deque[tuple[int, Future[list[tuple]]]] = deque()
-                next_md_pos = 0
-                with ProcessPoolExecutor(
+    # Start worker pool before creating Arrow/zstd/SQLite threads so fork COW stays available.
+    with ExitStack() as pool_stack:
+        pool: ProcessPoolExecutor | None = None
+        if use_pool:
+            mp_ctx = worker_mp_context(allow_fork=True)
+            fork = mp_ctx.get_start_method() == "fork"
+            if fork:
+                _init_artifact_worker(*initargs)
+                pool_stack.callback(_ARTIFACT_WORKER_STATE.clear)
+                pool = pool_stack.enter_context(ProcessPoolExecutor(
                     max_workers=workers,
-                    mp_context=worker_mp_context(),
+                    mp_context=mp_ctx,
+                ))
+            else:
+                pool = pool_stack.enter_context(ProcessPoolExecutor(
+                    max_workers=workers,
+                    mp_context=mp_ctx,
                     initializer=_init_artifact_worker,
                     initargs=initargs,
-                ) as pool:
-                    try:
-                        def refill() -> None:
-                            nonlocal next_md_pos
-                            while len(in_flight) < max_in_flight and next_md_pos < len(md_indices):
-                                seg_idx = md_indices[next_md_pos]
-                                batch = cast(list[tuple[str, bool, bool]], segments[seg_idx][1])
-                                in_flight.append((seg_idx, pool.submit(_process_artifact_md_batch, batch)))
-                                next_md_pos += 1
+                ))
+        else:
+            _init_artifact_worker(*initargs)
+            pool_stack.callback(_ARTIFACT_WORKER_STATE.clear)
 
-                        refill()
-                        for seg_idx, (kind, payload) in enumerate(segments):
+        import pyarrow
+        import pyarrow.parquet as pq
+        import zstandard
+
+        pyarrow.set_cpu_count(WORKER_PROCESSES)
+        doc_schema = parquet_schema(doc_fields)
+        chunk_schema = parquet_schema(chunk_fields)
+
+        def compress(sink: _HashingWriter):
+            compressor = zstandard.ZstdCompressor(level=3, threads=WORKER_PROCESSES)
+            return compressor.stream_writer(cast(BinaryIO, sink), closefd=False)
+
+        with (
+            _HashingWriter(tar_path.open("wb")) as tar_sink,
+            _HashingWriter(jsonl_path.open("wb")) as jsonl_sink,
+            _HashingWriter(chunks_jsonl.open("wb")) as chunk_sink,
+        ):
+            with (
+                compress(tar_sink) as tar_stream,
+                tarfile.open(fileobj=tar_stream, mode="w|") as archive,
+                compress(jsonl_sink) as jsonl_stream,
+                pq.ParquetWriter(parquet_path, doc_schema, compression="zstd") as doc_parquet,
+                compress(chunk_sink) as chunk_stream,
+                pq.ParquetWriter(chunks_parquet, chunk_schema, compression="zstd") as chunk_parquet_writer,
+                _snapshot_writer(sqlite_path) as sqlite_writer,
+                ThreadPoolExecutor(max_workers=1) as doc_pq_pool,
+                ThreadPoolExecutor(max_workers=1) as chunk_pq_pool,
+            ):
+                doc_columns: dict[str, list] = {name: [] for name in doc_fields}
+                chunk_columns: dict[str, list] = {name: [] for name in chunk_fields}
+                doc_rows = doc_bytes = 0
+                chunk_rows = chunk_bytes = 0
+                row_limit = 8_192
+                byte_limit = 32 * 1024 * 1024
+                seen: dict[str, str] = {}
+                doc_pq_pending: Future[None] | None = None
+                chunk_pq_pending: Future[None] | None = None
+
+                def write_doc_table(cols: dict[str, list]) -> None:
+                    doc_parquet.write_table(pyarrow.Table.from_pydict(cols, schema=doc_schema))
+
+                def write_chunk_table(cols: dict[str, list]) -> None:
+                    chunk_parquet_writer.write_table(
+                        pyarrow.Table.from_pydict(cols, schema=chunk_schema)
+                    )
+
+                def flush_docs(*, wait: bool = False) -> None:
+                    nonlocal doc_columns, doc_rows, doc_bytes, doc_pq_pending
+                    if doc_pq_pending is not None:
+                        pending, doc_pq_pending = doc_pq_pending, None
+                        pending.result()
+                    if doc_rows:
+                        batch_cols = doc_columns
+                        doc_columns = {name: [] for name in doc_fields}
+                        doc_rows = 0
+                        doc_bytes = 0
+                        if wait:
+                            write_doc_table(batch_cols)
+                        else:
+                            doc_pq_pending = doc_pq_pool.submit(write_doc_table, batch_cols)
+
+                def flush_chunks(*, wait: bool = False) -> None:
+                    nonlocal chunk_columns, chunk_rows, chunk_bytes, chunk_pq_pending
+                    if chunk_pq_pending is not None:
+                        pending, chunk_pq_pending = chunk_pq_pending, None
+                        pending.result()
+                    if chunk_rows:
+                        batch_cols = chunk_columns
+                        chunk_columns = {name: [] for name in chunk_fields}
+                        chunk_rows = 0
+                        chunk_bytes = 0
+                        if wait:
+                            write_chunk_table(batch_cols)
+                        else:
+                            chunk_pq_pending = chunk_pq_pool.submit(write_chunk_table, batch_cols)
+
+                def consume_md_results(results: list[tuple]) -> None:
+                    nonlocal doc_rows, doc_bytes, chunk_rows, chunk_bytes
+                    for (
+                        rel_posix, st_mode, content, canonical, urn, body_hash,
+                        sqlite_payload, doc_jsonl, doc_vals, chunks_jsonl_b,
+                        varying_cols, const_vals, n_chunks,
+                    ) in results:
+                        _add_tar_bytes(archive, rel_posix, st_mode, content)
+                        if canonical and sqlite_payload is not None:
+                            sqlite_writer.add_prebuilt(*sqlite_payload)
+                        if urn in seen:
+                            if body_hash != seen[urn]:
+                                raise ValueError(
+                                    f"conflicting representations for the same document identity: {urn}"
+                                )
+                            continue
+                        seen[urn] = body_hash
+                        if canonical and doc_vals is not None:
+                            if sqlite_payload is not None:
+                                doc_vals[text_doc_idx] = sqlite_payload[0][9]
+                            jsonl_stream.write(doc_jsonl)
+                            if doc_rows and doc_bytes + len(doc_jsonl) > byte_limit:
+                                flush_docs()
+                            for name, val in zip(doc_fields, doc_vals, strict=True):
+                                doc_columns[name].append(val)
+                            doc_rows += 1
+                            doc_bytes += len(doc_jsonl)
+                            if doc_rows >= row_limit or doc_bytes >= byte_limit:
+                                flush_docs()
+                        if n_chunks:
+                            chunk_stream.write(chunks_jsonl_b)
+                            if chunk_rows and chunk_bytes + len(chunks_jsonl_b) > byte_limit:
+                                flush_chunks()
+                            for name, vals in zip(_VARYING_CHUNK_FIELDS, varying_cols, strict=True):
+                                chunk_columns[name].extend(vals)
+                            for name, val in zip(const_chunk_fields, const_vals, strict=True):
+                                chunk_columns[name].extend([val] * n_chunks)
+                            chunk_rows += n_chunks
+                            chunk_bytes += len(chunks_jsonl_b)
+                            if chunk_rows >= row_limit or chunk_bytes >= byte_limit:
+                                flush_chunks()
+
+                try:
+                    if pool is not None:
+                        max_in_flight = workers * 4
+                        md_indices = [i for i, (kind, _) in enumerate(segments) if kind == "md"]
+                        in_flight: deque[tuple[int, Future[list[tuple]]]] = deque()
+                        next_md_pos = 0
+                        try:
+                            def refill() -> None:
+                                nonlocal next_md_pos
+                                while len(in_flight) < max_in_flight and next_md_pos < len(md_indices):
+                                    seg_idx = md_indices[next_md_pos]
+                                    batch = cast(list[tuple[str, bool, bool]], segments[seg_idx][1])
+                                    in_flight.append((seg_idx, pool.submit(_process_artifact_md_batch, batch)))
+                                    next_md_pos += 1
+
+                            refill()
+                            for seg_idx, (kind, payload) in enumerate(segments):
+                                if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+                                    raise SnapshotDeadlineReached("artifacts")
+                                if kind == "other":
+                                    other_path = cast(Path, payload)
+                                    with other_path.open("rb") as stream:
+                                        _add_tar_file(archive, other_path, snapshot, stream)
+                                else:
+                                    expected_idx, future = in_flight.popleft()
+                                    assert expected_idx == seg_idx
+                                    refill()
+                                    consume_md_results(future.result())
+                        except BaseException:
+                            for _, future in in_flight:
+                                future.cancel()
+                            raise
+                    else:
+                        for kind, payload in segments:
                             if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
                                 raise SnapshotDeadlineReached("artifacts")
                             if kind == "other":
@@ -1006,43 +1466,39 @@ def build_artifacts(
                                 with other_path.open("rb") as stream:
                                     _add_tar_file(archive, other_path, snapshot, stream)
                             else:
-                                expected_idx, future = in_flight.popleft()
-                                assert expected_idx == seg_idx
-                                refill()
-                                consume_md_results(future.result())
-                    except BaseException:
-                        for _, future in in_flight:
-                            future.cancel()
-                        raise
-            else:
-                for kind, payload in segments:
-                    if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
-                        raise SnapshotDeadlineReached("artifacts")
-                    if kind == "other":
-                        other_path = cast(Path, payload)
-                        with other_path.open("rb") as stream:
-                            _add_tar_file(archive, other_path, snapshot, stream)
-                    else:
-                        consume_md_results(
-                            _process_artifact_md_batch(cast(list[tuple[str, bool, bool]], payload))
-                        )
+                                consume_md_results(
+                                    _process_artifact_md_batch(cast(list[tuple[str, bool, bool]], payload))
+                                )
 
-            flush_docs()
-            flush_chunks()
-            sqlite_writer.flush()
-        streamed_hashes = {
-            tar_path: tar_sink.hexdigest(),
-            jsonl_path: jsonl_sink.hexdigest(),
-            chunks_jsonl: chunk_sink.hexdigest(),
-        }
+                    flush_docs(wait=True)
+                    flush_chunks(wait=True)
+                except BaseException:
+                    for pending in (doc_pq_pending, chunk_pq_pending):
+                        if pending is not None:
+                            try:
+                                pending.result()
+                            except BaseException:
+                                pass
+                    raise
+            streamed_hashes = {
+                tar_path: tar_sink.hexdigest(),
+                jsonl_path: jsonl_sink.hexdigest(),
+                chunks_jsonl: chunk_sink.hexdigest(),
+            }
     outputs = [tar_path, jsonl_path, parquet_path, chunks_parquet, chunks_jsonl, sqlite_path]
     for name in ("manifest.json", "urn-index.json", "delta.json", "SOURCE_CONDITIONS.md"):
         target = artifacts / name
         shutil.copy2(snapshot / name, target)
         outputs.append(target)
+    unstreamed = [path for path in outputs if path not in streamed_hashes]
+    if len(unstreamed) > 1:
+        with ThreadPoolExecutor(max_workers=min(4, len(unstreamed))) as hash_pool:
+            computed_hashes = dict(zip(unstreamed, hash_pool.map(sha256_file, unstreamed), strict=True))
+    else:
+        computed_hashes = {path: sha256_file(path) for path in unstreamed}
     sums = artifacts / "SHA256SUMS"
     sums.write_text("".join(
-        f"{streamed_hashes.get(path) or sha256_file(path)}  {path.name}\n" for path in outputs
+        f"{streamed_hashes.get(path) or computed_hashes[path]}  {path.name}\n" for path in outputs
     ), encoding="ascii")
     return outputs + [sums]
 
@@ -1056,16 +1512,17 @@ def build_legacy_archive(repository: Path, legacy_dirs: list[str], artifacts: Pa
 
     destination = artifacts / "legacy-corpus.tar.zst"
     compressor = zstandard.ZstdCompressor(level=3, threads=WORKER_PROCESSES)
-    with (
-        compressor.stream_writer(destination.open("wb")) as tar_stream,
-        tarfile.open(fileobj=tar_stream, mode="w|") as archive,
-    ):
-        for source in sorted(sources):
-            for path in sorted(source.rglob("*")):
-                if path.is_file():
+    with _HashingWriter(destination.open("wb")) as sink:
+        with (
+            compressor.stream_writer(cast(BinaryIO, sink), closefd=False) as tar_stream,
+            tarfile.open(fileobj=tar_stream, mode="w|") as archive,
+        ):
+            for source in sorted(sources):
+                for _, path in _iter_sorted_snapshot_files(source):
                     with path.open("rb") as stream:
                         _add_tar_file(archive, path, repository, stream)
+        digest = sink.hexdigest()
     sums = artifacts / "SHA256SUMS"
     with sums.open("a", encoding="ascii") as stream:
-        stream.write(f"{sha256_file(destination)}  {destination.name}\n")
+        stream.write(f"{digest}  {destination.name}\n")
     return destination

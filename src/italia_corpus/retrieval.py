@@ -9,7 +9,8 @@ import os
 import re
 import sqlite3
 import time
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from itertools import batched, groupby
 from pathlib import Path
 
 from .akn import _iso_date
@@ -326,41 +327,58 @@ def _lexical_matches(
     )]
 
 
-def _semantic_matches(
-    cursor: sqlite3.Cursor, vector, pool: int,
-) -> list[tuple[float, str]]:
+def _update_best(
+    best: list[tuple[float, str]], rows: list, similarities, pool: int,
+) -> None:
     import numpy as np
 
-    best: list[tuple[float, str]] = []
+    candidates = np.arange(len(rows))
+    if len(best) == pool:
+        candidates = np.flatnonzero(similarities >= best[0][0])
+    if len(candidates) > pool:
+        values = similarities[candidates]
+        cutoff = np.partition(values, len(values) - pool)[len(values) - pool]
+        higher = candidates[values > cutoff]
+        # Rows are ordered by ID, so the last equal scores win the tuple tie-break.
+        ties = candidates[values == cutoff][-(pool - len(higher)):]
+        candidates = np.concatenate((higher, ties))
+    for index in candidates:
+        item = (float(similarities[index]), rows[index][0])
+        if len(best) < pool:
+            heapq.heappush(best, item)
+        elif item > best[0]:
+            heapq.heapreplace(best, item)
+
+
+def _semantic_matches(
+    cursor: sqlite3.Cursor, vectors: Sequence, pool: int,
+) -> list[list[tuple[float, str]]]:
+    import numpy as np
+
+    rankings: list[list[tuple[float, str]]] = [[] for _ in vectors]
     while rows := cursor.fetchmany(4096):
         matrix = np.frombuffer(b"".join(row[1] for row in rows), dtype="<f4").reshape(len(rows), -1)
-        similarities = matrix @ vector
-        candidates = np.arange(len(rows))
-        if len(best) == pool:
-            candidates = np.flatnonzero(similarities >= best[0][0])
-        if len(candidates) > pool:
-            values = similarities[candidates]
-            cutoff = np.partition(values, len(values) - pool)[len(values) - pool]
-            higher = candidates[values > cutoff]
-            # Rows are ordered by ID, so the last equal scores win the tuple tie-break.
-            ties = candidates[values == cutoff][-(pool - len(higher)):]
-            candidates = np.concatenate((higher, ties))
-        for index in candidates:
-            item = (float(similarities[index]), rows[index][0])
-            if len(best) < pool:
-                heapq.heappush(best, item)
-            elif item > best[0]:
-                heapq.heapreplace(best, item)
-    return sorted(best, reverse=True)
+        # Keep each matrix-vector product identical to a standalone search, including rounding.
+        for vector, best in zip(vectors, rankings, strict=True):
+            _update_best(best, rows, matrix @ vector, pool)
+    return [sorted(best, reverse=True) for best in rankings]
 
 
-def _search_records(db: sqlite3.Connection, identifiers: list[str]) -> dict[str, dict]:
+def _search_records(
+    db: sqlite3.Connection,
+    identifiers: list[str],
+    *,
+    slim: bool | None = None,
+    has_metadata: bool | None = None,
+) -> dict[str, dict]:
     if not identifiers:
         return {}
-    storage = db.execute("SELECT value FROM index_meta WHERE key='storage_schema'").fetchone()
-    slim = storage is not None and storage[0] == "2"
-    has_metadata = any(row["name"] == "document_record" for row in
-                       db.execute("PRAGMA table_info(indexed_documents)"))
+    if slim is None:
+        storage = db.execute("SELECT value FROM index_meta WHERE key='storage_schema'").fetchone()
+        slim = storage is not None and storage[0] == "2"
+    if has_metadata is None:
+        has_metadata = any(row["name"] == "document_record" for row in
+                           db.execute("PRAGMA table_info(indexed_documents)"))
     fields = ",c.document_urn,c.anchor,c.valid_from,c.valid_to,c.temporal_known,c.title,c.text,c.sha256"
     metadata = "d.document_record" if has_metadata else "NULL AS document_record"
     join = "LEFT JOIN indexed_documents d ON d.urn=c.document_urn" if has_metadata else ""
@@ -377,23 +395,60 @@ def _search_records(db: sqlite3.Connection, identifiers: list[str]) -> dict[str,
     }
 
 
+def _fuse(
+    db: sqlite3.Connection,
+    lexical: list[str],
+    matches: list[tuple[float, str]],
+    limit: int,
+    *,
+    slim: bool | None = None,
+    has_metadata: bool | None = None,
+) -> list[dict]:
+    scores = {identifier: score for score, identifier in matches}
+    fused: dict[str, float] = {}
+    for ranking in (lexical, scores):
+        for rank, identifier in enumerate(ranking, 1):
+            fused[identifier] = fused.get(identifier, 0) + 1 / (60 + rank)
+    identifiers = sorted(fused, key=lambda key: (-fused[key], key))[:limit]
+    records = _search_records(db, identifiers, slim=slim, has_metadata=has_metadata)
+    return [records[identifier]
+            | {"score": fused[identifier], "similarity": scores.get(identifier)}
+            for identifier in identifiers]
+
+
 def search(database: Path, query: str, *, mode: str = "hybrid", limit: int = 10,
            vigente_al: str | None = None, source: str | None = None, tipo: str | None = None,
            include_unknown: bool = False, source_format: str | None = None,
            encoder: Encoder | None = None, model_key: str | None = None) -> list[dict]:
     if not database.is_file():
         raise FileNotFoundError(database)
+    with open_index(database) as db:
+        results, _ = _search_batch(
+            db, [query], mode=mode, limit=limit, vigente_al=vigente_al, source=source,
+            tipo=tipo, include_unknown=include_unknown, source_format=source_format,
+            encoder=encoder, model_key=model_key,
+        )
+        return results[0]
+
+
+def _search_batch(
+    db: sqlite3.Connection, queries: Sequence[str], *, mode: str, limit: int,
+    vigente_al: str | None, encoder: Encoder | None, model_key: str | None,
+    source: str | None = None, tipo: str | None = None, include_unknown: bool = False,
+    source_format: str | None = None,
+) -> tuple[list[list[dict]], Encoder | None]:
     if mode not in {"lexical", "semantic", "hybrid"} or limit < 1 or limit > 1000:
         raise ValueError("invalid search mode or limit")
-    tokens = re.findall(r"\w+", query, flags=re.UNICODE)
-    if not tokens or len(query) > 5000:
-        raise ValueError("query must contain text and be at most 5000 characters")
+    terms = []
+    for query in queries:
+        tokens = re.findall(r"\w+", query, flags=re.UNICODE)
+        if not tokens or len(query) > 5000:
+            raise ValueError("query must contain text and be at most 5000 characters")
+        terms.append(_lexical_terms(tokens) if mode != "semantic" else [])
     filters, values = _filters(vigente_al, source, tipo, include_unknown, source_format)
-    lexical: list[str] = []
-    semantic: list[str] = []
-    scores: dict[str, float] = {}
+    semantic: list[list[tuple[float, str]]] = [[] for _ in queries]
     pool = max(100, limit * 5)
-    with open_index(database) as db:
+    with db:
         has_embeddings = mode != "lexical" and db.execute(
             "SELECT 1 FROM sqlite_schema WHERE name='embeddings'",
         ).fetchone() is not None
@@ -411,9 +466,6 @@ def search(database: Path, query: str, *, mode: str = "hybrid", limit: int = 10,
         db.execute("BEGIN")
         _require_ready(db)
         pending_attestation = None
-        if mode in {"lexical", "hybrid"}:
-            lexical_limit = limit if mode == "lexical" else pool
-            lexical = _lexical_matches(db, _lexical_terms(tokens), filters, values, lexical_limit)
         if mode in {"semantic", "hybrid"}:
             active = db.execute("SELECT value FROM index_meta WHERE key='active_model'").fetchone()
             model_key = model_key or (active[0] if active else None)
@@ -442,7 +494,8 @@ def search(database: Path, query: str, *, mode: str = "hybrid", limit: int = 10,
             )
             if encoder.config != config:
                 raise ValueError("query encoder does not match the embedding index")
-            vector = encoder.encode([query], query=True)[0]
+            # Encoding separately also preserves the model's single-query batch shape.
+            vectors = [encoder.encode([query], query=True)[0] for query in queries]
             cursor = db.cursor()
             cursor.row_factory = None
             if attestations and not filters:
@@ -456,15 +509,18 @@ def search(database: Path, query: str, *, mode: str = "hybrid", limit: int = 10,
                     "AND e.sha256=c.sha256 WHERE e.model_key=?" + filters + " ORDER BY e.chunk_id",
                     [model_key, *values],
                 )
-            matches = _semantic_matches(cursor, vector, pool)
-            semantic = [identifier for _, identifier in matches]
-            scores = {identifier: score for score, identifier in matches}
-        fused: dict[str, float] = {}
-        for ranking in (lexical, semantic):
-            for rank, identifier in enumerate(ranking, 1):
-                fused[identifier] = fused.get(identifier, 0) + 1 / (60 + rank)
-        identifiers = sorted(fused, key=lambda key: (-fused[key], key))[:limit]
-        records = _search_records(db, identifiers)
+            semantic = _semantic_matches(cursor, vectors, pool)
+        storage = db.execute("SELECT value FROM index_meta WHERE key='storage_schema'").fetchone()
+        slim = storage is not None and storage[0] == "2"
+        has_metadata = any(row["name"] == "document_record" for row in
+                           db.execute("PRAGMA table_info(indexed_documents)"))
+        results = []
+        for tokens, matches in zip(terms, semantic, strict=True):
+            lexical = []
+            if tokens:
+                lexical_limit = limit if mode == "lexical" else pool
+                lexical = _lexical_matches(db, tokens, filters, values, lexical_limit)
+            results.append(_fuse(db, lexical, matches, limit, slim=slim, has_metadata=has_metadata))
         if pending_attestation is not None:
             try:
                 _attest(db, pending_attestation)
@@ -472,43 +528,58 @@ def search(database: Path, query: str, *, mode: str = "hybrid", limit: int = 10,
                 if not _can_skip_attestation_write(error):
                     raise
                 db.rollback()
-        return [records[identifier]
-                | {"score": fused[identifier], "similarity": scores.get(identifier)}
-                for identifier in identifiers]
+        return results, encoder
+
+
+def _benchmark_results(
+    database: Path, rows: list[dict], mode: str, limit: int,
+    encoder: Encoder | None, model_key: str | None,
+) -> Iterator[tuple[dict, list[dict], float]]:
+    with open_index(database) as db:
+        # Bound heaps and materialized results even at large k. Only identical filters
+        # can share a vector scan without changing which rows form each 4096-row block.
+        batch_size = 1 if mode == "lexical" else max(1, min(64, 1000 // max(1, limit)))
+        for date, group in groupby(rows, key=lambda row: row.get("vigente_al")):
+            for batch in batched(group, batch_size):
+                for row in batch:
+                    for target in row.get("relevant", []):
+                        if not db.execute("SELECT 1 FROM chunks WHERE document_urn=? AND anchor=?",
+                                          (target["urn"], target["anchor"])).fetchone():
+                            raise ValueError(f"benchmark target missing for {row['id']}: {target}")
+                began = time.perf_counter()
+                rankings, encoder = _search_batch(
+                    db, [row["query"] for row in batch], mode=mode, limit=limit,
+                    vigente_al=date, encoder=encoder, model_key=model_key,
+                )
+                elapsed = (time.perf_counter() - began) / len(batch)
+                for row, results in zip(batch, rankings, strict=True):
+                    yield row, results, elapsed
 
 
 def evaluate(database: Path, questions: Path, *, mode: str = "hybrid", limit: int = 10,
              encoder: Encoder | None = None, model_key: str | None = None) -> dict:
+    """Report wall time overall and amortized search time per question in each batch."""
     rows = [json.loads(line) for line in questions.read_text(encoding="utf-8").splitlines() if line.strip()]
     details = []
     started = time.perf_counter()
     reciprocal = recall = hits = answerable = 0.0
-    with open_index(database) as db:
-        for row in rows:
-            relevant = row.get("relevant", [])
-            for target in relevant:
-                if not db.execute("SELECT 1 FROM chunks WHERE document_urn=? AND anchor=?",
-                                  (target["urn"], target["anchor"])).fetchone():
-                    raise ValueError(f"benchmark target missing for {row['id']}: {target}")
-            began = time.perf_counter()
-            results = search(database, row["query"], mode=mode, limit=limit,
-                             vigente_al=row.get("vigente_al"), encoder=encoder, model_key=model_key)
-            expected = {(r["urn"], r["anchor"]) for r in relevant}
-            seen = set()
-            ranks = []
-            for index, result in enumerate(results, 1):
-                key = result["document_urn"], result["anchor"]
-                if key in expected and key not in seen:
-                    ranks.append(index)
-                    seen.add(key)
-            if expected:
-                answerable += 1
-                recall += len(seen) / len(expected)
-                reciprocal += 1 / ranks[0] if ranks else 0
-                hits += bool(ranks)
-            details.append({"id": row["id"], "first_relevant_rank": ranks[0] if ranks else None,
-                            "answerable": bool(expected), "elapsed_seconds": time.perf_counter() - began,
-                            "results": [{"id": r["id"], "similarity": r["similarity"]} for r in results]})
+    for row, results, elapsed in _benchmark_results(database, rows, mode, limit, encoder, model_key):
+        expected = {(r["urn"], r["anchor"]) for r in row.get("relevant", [])}
+        seen = set()
+        ranks = []
+        for index, result in enumerate(results, 1):
+            key = result["document_urn"], result["anchor"]
+            if key in expected and key not in seen:
+                ranks.append(index)
+                seen.add(key)
+        if expected:
+            answerable += 1
+            recall += len(seen) / len(expected)
+            reciprocal += 1 / ranks[0] if ranks else 0
+            hits += bool(ranks)
+        details.append({"id": row["id"], "first_relevant_rank": ranks[0] if ranks else None,
+                        "answerable": bool(expected), "elapsed_seconds": elapsed,
+                        "results": [{"id": r["id"], "similarity": r["similarity"]} for r in results]})
     return {"mode": mode, "k": limit, "queries": len(rows), "answerable": int(answerable),
             "hit_rate": hits / answerable if answerable else None,
             "recall": recall / answerable if answerable else None,

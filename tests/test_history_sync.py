@@ -125,25 +125,51 @@ def test_discovery_incremental(tmp_path, monkeypatch):
 
 
 def test_snapshot_replays_intermediate_versions_and_rejects_undated_change(tmp_path):
-    from italia_corpus.law_history import _verified_revisions
+    from italia_corpus.converter import ConversionReport, discover_candidate
+    from italia_corpus.law_history import snapshot_revisions
 
     archives(tmp_path)
-    sync.sync_history(tmp_path, CUTOFF, archives=inputs(tmp_path))
-    state = json.loads((tmp_path / "state.json").read_text())
-    events = []
-    for key, (urn, _, digest) in state["events"].items():
-        code, day, event = key.split("/")
-        if code == "060A0001":
-            events.append((day, event, digest))
-            identity = urn
-    path = "atti/060A0001.md"
-    before = git(tmp_path, "show", "HEAD~3:" + path)
-    after = git(tmp_path, "show", "HEAD:" + path)
-    revisions = _verified_revisions(tmp_path, events, path, identity, before, after, CUTOFF)
-    assert [r.stamp for r in revisions] == ["1970-01-02", "2020-01-01"]
+    files = inputs(tmp_path)
+    sync.sync_history(tmp_path, CUTOFF, archives=files)
+    baseline, snapshot = tmp_path / "baseline", tmp_path / "snapshot"
+    for root in baseline, snapshot:
+        (root / "atti").mkdir(parents=True)
+    first, second = "atti/060A0001.md", "atti/090A0002.md"
+    (baseline / first).write_text(git(tmp_path, "show", "HEAD~3:" + first))
+    candidates = []
+    with ZipFile(files["Codici"]["V"]) as archive:
+        for name in archive.namelist():
+            candidate = discover_candidate(
+                "Codici", "V", name, archive.read(name), ConversionReport()
+            )
+            assert candidate
+            candidates.append(candidate)
+            path = candidate.repo_path
+            (snapshot / path).write_text(git(tmp_path, "show", "HEAD:" + path))
+
+    def replay():
+        return snapshot_revisions(
+            candidates,
+            {},
+            baseline,
+            snapshot,
+            {"coverage_date": "1970-01-01", "files": {first: "old"}},
+            {"coverage_date": str(CUTOFF), "files": {first: "new", second: "added"}},
+            lambda *_: pytest.fail("unexpected fetch"),
+            history_root=tmp_path,
+        )
+
+    revisions = replay()
+    assert [(r.path, r.stamp) for r in revisions] == [
+        (first, "1970-01-02"),
+        (second, "1990-08-18"),
+        (first, "2020-01-01"),
+        (second, "2020-01-01"),
+    ]
     assert "Testo 3" in revisions[0].markdown
+    (snapshot / second).write_text((snapshot / second).read_text() + "???")
     with pytest.raises(QualityGateError, match="differs"):
-        _verified_revisions(tmp_path, events, path, identity, before, after + "???", CUTOFF)
+        replay()
 
 
 def test_overlapping_collections_and_identity_conflict(tmp_path):

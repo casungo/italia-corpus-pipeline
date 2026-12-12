@@ -735,3 +735,26 @@ def test_verify_archive_reopens_damage_across_pages(tmp_path):
         assert el.verify_archive(db, tmp_path) == 0
     finally:
         db.close()
+
+
+def test_archive_checksums_span_buffers_and_reopen_only_damaged_windows(tmp_path):
+    db = el._database(tmp_path)
+    try:
+        for i, contents in enumerate((b"a" * 800_001, b"b", b"", b"c" * 300_000)):
+            year = 2020 + i
+            path = tmp_path / f"{year}.xml"
+            path.write_bytes(contents)
+            expected = contents if i != 3 else contents[:-1] + b"d"
+            record = {"path": path.name, "xml_sha256": hashlib.sha256(expected).hexdigest()}
+            db.execute("INSERT INTO windows(doc_type,year,status) VALUES ('R',?,'complete')", (year,))
+            db.execute(
+                "INSERT INTO acts(celex,doc_type,year,status,record) VALUES (?,'R',?,'complete',?)",
+                (str(year), year, json.dumps(record)),
+            )
+        assert el.verify_archive(db, tmp_path) == 1
+        for table in ("acts", "windows"):
+            assert dict(db.execute(f"SELECT year,status FROM {table}")) == {
+                2020: "complete", 2021: "complete", 2022: "complete", 2023: "pending",
+            }
+    finally:
+        db.close()

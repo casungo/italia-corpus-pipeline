@@ -12,6 +12,7 @@ import sqlite3
 import threading
 import time
 import xml.etree.ElementTree as ET
+from array import array
 from collections.abc import Callable
 from contextlib import ExitStack
 from datetime import date, datetime, timedelta, timezone
@@ -26,6 +27,7 @@ from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 from urllib3.exceptions import InvalidHeader
 
+from .archive_files import archive_sha256, matches_archive_size
 from .dataset import load_json, write_json
 from .gazzetta import (
     BASE,
@@ -376,63 +378,92 @@ def _discover_windows(
     return futures
 
 
-def _file_checksum(destination: Path, relative: str | None) -> str | None:
-    if not relative or not (path := destination / relative).is_file():
-        return None
-    with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
-
-
 def verify_archive(db: sqlite3.Connection, destination: Path) -> int:
     """Audit the archived PDF and XML files and reopen windows that need repair."""
+    from itertools import batched
+
     damaged = 0
     error = "disk verification failed"
-    for row in db.execute("""
-        SELECT url,path,sha256 FROM publications p WHERE status='complete' AND
-            (kind='pdf' OR (kind='act' AND NOT EXISTS (SELECT 1 FROM acts a WHERE a.url=p.url)))
-    """).fetchall():
-        digest = _file_checksum(destination, row["path"])
-        if digest is None or digest != row["sha256"]:
-            damaged += 1
-            db.execute("UPDATE publications SET status='pending',error=? WHERE url=?", (error, row["url"]))
-    rows = db.execute("""
-        SELECT url,series,json_extract(record,'$.path') AS path,
-            json_extract(record,'$.xml_sha256') AS sha256,
-            json_extract(record,'$.publication_date') AS published
-        FROM acts WHERE status='complete' ORDER BY path
-    """)
-    invalid = []
-    for path, group in groupby(rows, key=lambda row: row["path"]):
-        records = list(group)
-        digest = _file_checksum(destination, path)
-        # Alternate official URLs can share the same XML destination.
-        if digest is not None and any(digest == row["sha256"] for row in records):
-            continue
-        damaged += 1
-        invalid.extend(records)
-    # Finish the scan before modifying the status index.
-    for row in invalid:
-        db.execute("UPDATE acts SET status='pending',error=? WHERE url=?", (error, row["url"]))
-        db.execute("""
-            UPDATE publications SET status='pending',error=?
-            WHERE url=? OR url IN (SELECT issue_url FROM issue_acts WHERE act_url=?)
-        """, (error, row["url"], row["url"]))
-        # Legacy issue checkpoints did not store their act URLs. Reopen
-        # fascicles with the act's verified series and publication date.
-        if SERIES.get(row["series"]) and row["published"]:
-            db.execute("""
-                UPDATE publications SET status='pending',error=?
-                WHERE kind='issue' AND status='complete' AND url GLOB ?
-                    AND instr(url || '&', ?) > 0
-                    AND NOT EXISTS (SELECT 1 FROM issue_acts WHERE act_url=?)
-            """, (error, f"{BASE}/gazzetta/{SERIES[row['series']]}/caricaDettaglio?*",
-                  f"dataPubblicazioneGazzetta={row['published']}&", row["url"]))
-    # Keep the invalidations and their windows in the same transaction.
-    db.execute("""UPDATE windows SET status='pending' WHERE EXISTS (
-        SELECT 1 FROM window_items w JOIN publications p ON p.url=w.url
-        WHERE w.source=windows.source AND w.year=windows.year AND p.kind<>'p7m'
-            AND p.status NOT IN ('complete','non_textual','covered_by_normattiva'))""")
-    db.commit()
+    invalid_publications = array("q")
+    hash_workers = min(4, max(1, os.cpu_count() or 1))
+    with ThreadPoolExecutor(max_workers=hash_workers) as hash_pool:
+        pub_rows = db.execute("""
+            SELECT rowid,path,sha256 FROM publications p WHERE status='complete' AND
+                (kind='pdf' OR (kind='act' AND NOT EXISTS (SELECT 1 FROM acts a WHERE a.url=p.url)))
+        """)
+        for batch in batched(pub_rows, 256):
+            if len(batch) > 16 and hash_workers > 1:
+                digests = list(hash_pool.map(lambda r: archive_sha256(destination, r["path"]), batch))
+            else:
+                digests = [archive_sha256(destination, r["path"]) for r in batch]
+            for row, digest in zip(batch, digests, strict=True):
+                if digest is None or digest != row["sha256"]:
+                    damaged += 1
+                    invalid_publications.append(row["rowid"])
+
+        rows = db.execute("""
+            SELECT rowid,url,series,json_extract(record,'$.path') AS path,
+                json_extract(record,'$.xml_sha256') AS sha256,
+                json_extract(record,'$.publication_date') AS published
+            FROM acts WHERE status='complete' ORDER BY path
+        """)
+        invalid_acts = array("q")
+        legacy_dates: dict[str, set[str]] = {}
+        grouped = ((path, list(group)) for path, group in groupby(rows, key=lambda row: row["path"]))
+        for batch in batched(grouped, 256):
+            if len(batch) > 16 and hash_workers > 1:
+                digests = list(hash_pool.map(lambda item: archive_sha256(destination, item[0]), batch))
+            else:
+                digests = [archive_sha256(destination, item[0]) for item in batch]
+            for (_, records), digest in zip(batch, digests, strict=True):
+                # Alternate official URLs can share the same XML destination.
+                if digest is not None and any(digest == row["sha256"] for row in records):
+                    continue
+                damaged += 1
+                for row in records:
+                    invalid_acts.append(row["rowid"])
+                    url = row["url"]
+                    # Even a link to an absent issue suppresses the legacy fallback.
+                    linked = False
+                    for key, is_issue in db.execute("""
+                        SELECT rowid, 0 FROM publications WHERE url=?
+                        UNION ALL
+                        SELECT p.rowid, 1 FROM issue_acts i
+                        LEFT JOIN publications p ON p.url=i.issue_url WHERE i.act_url=?
+                    """, (url, url)):
+                        linked |= bool(is_issue)
+                        if key is not None:
+                            invalid_publications.append(key)
+                    series = SERIES.get(row["series"])
+                    if not linked and series and row["published"]:
+                        legacy_dates.setdefault(series, set()).add(f"{row['published']}&")
+
+    # Legacy checkpoints lack issue links. Scan each affected series once,
+    # matching the original raw date substring including its trailing delimiter.
+    for series, dates in legacy_dates.items():
+        lengths = {len(value) for value in dates}
+        for issue in db.execute("""
+            SELECT rowid,url FROM publications
+            WHERE kind='issue' AND status='complete' AND url GLOB ?
+        """, (f"{BASE}/gazzetta/{series}/caricaDettaglio?*",)):
+            url = issue["url"] + "&"
+            if any(
+                url[match.end():match.end() + size] in dates
+                for match in re.finditer("dataPubblicazioneGazzetta=", url)
+                for size in lengths
+            ):
+                invalid_publications.append(issue["rowid"])
+
+    # The runner can commit on interruption. Apply or roll back all invalidations together.
+    with db:
+        db.executemany("UPDATE acts SET status='pending',error=? WHERE rowid=?",
+                       ((error, key) for key in invalid_acts))
+        db.executemany("UPDATE publications SET status='pending',error=? WHERE rowid=?",
+                       ((error, key) for key in invalid_publications))
+        db.execute("""UPDATE windows SET status='pending' WHERE EXISTS (
+            SELECT 1 FROM window_items w JOIN publications p ON p.url=w.url
+            WHERE w.source=windows.source AND w.year=windows.year AND p.kind<>'p7m'
+                AND p.status NOT IN ('complete','non_textual','covered_by_normattiva'))""")
     return damaged
 
 
@@ -681,7 +712,7 @@ def _act_already_complete(
     record: dict = json.loads(previous[0])
     path = destination / record["path"]
     size = record.get("xml_bytes")
-    if path.is_file() and (size is None or path.stat().st_size == size):
+    if matches_archive_size(path, size):
         if source_id is not None and previous["source_id"] is None:
             db.execute("UPDATE acts SET source_id=? WHERE url=?", (source_id, url))
         return record
@@ -708,7 +739,7 @@ def _complete_acts_batch(
             record: dict = json.loads(row["record"])
             path = destination / record["path"]
             size = record.get("xml_bytes")
-            if path.is_file() and (size is None or path.stat().st_size == size):
+            if matches_archive_size(path, size):
                 complete.add(row["url"])
                 if source_id is not None and row["source_id"] is None:
                     update_source.append((source_id, row["url"]))
@@ -956,7 +987,14 @@ def _load_normattiva_skip_set(
     normattiva_reference: Path | None, destination: Path,
 ) -> set[tuple[str, str]]:
     """Load Normattiva (code, publication_date) skip set with on-disk fingerprint caching."""
-    if normattiva_reference is None or not (normattiva_reference / "atti").is_dir():
+    if normattiva_reference is None:
+        return set()
+    from .hf_publish import normattiva_identity_index
+
+    if (normattiva_reference / "corpus.sqlite").is_file():
+        # The release already has a covering index. Avoid a second, possibly stale cache.
+        return set(normattiva_identity_index(normattiva_reference))
+    if not (normattiva_reference / "atti").is_dir():
         return set()
     fingerprint: dict[str, str | int] | None = None
     for marker in ("manifest.json", "urn-index.json"):
@@ -983,8 +1021,6 @@ def _load_normattiva_skip_set(
                         len(result),
                     )
                 return result
-    from .hf_publish import normattiva_identity_index
-
     identities = set(normattiva_identity_index(normattiva_reference))
     if fingerprint is not None:
         destination.mkdir(parents=True, exist_ok=True)

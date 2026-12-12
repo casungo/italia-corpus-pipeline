@@ -2301,7 +2301,7 @@ def test_render_candidates_and_build_artifacts_respect_deadline_monotonic(tmp_pa
         snapshots.build_artifacts(snap, tmp_path / "artifacts", deadline_monotonic=0.0)
 
 
-def test_snapshot_sqlite_deferred_indexes_exist_after_build(tmp_path: Path) -> None:
+def test_snapshot_sqlite_indexes_exist_after_build(tmp_path: Path) -> None:
     report = ConversionReport()
     chosen = select_canonical(discover_candidates([("Bench", "V", FIXTURES)], report), report)
     snap = tmp_path / "snap"
@@ -2349,3 +2349,102 @@ def test_dated_search_deduplicates_before_limit_and_preserves_json(tmp_path, cap
     rows = json.loads(capsys.readouterr().out)
     assert [r["urn"] for r in rows] == ["a", "b"]
     assert all(r["text"] == "Testo completo" for r in rows)
+
+
+def test_release_full_text_and_publication_indexes(tmp_path, monkeypatch, capsys):
+    from italia_corpus import gazzetta_archive, hf_publish, runner
+
+    snapshot = tmp_path / "source"
+    (snapshot / "atti").mkdir(parents=True)
+    release = tmp_path / "release"
+    release.mkdir()
+    database = release / "corpus.sqlite"
+    for code, urn, source in (
+        ("01", "urn:nir:a", "Normattiva"), ("01", "urn:nir:b", "Normattiva"),
+        ("03", "urn:nir:c", "Gazzetta Ufficiale"), ("04", "urn:nir:d", "Normattiva"),
+    ):
+        day = "null" if code == "04" else "2026-01-02"
+        (snapshot / "atti" / f"{urn[-1]}.md").write_text(
+            f"---\nurn: {urn}\ncodice_redazionale: {code}\nfonte: {source}\n"
+            f"data_pubblicazione: {day}\ntitolo: Prova\n---\n"
+            '<a id="art-1" data-akn-name="article"></a>\n## Art. 1\nOriginale.\n'
+        )
+    expected = hf_publish.normattiva_identity_index(snapshot)
+    assert expected == {("01", "2026-01-02"): {"urn:nir:a", "urn:nir:b"}}
+    build_sqlite(snapshot, database)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("NORMATTIVA_REFERENCE_PATH", "release")
+    assert runner._normattiva_reference_path() == Path("release")
+    assert hf_publish.normattiva_identity_index(Path("release")) == expected
+    assert gazzetta_archive._load_normattiva_skip_set(release, tmp_path) == set(expected)
+    with sqlite3.connect(database) as db:
+        for table in ("documents_fts", "articles_fts"):
+            db.execute(f"INSERT INTO {table}({table},rank) VALUES('integrity-check',1)")
+            assert db.execute(
+                f"SELECT count(*) FROM {table} WHERE {table} MATCH 'Originale'"
+            ).fetchone() == (4,)
+    args = ["--database", str(database)]
+    assert cli_main(["--json", "get", "--urn", "urn:nir:a", *args]) == 0
+    record = json.loads(capsys.readouterr().out)
+    assert "fonte" not in record and "data_pubblicazione" not in record
+    assert cli_main(["--json", "search", "Originale", *args]) == 0
+    assert json.loads(capsys.readouterr().out)[0] == record
+    assert cli_main(["search", "Originale", "--vigente-al", "2026-01-03", *args]) == 1
+    assert cli_main(["search", '"', "--vigente-al", "2026-01-03", *args]) == 2
+
+
+def test_search_legacy_release_with_independent_fts_rowids(tmp_path, capsys):
+    database = tmp_path / "legacy.sqlite"
+    with sqlite3.connect(database) as db:
+        db.executescript("""
+            CREATE TABLE documents(urn TEXT, titolo TEXT);
+            CREATE VIRTUAL TABLE documents_fts USING fts5(urn UNINDEXED, titolo, text);
+            CREATE TABLE articles(document_urn TEXT, anchor TEXT, version, valid_from, valid_to);
+            CREATE VIRTUAL TABLE articles_fts USING fts5(
+                document_urn UNINDEXED, anchor UNINDEXED, version UNINDEXED, text
+            );
+            INSERT INTO documents VALUES ('a','Titolo');
+            INSERT INTO documents_fts(rowid,urn,titolo,text) VALUES (9,'a','Titolo','legge');
+            INSERT INTO articles VALUES ('a','art-1',1,'2020-01-01',NULL);
+            INSERT INTO articles_fts(rowid,document_urn,anchor,version,text)
+                VALUES (7,'a','art-1',1,'legge');
+        """)
+    for command in (["get", "--urn", "a"], ["search", "legge"]):
+        assert cli_main(["--json", *command, "--database", str(database)]) == 0
+        record = {"urn": "a", "titolo": "Titolo"}
+        assert json.loads(capsys.readouterr().out) == (record if command[0] == "get" else [record])
+    for dates in ([], ["--vigente-al", "2021-01-01"]):
+        assert cli_main(["search", "legge", "--database", str(database), *dates]) == 0
+        assert capsys.readouterr().out == "a\nTitolo\n"
+
+
+def test_release_full_text_search_across_batches_and_article_versions(tmp_path, capsys):
+    from italia_corpus.snapshot import _snapshot_database, _SqliteBatchWriter
+
+    database = tmp_path / "corpus.sqlite"
+    with _snapshot_database(database) as db:
+        writer = _SqliteBatchWriter(db, doc_batch=2, art_batch=3)
+        for i in range(7):
+            writer.add_record(f"atti/{i}.md", {
+                "urn": f"urn:{i}", "codice_redazionale": str(i), "titolo": f"Titolo {i}",
+                "text": (
+                    '<a id="art-1" data-akn-name="article" data-valid-from="2000-01-01" '
+                    'data-valid-to="2010-01-01"></a>\n## Art. 1\nVecchio\n'
+                    '<a id="art-1" data-akn-name="article" data-valid-from="2010-01-01"></a>\n'
+                    f"## Art. 1\nNuovo testo numero {i}"
+                ),
+            })
+        writer.flush()
+    with sqlite3.connect(database) as db:
+        for table in ("documents_fts", "articles_fts"):
+            db.execute(f"INSERT INTO {table}({table},rank) VALUES('integrity-check',1)")
+        assert db.execute(
+            "SELECT document_urn,version FROM articles_fts "
+            "WHERE articles_fts MATCH 'Nuovo' ORDER BY rowid"
+        ).fetchall() == [(f"urn:{i}", 2) for i in range(7)]
+    options = ["--database", str(database), "--vigente-al", "2010-01-01"]
+    assert cli_main(["search", "Vecchio", *options]) == 1
+    assert cli_main(["--json", "search", "Nuovo", *options]) == 0
+    assert [row["urn"] for row in json.loads(capsys.readouterr().out)] == [
+        f"urn:{i}" for i in range(7)
+    ]

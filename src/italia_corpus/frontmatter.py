@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 from pathlib import Path
 
 from .config import logger
@@ -14,10 +13,6 @@ class MissingFrontmatterError(Exception):
 
 class ParseError(Exception):
     """Raised when frontmatter YAML cannot be parsed."""
-
-
-_UNQUOTED_VALUE = re.compile(r"^([^:]+):\s*(.+)$")
-_QUOTED_VALUE = re.compile(r'^([^:]+):\s*"(.*)"\s*$')
 
 
 def read_frontmatter(path: Path) -> dict[str, str]:
@@ -53,14 +48,18 @@ def parse_frontmatter(text: str, source: str | Path) -> dict[str, str]:
         line = line.strip()
         if not line:
             continue
-        quoted = _QUOTED_VALUE.match(line)
-        if quoted:
-            key, value = quoted.group(1).strip(), quoted.group(2)
-            result[key] = value.replace('\\"', '"').replace("\\\\", "\\")
+        colon = line.find(":")
+        if colon <= 0:
+            raise ParseError(f"Invalid frontmatter line in {source}: {line!r}")
+        value = line[colon + 1:].strip()
+        if len(value) >= 2 and value[0] == '"' and value[-1] == '"':
+            inner = value[1:-1]
+            if "\\" in inner:
+                inner = inner.replace('\\"', '"').replace("\\\\", "\\")
+            result[line[:colon].strip()] = inner
             continue
-        unquoted = _UNQUOTED_VALUE.match(line)
-        if unquoted:
-            result[unquoted.group(1).strip()] = unquoted.group(2).strip()
+        if value:
+            result[line[:colon].strip()] = value
             continue
         raise ParseError(f"Invalid frontmatter line in {source}: {line!r}")
 
