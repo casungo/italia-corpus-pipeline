@@ -2313,3 +2313,39 @@ def test_snapshot_sqlite_deferred_indexes_exist_after_build(tmp_path: Path) -> N
         assert {"documents_filters", "articles_validity"} <= indexes
         assert db.execute("SELECT COUNT(*) FROM documents_fts WHERE documents_fts MATCH 'omicidio'").fetchone()[0] >= 1
         assert db.execute("SELECT COUNT(*) FROM articles_fts WHERE articles_fts MATCH 'omicidio'").fetchone()[0] >= 1
+
+
+@pytest.mark.parametrize("length", [4093, 4094, 4095, 8191, 20000])
+def test_read_frontmatter_across_buffer_boundary(tmp_path, length):
+    from italia_corpus.frontmatter import MissingFrontmatterError, read_frontmatter
+
+    path = tmp_path / "long.md"
+    title = "è" * (length - len("---\ntitolo: "))
+    prefix = f"---\r\ntitolo: {title}"
+    path.write_bytes((prefix + "\r\n---\r\nbody").encode())
+    assert read_frontmatter(path) == {"titolo": title}
+    path.write_bytes(prefix.encode())
+    with pytest.raises(MissingFrontmatterError):
+        read_frontmatter(path)
+
+
+def test_dated_search_deduplicates_before_limit_and_preserves_json(tmp_path, capsys):
+    from italia_corpus.snapshot import _snapshot_database
+
+    database = tmp_path / "corpus.sqlite"
+    with _snapshot_database(database) as db:
+        for urn in ("b", "a", "expired"):
+            db.execute("INSERT INTO documents(urn,codice_redazionale,titolo,path,text) "
+                       "VALUES (?,?,'Titolo','path','Testo completo')", (urn, urn))
+            for anchor in ("art-1", "art-2"):
+                end = "2021-01-01" if urn == "expired" else None
+                db.execute("INSERT INTO articles VALUES (?,?,1,'2020-01-01',?,'legge')",
+                           (urn, anchor, end))
+                db.execute("INSERT INTO articles_fts VALUES (?,?,1,'legge')", (urn, anchor))
+    args = ["search", "legge", "--database", str(database), "--vigente-al", "2021-01-01"]
+    assert cli_main(args) == 0
+    assert capsys.readouterr().out == "a\nTitolo\n\nb\nTitolo\n"
+    assert cli_main(["--json", *args, "--limit", "2"]) == 0
+    rows = json.loads(capsys.readouterr().out)
+    assert [r["urn"] for r in rows] == ["a", "b"]
+    assert all(r["text"] == "Testo completo" for r in rows)

@@ -400,7 +400,8 @@ def verify_archive(db: sqlite3.Connection, destination: Path) -> int:
             json_extract(record,'$.xml_sha256') AS sha256,
             json_extract(record,'$.publication_date') AS published
         FROM acts WHERE status='complete' ORDER BY path
-    """).fetchall()
+    """)
+    invalid = []
     for path, group in groupby(rows, key=lambda row: row["path"]):
         records = list(group)
         digest = _file_checksum(destination, path)
@@ -408,22 +409,24 @@ def verify_archive(db: sqlite3.Connection, destination: Path) -> int:
         if digest is not None and any(digest == row["sha256"] for row in records):
             continue
         damaged += 1
-        for row in records:
-            db.execute("UPDATE acts SET status='pending',error=? WHERE url=?", (error, row["url"]))
+        invalid.extend(records)
+    # Finish the scan before modifying the status index.
+    for row in invalid:
+        db.execute("UPDATE acts SET status='pending',error=? WHERE url=?", (error, row["url"]))
+        db.execute("""
+            UPDATE publications SET status='pending',error=?
+            WHERE url=? OR url IN (SELECT issue_url FROM issue_acts WHERE act_url=?)
+        """, (error, row["url"], row["url"]))
+        # Legacy issue checkpoints did not store their act URLs. Reopen
+        # fascicles with the act's verified series and publication date.
+        if SERIES.get(row["series"]) and row["published"]:
             db.execute("""
                 UPDATE publications SET status='pending',error=?
-                WHERE url=? OR url IN (SELECT issue_url FROM issue_acts WHERE act_url=?)
-            """, (error, row["url"], row["url"]))
-            # Legacy issue checkpoints did not store their act URLs. Reopen
-            # fascicles with the act's verified series and publication date.
-            if SERIES.get(row["series"]) and row["published"]:
-                db.execute("""
-                    UPDATE publications SET status='pending',error=?
-                    WHERE kind='issue' AND status='complete' AND url GLOB ?
-                        AND instr(url || '&', ?) > 0
-                        AND NOT EXISTS (SELECT 1 FROM issue_acts WHERE act_url=?)
-                """, (error, f"{BASE}/gazzetta/{SERIES[row['series']]}/caricaDettaglio?*",
-                      f"dataPubblicazioneGazzetta={row['published']}&", row["url"]))
+                WHERE kind='issue' AND status='complete' AND url GLOB ?
+                    AND instr(url || '&', ?) > 0
+                    AND NOT EXISTS (SELECT 1 FROM issue_acts WHERE act_url=?)
+            """, (error, f"{BASE}/gazzetta/{SERIES[row['series']]}/caricaDettaglio?*",
+                  f"dataPubblicazioneGazzetta={row['published']}&", row["url"]))
     # Keep the invalidations and their windows in the same transaction.
     db.execute("""UPDATE windows SET status='pending' WHERE EXISTS (
         SELECT 1 FROM window_items w JOIN publications p ON p.url=w.url

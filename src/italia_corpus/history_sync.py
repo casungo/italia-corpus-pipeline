@@ -127,6 +127,9 @@ def _index(
     deadline_monotonic: float | None = None,
 ) -> dict[str, str]:
     _schema(db)
+    db.execute("CREATE INDEX IF NOT EXISTS versions_inventory ON versions(archive,urn,code)")
+    db.execute("CREATE INDEX IF NOT EXISTS versions_day ON versions(archive,day)")
+    db.execute("CREATE INDEX IF NOT EXISTS dates_entry ON dates(archive,entry)")
     db.execute("CREATE TABLE IF NOT EXISTS plans (name TEXT PRIMARY KEY, plan TEXT)")
     db.execute("CREATE TABLE IF NOT EXISTS indexed (archive TEXT PRIMARY KEY, token TEXT)")
     known = dict(db.execute("SELECT * FROM sources"))
@@ -193,6 +196,7 @@ def _plan(
     assigned: dict[str, str],
 ) -> tuple[list[tuple], dict]:
     report: dict = {"until": str(until), "collections": {}, "unresolved": [], "future_versions": 0}
+    deadlines: list[str] = []
     owners = {stem: urn for urn, stem in assigned.items()}
     paths: dict[str, str] = {}
     changes: dict[tuple[str, str], tuple] = {}
@@ -228,6 +232,7 @@ def _plan(
             and (not saved["due"] or saved["due"] > str(until))
         ):
             events, details = saved["events"], saved["details"]
+            next_due = saved["due"]
         else:
             events, details = _timeline(
                 db,
@@ -250,16 +255,19 @@ def _plan(
                         due.append(next_day)
             if details.get("pending_today"):
                 due.append(str(until))
+            next_due = min(due, default=None)
             if not any(a["resolution"].get("unresolved") for a in details["acts"].values()):
                 plan = dict(
                     events=events,
                     details=details,
                     formats=formats,
                     until=str(until),
-                    due=min(due, default=None),
+                    due=next_due,
                 )
                 db.execute("INSERT OR REPLACE INTO plans VALUES (?,?)", (name, json.dumps(plan)))
                 db.commit()
+        if next_due:
+            deadlines.append(next_due)
         if details.get("pending_today"):
             report["pending_today"] = True
         report["collections"][name] = {
@@ -290,6 +298,7 @@ def _plan(
                 raise QualityGateError(f"Conflicting source timestamps for {urn} on {day}")
             if len(day) > 10 and len(old[0]) == 10:
                 changes[urn, day[:10]] = item
+    report["next_due"] = min(deadlines, default=None)
     if report["unresolved"]:
         raise QualityGateError(f"Unresolved Normattiva history: {report['unresolved']}")
     return sorted(
@@ -476,23 +485,7 @@ def _sync(
                 db.commit()
                 if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
                     raise SnapshotDeadlineReached("history_advance")
-                due = [
-                    row[0]
-                    for row in db.execute(
-                        "SELECT min(day) FROM versions WHERE day>? GROUP BY archive", (str(until),)
-                    )
-                ]
-                due.extend(
-                    row[0]
-                    for row in db.execute(
-                        "SELECT min(entry) FROM dates WHERE entry>? GROUP BY archive", (str(until),)
-                    )
-                )
-                if report.get("pending_today"):
-                    due.append(str(until))
-                report.update(
-                    sources=sources, fingerprints=fingerprints, next_due=min(due, default=None)
-                )
+                report.update(sources=sources, fingerprints=fingerprints)
                 result = _advance(db, root, events, report, dry_run)
             if not dry_run:
                 (root / "failure.json").unlink(missing_ok=True)

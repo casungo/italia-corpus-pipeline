@@ -22,7 +22,18 @@ _QUOTED_VALUE = re.compile(r'^([^:]+):\s*"(.*)"\s*$')
 
 def read_frontmatter(path: Path) -> dict[str, str]:
     """Return frontmatter key/value pairs from a markdown file."""
-    return parse_frontmatter(path.read_text(encoding="utf-8", errors="replace"), path)
+    with path.open(encoding="utf-8", errors="replace") as stream:
+        header = stream.read(4096)
+        if header.startswith("---") and header.find("\n---", 3) < 0:
+            # Allow long fields and delimiters split across the initial read.
+            parts = [header]
+            while block := stream.read(4096):
+                found = "\n---" in parts[-1][-3:] + block
+                parts.append(block)
+                if found:
+                    break
+            header = "".join(parts)
+    return parse_frontmatter(header, path)
 
 
 def parse_frontmatter(text: str, source: str | Path) -> dict[str, str]:

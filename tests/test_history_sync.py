@@ -31,6 +31,7 @@ def test_bootstrap_pause_resume_and_retry(tmp_path, monkeypatch):
     files = inputs(tmp_path)
     first = sync.sync_history(tmp_path, date(1970, 1, 1), archives=files)
     assert first["changes"] == first["acts"] == 1
+    assert first["next_due"] == "1970-01-02"
     assert "Testo 2" in git(tmp_path, "show", "HEAD:atti/060A0001.md")
     monkeypatch.setattr(sync, "_index_members", lambda *_: pytest.fail("unchanged archive"))
     plan = sync.sync_history(tmp_path, CUTOFF, archives=files, dry_run=True)
@@ -49,6 +50,7 @@ def test_bootstrap_pause_resume_and_retry(tmp_path, monkeypatch):
     monkeypatch.setattr(sync, "git", original)
     result = sync.sync_history(tmp_path, CUTOFF, archives=files)
     assert result["added"] == 4 and result["future_versions"] == 2
+    assert result["next_due"] == "2027-01-01"
     assert git(tmp_path, "log", "--reverse", "--format=%as").splitlines() == [
         "1970-01-01",
         "1970-01-02",

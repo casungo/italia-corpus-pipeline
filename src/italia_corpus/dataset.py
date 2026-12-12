@@ -593,15 +593,16 @@ def prepare_dataset(
         for urns in batched(sorted(removed), 512):
             _delete_chunks(db, urns)
             db.executemany("DELETE FROM indexed_documents WHERE urn=?", ((urn,) for urn in urns))
-        temporal = dict(db.execute("SELECT temporal_known,count(*) FROM chunks GROUP BY temporal_known"))
+        # valid_from is an ISO date or NULL. Both counts fit in the validity index.
+        chunks, known = db.execute("SELECT count(*), count(valid_from) FROM chunks").fetchone()
     if not index_only:
         for name in ("documents", "chunks"):
             for suffix in ("jsonl", "parquet"):
                 (destination / f"{name}.{suffix}.partial").replace(destination / f"{name}.{suffix}")
-    result = {"schema_version": 1, "documents": documents, "chunks": sum(temporal.values()),
+    result = {"schema_version": 1, "documents": documents, "chunks": chunks,
               "changed_documents": changed, "removed_documents": len(removed), "max_chars": max_chars,
-              "passages_with_known_start": temporal.get(1, 0),
-              "passages_with_unknown_start": temporal.get(0, 0),
+              "passages_with_known_start": known,
+              "passages_with_unknown_start": chunks - known,
               "source_conditions": "SOURCE_CONDITIONS.md"}
     from importlib.resources import files
 

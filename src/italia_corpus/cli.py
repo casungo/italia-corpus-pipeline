@@ -53,8 +53,9 @@ def _get(args: argparse.Namespace) -> int:
 
 
 def _search(args: argparse.Namespace) -> int:
-    sql = """
-        SELECT d.* FROM documents_fts f JOIN documents d ON d.urn = f.urn
+    fields = "d.*" if args.json else "d.urn, d.titolo"
+    sql = f"""
+        SELECT {fields} FROM documents_fts f JOIN documents d ON d.urn = f.urn
         WHERE documents_fts MATCH ?
     """
     values: list[str] = [args.query]
@@ -62,11 +63,15 @@ def _search(args: argparse.Namespace) -> int:
         from .akn import _iso_date
         if _iso_date(args.vigente_al) != args.vigente_al:
             raise ValueError("vigente-al must be YYYY-MM-DD")
-        sql = """
-            SELECT DISTINCT d.* FROM articles_fts f
-            JOIN articles a ON a.document_urn=f.document_urn AND a.anchor=f.anchor AND a.version=f.version
-            JOIN documents d ON d.urn=a.document_urn WHERE articles_fts MATCH ?
-            AND a.valid_from<=? AND (a.valid_to IS NULL OR a.valid_to>?)
+        # Deduplicate article hits before fetching potentially multi-MB documents.
+        sql = f"""
+            SELECT {fields} FROM documents d WHERE d.urn IN (
+                SELECT a.document_urn FROM articles_fts f
+                JOIN articles a ON a.document_urn=f.document_urn
+                    AND a.anchor=f.anchor AND a.version=f.version
+                WHERE articles_fts MATCH ?
+                    AND a.valid_from<=? AND (a.valid_to IS NULL OR a.valid_to>?)
+            )
         """
         values.extend([args.vigente_al, args.vigente_al])
     sql += " ORDER BY d.urn LIMIT ?" if args.vigente_al else " ORDER BY rank LIMIT ?"

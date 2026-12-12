@@ -719,3 +719,19 @@ def test_pacer_deadline_cutoff_does_not_mark_acts_failed(
     with sqlite3.connect(tmp_path / "archive.sqlite") as db:
         assert db.execute("SELECT count(*) FROM acts WHERE status='failed'").fetchone()[0] == 0
         assert db.execute("SELECT status FROM windows WHERE doc_type='R' AND year=?", (year,)).fetchone()[0] == "pending"
+
+
+def test_verify_archive_reopens_damage_across_pages(tmp_path):
+    db = el._database(tmp_path)
+    try:
+        db.execute("INSERT INTO windows(doc_type,year,status) VALUES ('R',2020,'complete')")
+        db.executemany(
+            "INSERT INTO acts(celex,doc_type,year,status,record) VALUES (?,'R',2020,'complete','{}')",
+            ((str(i),) for i in range(1025)),
+        )
+        assert el.verify_archive(db, tmp_path) == 1025
+        assert db.execute("SELECT count(*) FROM acts WHERE status='pending'").fetchone()[0] == 1025
+        assert db.execute("SELECT status FROM windows").fetchone()[0] == "pending"
+        assert el.verify_archive(db, tmp_path) == 0
+    finally:
+        db.close()

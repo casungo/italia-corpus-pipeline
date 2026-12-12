@@ -831,21 +831,31 @@ def _file_checksum(destination: Path, relative: str | None) -> str | None:
 def verify_archive(db: sqlite3.Connection, destination: Path) -> int:
     """Audit archived EUR-Lex XML checksums and reopen damaged acts/windows."""
     damaged = 0
-    for row in db.execute(
-        "SELECT celex, doc_type, year, record FROM acts WHERE status='complete'"
-    ).fetchall():
-        record = json.loads(row["record"]) if row["record"] else {}
-        digest = _file_checksum(destination, record.get("path"))
-        if digest is None or digest != record.get("xml_sha256"):
-            damaged += 1
-            db.execute(
-                "UPDATE acts SET status='pending', error='disk verification failed' WHERE celex=?",
-                (row["celex"],),
-            )
-            db.execute(
-                "UPDATE windows SET status='pending' WHERE doc_type=? AND year=?",
-                (row["doc_type"], row["year"]),
-            )
+    # Finish each page before changing status, which affects the export index.
+    last_rowid = None
+    while True:
+        where = "WHERE status='complete'" if last_rowid is None else "WHERE status='complete' AND rowid>?"
+        rows = db.execute(
+            f"SELECT rowid,celex,doc_type,year,record FROM acts NOT INDEXED {where} "
+            "ORDER BY rowid LIMIT 512",
+            () if last_rowid is None else (last_rowid,),
+        ).fetchall()
+        if not rows:
+            break
+        last_rowid = rows[-1]["rowid"]
+        for row in rows:
+            record = json.loads(row["record"]) if row["record"] else {}
+            digest = _file_checksum(destination, record.get("path"))
+            if digest is None or digest != record.get("xml_sha256"):
+                damaged += 1
+                db.execute(
+                    "UPDATE acts SET status='pending', error='disk verification failed' WHERE celex=?",
+                    (row["celex"],),
+                )
+                db.execute(
+                    "UPDATE windows SET status='pending' WHERE doc_type=? AND year=?",
+                    (row["doc_type"], row["year"]),
+                )
     db.commit()
     return damaged
 

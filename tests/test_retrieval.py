@@ -88,6 +88,10 @@ def test_prepare_is_incremental_typed_and_retains_temporal_versions(tmp_path):
     assert first["chunks"] == second["chunks"]
     records = [json.loads(line) for line in (destination / "chunks.jsonl").read_text().splitlines()]
     assert any(r["anchor"] == "art-1" and r["valid_to"] == "2022-01-01" for r in records)
+    known = sum(r["temporal_known"] for r in records)
+    assert 0 < known < len(records)
+    assert second["passages_with_known_start"] == known
+    assert second["passages_with_unknown_start"] == len(records) - known
     assert all(r["fonte_url"] and r["sha256"] for r in records)
     import pyarrow.parquet as pq
     assert pq.read_table(destination / "chunks.parquet").num_rows == first["chunks"]

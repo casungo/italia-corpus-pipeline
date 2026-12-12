@@ -1014,3 +1014,20 @@ def test_text_rate_halves_then_adds_one_request_per_second_per_clean_window():
     for _ in range(40):
         pacer.on_success()
     assert 1 / pacer.interval == pytest.approx(52)
+
+
+def test_verify_groups_shared_xml_and_reopens_all_damaged_urls(tmp_path):
+    (tmp_path / "shared.xml").write_bytes(b"ok")
+    digest = hashlib.sha256(b"ok").hexdigest()
+    with closing(ga._database(tmp_path)) as db:
+        for url, path, sha in (
+            ("a", "missing.xml", digest), ("b", "missing.xml", digest),
+            ("c", "shared.xml", "old"), ("d", "shared.xml", digest),
+            ("e", "other.xml", digest),
+        ):
+            db.execute("INSERT INTO acts(url,status,record) VALUES (?,'complete',?)",
+                       (url, json.dumps({"path": path, "xml_sha256": sha})))
+        assert ga.verify_archive(db, tmp_path) == 2
+        assert dict(db.execute("SELECT url,status FROM acts")) == {
+            "a": "pending", "b": "pending", "c": "complete", "d": "complete", "e": "pending",
+        }
