@@ -1,0 +1,419 @@
+"""Build an isolated Git history from Normattiva's Codici archives."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import re
+import sqlite3
+import subprocess
+import tempfile
+import zlib
+from concurrent.futures import ProcessPoolExecutor
+from contextlib import closing
+from dataclasses import replace
+from datetime import date, datetime, time
+from functools import lru_cache
+from itertools import groupby
+from pathlib import Path
+from zipfile import BadZipFile, ZipFile
+
+from .akn import body_to_markdown, extract_frontmatter, format_frontmatter, parse_akn_xml
+from .config import logger
+from .converter import _add_date_number_aliases, _source_xml_text, worker_mp_context
+from .law_history import ROME
+from .refs import RefContext
+from .snapshot import QualityGateError, safe_zip_members, sha256_file
+
+START = date(1970, 1, 1)
+MEMBER = re.compile(
+    r"(\d{4}-\d{2}-\d{2})_([A-Z0-9]+)_(?:ORIGINALE|VIGENZA_(\d{4}-\d{2}-\d{2}))_V\d+\.xml"
+)
+
+
+def _identity(name: str) -> tuple[str, str, str | None]:
+    match = MEMBER.fullmatch(Path(name).name)
+    if not match:
+        raise QualityGateError(f"Unrecognized Normattiva member: {name}")
+    publication, code, version = match.groups()
+    if date.fromisoformat(version or publication) < date.fromisoformat(publication):
+        raise QualityGateError(f"Version precedes publication: {name}")
+    return publication, code, version
+
+
+def _members(archive: ZipFile) -> list[str]:
+    names = [entry.filename for entry in safe_zip_members(archive)]
+    if not names or len(set(names)) != len(names):
+        raise QualityGateError("Empty archive or duplicate ZIP member")
+    return sorted(names)
+
+
+def _identities(path: Path) -> dict[str, str]:
+    identities: dict[str, str] = {}
+    with ZipFile(path) as archive:
+        for name in _members(archive):
+            _, code, _ = _identity(name)
+            root = parse_akn_xml(_source_xml_text(archive.read(name)))
+            fm = extract_frontmatter(root)
+            if (
+                not fm.urn
+                or fm.codice_redazionale != code
+                or code in identities
+                or fm.urn in identities.values()
+            ):
+                raise QualityGateError(f"Ambiguous current identity: {name}")
+            identities[code] = fm.urn
+    return identities
+
+
+@lru_cache(maxsize=1)
+def _worker_archive(path: Path) -> ZipFile:
+    # Each worker reads one immutable ZIP at a time.
+    return ZipFile(path)
+
+
+def _render(args: tuple[Path, str, dict[str, str]]) -> tuple:
+    path, name, identities = args
+    publication, code, version = _identity(name)
+    raw = _worker_archive(path).read(name)
+    root = parse_akn_xml(_source_xml_text(raw))
+    fm = extract_frontmatter(root, "V" if version else "O")
+    if (
+        fm.codice_redazionale != code
+        or not fm.urn
+        or fm.urn != identities.get(code)
+        or (fm.data_pubblicazione and fm.data_pubblicazione != publication)
+    ):
+        raise QualityGateError(f"Identity or publication mismatch: {name}")
+    index = {urn: f"atti/{key}.md" for key, urn in identities.items()}
+    _add_date_number_aliases(index)
+    body, stats = body_to_markdown(root, RefContext(index, index[fm.urn]))
+    if not stats.articles or not body.strip():
+        raise QualityGateError(f"Empty historical text: {name}")
+    # M names date the entire text, including attachments. The expression date
+    # of the enacting decree alone can remain unchanged for decades.
+    if path.stem == "Codici-M" and version:
+        fm = replace(fm, versione_data=version)
+    day = version or publication
+    md = (format_frontmatter(fm) + body + "\n").encode()
+    return (
+        path.stem,
+        name,
+        code,
+        fm.urn,
+        day,
+        "versione" if version else "pubblicazione",
+        stats.articles,
+        hashlib.sha256(raw).hexdigest(),
+        hashlib.sha256(body.encode()).hexdigest(),
+        hashlib.sha256(md).hexdigest(),
+        zlib.compress(md, 1),
+    )
+
+
+def index_archives(root: Path, db: sqlite3.Connection, workers: int) -> None:
+    sources = root / "sources"
+    current = sources / "Codici-V.zip"
+    identities = _identities(current)
+    db.execute("""CREATE TABLE IF NOT EXISTS versions (
+        archive TEXT, member TEXT, code TEXT, urn TEXT, day TEXT, event TEXT, articles INTEGER,
+        source_sha256 TEXT, body_sha256 TEXT, markdown_sha256 TEXT, markdown BLOB,
+        PRIMARY KEY (archive,member), UNIQUE (archive,code,day))""")
+    db.execute("CREATE TABLE IF NOT EXISTS sources (archive TEXT PRIMARY KEY, sha256 TEXT)")
+    with ProcessPoolExecutor(workers, mp_context=worker_mp_context()) as pool:
+        for kind in ("V", "O", "M"):
+            path = sources / f"Codici-{kind}.zip"
+            digest = sha256_file(path)
+            known = db.execute(
+                "SELECT sha256 FROM sources WHERE archive=?", (path.stem,)
+            ).fetchone()
+            if known and known[0] != digest:
+                raise QualityGateError(f"Changed archive, use a fresh workspace: {path}")
+            db.execute("INSERT OR IGNORE INTO sources VALUES (?,?)", (path.stem, digest))
+            db.commit()
+            with ZipFile(path) as archive:
+                names = _members(archive)
+            done = {
+                r[0]
+                for r in db.execute("SELECT member FROM versions WHERE archive=?", (path.stem,))
+            }
+            todo = [(path, name, identities) for name in names if name not in done]
+            logger.info("%s: %d/%d indexed", path.stem, len(done), len(names))
+            for i, row in enumerate(pool.map(_render, todo, chunksize=4), len(done) + 1):
+                db.execute("INSERT INTO versions VALUES (?,?,?,?,?,?,?,?,?,?,?)", row)
+                if i % 25 == 0:
+                    db.commit()
+                if i % 100 == 0:
+                    logger.info("%s: %d/%d indexed", path.stem, i, len(names))
+            db.commit()
+
+
+def _confirm_latest(
+    db: sqlite3.Connection,
+    sources: Path,
+    latest: tuple,
+    until: date,
+    download: bool,
+) -> tuple[tuple, dict]:
+    """Resolve conflicting exports only with the same text on both requested dates."""
+    day, code, event, multi_digest, _, _ = latest
+    current = db.execute(
+        "SELECT member, body_sha256, rowid, markdown_sha256 FROM versions "
+        "WHERE archive='Codici-V' AND code=?",
+        (code,),
+    ).fetchone()
+    publication, _, _ = _identity(current[0])
+    index = dict(
+        db.execute("SELECT urn, 'atti/' || code || '.md' FROM versions WHERE archive='Codici-V'")
+    )
+    _add_date_number_aliases(index)
+    evidence = {}
+    digests = set()
+    for query in sorted({day, until.isoformat()}):
+        path = sources / f"{code}-{query}.xml"
+        if path.is_file():
+            raw = path.read_bytes()
+        elif download:
+            import requests
+            from .normattiva_pipeline import _fetch_direct_akn
+
+            with requests.Session() as session:
+                raw = _fetch_direct_akn(session, current[0], query)
+        else:
+            raise QualityGateError(f"Conflicting versions, supply {path} or use --download")
+        root = parse_akn_xml(_source_xml_text(raw))
+        fm = extract_frontmatter(root)
+        target = f"atti/{code}.md"
+        if (
+            fm.codice_redazionale != code
+            or not fm.urn
+            or index.get(fm.urn) != target
+            or fm.data_pubblicazione != publication
+        ):
+            raise QualityGateError(f"Direct export identity mismatch: {path}")
+        body, stats = body_to_markdown(root, RefContext(index, target))
+        if not stats.articles:
+            raise QualityGateError(f"Empty direct export: {path}")
+        digest = hashlib.sha256(body.encode()).hexdigest()
+        digests.add(digest)
+        evidence[path.name] = hashlib.sha256(raw).hexdigest()
+        if not path.exists():
+            temporary = path.with_suffix(".partial")
+            temporary.write_bytes(raw)
+            temporary.replace(path)
+    if digests == {multi_digest}:
+        return latest, {"selected": "M", "direct": evidence}
+    if digests == {current[1]}:
+        return (day, code, event, current[1], current[2], current[3]), {
+            "selected": "V",
+            "direct": evidence,
+        }
+    logger.warning("Unresolved direct export for %s, retaining the archival text", code)
+    return latest, {"selected": "M", "unresolved": True, "direct": evidence}
+
+
+def _timeline(
+    db: sqlite3.Connection, until: date, sources: Path, download: bool
+) -> tuple[list[tuple], dict]:
+    if not START <= until <= datetime.now(ROME).date():
+        raise ValueError("Invalid history cutoff")
+    current = dict(db.execute("SELECT code,body_sha256 FROM versions WHERE archive='Codici-V'"))
+    originals = dict(db.execute("SELECT code,body_sha256 FROM versions WHERE archive='Codici-O'"))
+    if (
+        not current
+        or set(current) != set(originals)
+        or set(current)
+        != {
+            row[0]
+            for row in db.execute("SELECT DISTINCT code FROM versions WHERE archive='Codici-M'")
+        }
+    ):
+        raise QualityGateError("Different act inventories across Codici archives")
+    latest_export = db.execute("SELECT max(day) FROM versions WHERE archive='Codici-V'").fetchone()[
+        0
+    ]
+    compare_current = until.isoformat() >= latest_export
+    rows = db.execute("""SELECT day, code, event, body_sha256, rowid, markdown_sha256
+                         FROM versions WHERE archive='Codici-M' ORDER BY code,day""")
+    events = []
+    report: dict = {
+        "start": START.isoformat(),
+        "until": until.isoformat(),
+        "sources": dict(db.execute("SELECT * FROM sources")),
+        "acts": {},
+        "future_versions": 0,
+        "unchanged_versions": 0,
+    }
+    for code, group in groupby(rows, key=lambda row: row[1]):
+        versions = list(group)
+        if versions[0][2] != "pubblicazione" or any(v[2] == "pubblicazione" for v in versions[1:]):
+            raise QualityGateError(f"Missing or ambiguous original: {code}")
+        active = [v for v in versions if v[0] <= until.isoformat()]
+        report["future_versions"] += len(versions) - len(active)
+        if not active:
+            continue
+        original_match = originals[code] == versions[0][3]
+        if not original_match:
+            # One archive places "Capo I" in the heading, another in the number.
+            # Accept only equivalent headings, with every other line identical.
+            original = db.execute(
+                "SELECT rowid,markdown_sha256,markdown FROM versions WHERE code=? AND archive='Codici-O'",
+                (code,),
+            ).fetchone()
+            multi = db.execute(
+                "SELECT markdown FROM versions WHERE rowid=?", (versions[0][4],)
+            ).fetchone()[0]
+
+            def headings(blob: bytes) -> str:
+                text = zlib.decompress(blob).decode().split("\n---\n", 1)[1]
+                return re.sub(r"^## - — (Capo [IVXLCDM]+) ", r"## \1 — ", text, flags=re.M)
+
+            if headings(original[2]) != headings(multi):
+                raise QualityGateError(f"Original text mismatch for {code}")
+            active[0] = (*active[0][:3], originals[code], original[0], original[1])
+        match = current[code] == active[-1][3] if compare_current else None
+        resolution: dict = {}
+        if match is False:
+            active[-1], resolution = _confirm_latest(db, sources, active[-1], until, download)
+        baseline = [v for v in active if v[0] <= START.isoformat()]
+        previous = None
+        for day, _, event, body, rowid, digest in active[max(0, len(baseline) - 1) :]:
+            if previous == body:
+                report["unchanged_versions"] += 1
+                continue
+            previous = body
+            if day <= START.isoformat():
+                day, event = START.isoformat(), "base"
+            events.append((day, code, event, rowid, digest))
+        report["acts"][code] = {
+            "versions": len(active),
+            "baseline": baseline[-1][0] if baseline else None,
+            "last": active[-1][0],
+            "original_match": original_match,
+            "original_source": "M" if original_match else "O",
+            "current_match": match,
+            "resolution": resolution,
+            "final_body_sha256": active[-1][3],
+        }
+    if not events:
+        raise QualityGateError("No act before the cutoff")
+    if compare_current and set(report["acts"]) != set(current):
+        raise QualityGateError("Missing current acts in the timeline")
+    return sorted(events), report
+
+
+def _import_commits(db: sqlite3.Connection, repo: Path, events: list[tuple]) -> None:
+    subprocess.run(["git", "init", "-q", "-b", "history", str(repo)], check=True)
+    with subprocess.Popen(
+        ["git", "fast-import", "--quiet"], cwd=repo, stdin=subprocess.PIPE
+    ) as git:
+        assert git.stdin
+        for i, (day, group) in enumerate(groupby(events, key=lambda e: e[0]), 1):
+            if i % 250 == 0:
+                logger.info("Importing commit %d (%s)", i, day)
+            changes = list(group)
+            # Noon is a convention for day precision. Midnight in Rome on
+            # 1970-01-01 precedes Unix epoch and cannot be represented in Git.
+            stamp = datetime.combine(date.fromisoformat(day), time(12), ROME)
+            title = "Codici al 1 gennaio 1970" if day == START.isoformat() else f"{day} · Codici"
+            lines = [f"{event} {code}" for _, code, event, _, _ in changes]
+            message = ("atti: " + title + "\n\n" + "\n".join(lines) + "\n").encode()
+            git.stdin.write(
+                (
+                    "commit refs/heads/history\n"
+                    f"committer Italia Corpus <history@italia-corpus.invalid> {int(stamp.timestamp())} {stamp:%z}\n"
+                    f"data {len(message)}\n"
+                ).encode()
+                + message
+                + b"\n"
+            )
+            for _, code, _, rowid, digest in changes:
+                blob = db.execute(
+                    "SELECT markdown FROM versions WHERE rowid=?", (rowid,)
+                ).fetchone()[0]
+                markdown = zlib.decompress(blob)
+                if hashlib.sha256(markdown).hexdigest() != digest:
+                    raise QualityGateError(f"Invalid cached Markdown: {code} {day}")
+                git.stdin.write(f"M 100644 inline atti/{code}.md\ndata {len(markdown)}\n".encode())
+                git.stdin.write(markdown + b"\n")
+            git.stdin.write(b"\n")
+        git.stdin.write(b"done\n")
+        git.stdin.close()
+        if git.wait():
+            raise QualityGateError("Git history import failed")
+    subprocess.run(["git", "reset", "--hard", "-q", "HEAD"], cwd=repo, check=True)
+    subprocess.run(["git", "fsck", "--strict"], cwd=repo, check=True)
+    dates = subprocess.check_output(
+        ["git", "log", "--reverse", "--format=%as"], cwd=repo, text=True
+    )
+    if dates.splitlines() != sorted({event[0] for event in events}):
+        raise QualityGateError("Unexpected Git timeline")
+    for code, digest in {e[1]: e[4] for e in events}.items():
+        if sha256_file(repo / "atti" / f"{code}.md") != digest:
+            raise QualityGateError(f"Final Git content mismatch: {code}")
+
+
+def build_history(root: Path, until: date, workers: int, *, download: bool = False) -> dict:
+    root = root.resolve()
+    destination = root / "codici"
+    if destination.exists():
+        raise FileExistsError(f"Refusing to overwrite {destination}")
+    with closing(sqlite3.connect(root / "history.sqlite")) as db:
+        index_archives(root, db, workers)
+        events, report = _timeline(db, until, root / "sources", download)
+        report["unresolved"] = [
+            code for code, act in report["acts"].items() if act["resolution"].get("unresolved")
+        ]
+        report["commits"] = len({event[0] for event in events})
+        report["changes"] = len(events)
+        with tempfile.TemporaryDirectory(dir=root) as tmp:
+            repo = Path(tmp) / "codici"
+            _import_commits(db, repo, events)
+            report["head"] = subprocess.check_output(
+                ["git", "rev-parse", "HEAD"], cwd=repo, text=True
+            ).strip()
+            (root / "report.json").write_text(
+                json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+            )
+            repo.rename(destination)
+    return report
+
+
+def history_cli(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="italia-corpus normattiva history",
+        description="Ricostruisce la storia dei Codici dal 1970 in un repository Git isolato.",
+    )
+    parser.add_argument("directory", type=Path)
+    parser.add_argument("--until", type=date.fromisoformat, default=datetime.now(ROME).date())
+    parser.add_argument("--workers", type=int, choices=range(1, 9), default=2)
+    parser.add_argument(
+        "--download",
+        action="store_true",
+        help="Scarica gli ZIP mancanti e verifica le discordanze su Normattiva.",
+    )
+    args = parser.parse_args(argv)
+    if (args.directory / "codici").exists():
+        parser.error("La directory codici esiste già. Usa una nuova directory di lavoro.")
+    if not START <= args.until <= datetime.now(ROME).date():
+        parser.error("La data deve essere compresa tra il 1 gennaio 1970 e oggi.")
+    if args.download:
+        from .normattiva_pipeline import _download
+
+        sources = args.directory / "sources"
+        sources.mkdir(parents=True, exist_ok=True)
+        for kind in ("O", "V", "M"):
+            path = sources / f"Codici-{kind}.zip"
+            if not path.exists():
+                _download({"nome": "Codici", "formato": "AKN", "formatoRichiesta": kind}, path)
+    try:
+        report = build_history(args.directory, args.until, args.workers, download=args.download)
+    except (QualityGateError, BadZipFile, subprocess.CalledProcessError) as exc:
+        parser.error(str(exc))
+    if report["unresolved"]:
+        print("Confronto non risolto per " + ", ".join(report["unresolved"]))
+    print(
+        f"{report['commits']} commit, {len(report['acts'])} atti. {args.directory / 'report.json'}"
+    )
+    return 0

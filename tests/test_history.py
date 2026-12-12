@@ -1,0 +1,142 @@
+from datetime import date
+from pathlib import Path
+import sqlite3
+import subprocess
+from zipfile import ZipFile
+
+import pytest
+
+from italia_corpus import cli
+from italia_corpus.history import build_history
+from italia_corpus.snapshot import QualityGateError
+
+CUTOFF = date(2026, 1, 1)
+
+
+def archives(root: Path) -> None:
+    sources = root / "sources"
+    sources.mkdir()
+    template = (Path(__file__).parent / "fixtures/first_version.akn").read_text()
+    with (
+        ZipFile(sources / "Codici-O.zip", "w") as original,
+        ZipFile(sources / "Codici-M.zip", "w") as history,
+        ZipFile(sources / "Codici-V.zip", "w") as current,
+    ):
+        for code, year in [("060A0001", "1960"), ("090A0002", "1990")]:
+            prefix = f"{year}-08-18_{code}_"
+            xml = template.replace("090G0294", code).replace("1990", year)
+            for archive in (history, original):
+                archive.writestr(prefix + "ORIGINALE_V0.xml", xml)
+            if year == "1960":
+                for i, day in enumerate(("1965-01-01", "1969-12-31", "1970-01-02"), 1):
+                    history.writestr(
+                        prefix + f"VIGENZA_{day}_V{i}.xml",
+                        xml.replace("Testo iniziale", f"Testo {i}"),
+                    )
+            final = xml.replace("Testo iniziale", "Ultimo testo")
+            history.writestr(prefix + "VIGENZA_2020-01-01_V4.xml", final)
+            history.writestr(prefix + "VIGENZA_2020-02-01_V5.xml", final)
+            history.writestr(prefix + "VIGENZA_2027-01-01_V6.xml", xml)
+            current.writestr(prefix + "VIGENZA_2025-01-01_V0.xml", final)
+
+
+def test_build_history(tmp_path: Path) -> None:
+    archives(tmp_path)
+    assert (
+        cli.main(["normattiva", "history", str(tmp_path), "--until", str(CUTOFF), "--workers", "1"])
+        == 0
+    )
+    repo = tmp_path / "codici"
+
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=repo, text=True).strip()
+
+    assert git("log", "--reverse", "--format=%as %cs").splitlines() == [
+        f"{day} {day}" for day in ("1970-01-01", "1970-01-02", "1990-08-18", "2020-01-01")
+    ]
+    assert git("ls-tree", "-r", "--name-only", "HEAD~3") == "atti/060A0001.md"
+    assert "Testo 2" in git("show", "HEAD~3:atti/060A0001.md")
+    assert "Testo 3" in git("show", "HEAD~2:atti/060A0001.md")
+    assert "versione_data: 1970-01-02" in git("show", "HEAD~2:atti/060A0001.md")
+    assert git("diff", "--name-only", "HEAD~1", "HEAD").splitlines() == [
+        "atti/060A0001.md",
+        "atti/090A0002.md",
+    ]
+    assert git("remote") == git("status", "--porcelain") == ""
+    with pytest.raises(FileExistsError):
+        build_history(tmp_path, CUTOFF, 1)
+
+
+def test_resume_and_reject_archive_changes(tmp_path: Path) -> None:
+    archives(tmp_path)
+    first = build_history(tmp_path, CUTOFF, 1)
+    assert first["future_versions"] == first["unchanged_versions"] == 2
+    assert all(r["current_match"] and r["original_match"] for r in first["acts"].values())
+    (tmp_path / "codici").rename(tmp_path / "previous")
+    assert first == build_history(tmp_path, CUTOFF, 1)
+    (tmp_path / "codici").rename(tmp_path / "second")
+    with ZipFile(tmp_path / "sources/Codici-M.zip", "a") as archive:
+        archive.writestr("extra.xml", "invalid")
+    with pytest.raises(QualityGateError, match="Changed archive"):
+        build_history(tmp_path, CUTOFF, 1)
+    assert not (tmp_path / "codici").exists()
+
+
+def test_reject_corrupt_render(tmp_path: Path) -> None:
+    archives(tmp_path)
+    build_history(tmp_path, CUTOFF, 1)
+    (tmp_path / "codici").rename(tmp_path / "previous")
+    with sqlite3.connect(tmp_path / "history.sqlite") as db:
+        db.execute("UPDATE versions SET markdown_sha256='wrong' WHERE day='1970-01-02'")
+    with pytest.raises(QualityGateError, match="Invalid cached Markdown"):
+        build_history(tmp_path, CUTOFF, 1)
+    assert not (tmp_path / "codici").exists()
+
+
+def test_past_cutoff_excludes_unpublished_acts(tmp_path: Path) -> None:
+    archives(tmp_path)
+    report = build_history(tmp_path, date(1970, 1, 1), 1)
+    assert report["commits"] == 1
+    assert list(report["acts"]) == ["060A0001"]
+    assert report["acts"]["060A0001"]["current_match"] is None
+
+
+@pytest.mark.parametrize(
+    "answer,selected", [("Ultimo testo", "V"), ("Differente", "M"), ("Terzo", "M")]
+)
+def test_direct_export_resolves_only_matching_text(
+    tmp_path: Path, answer: str, selected: str
+) -> None:
+    archives(tmp_path)
+    path = tmp_path / "sources/Codici-M.zip"
+    with ZipFile(path) as old:
+        rows = [(name, old.read(name)) for name in old.namelist()]
+    with ZipFile(path, "w") as new:
+        for name, xml in rows:
+            if "090A0002_VIGENZA_2020-02-01" in name:
+                direct = xml.replace(b"Ultimo testo", answer.encode())
+                for day in ("2020-02-01", str(CUTOFF)):
+                    (tmp_path / f"sources/090A0002-{day}.xml").write_bytes(direct)
+                xml = xml.replace(b"Ultimo testo", b"Differente")
+            new.writestr(name, xml)
+    result = build_history(tmp_path, CUTOFF, 1)
+    assert result["acts"]["090A0002"]["resolution"]["selected"] == selected
+    assert result["unresolved"] == (["090A0002"] if answer == "Terzo" else [])
+    expected = "Ultimo testo" if selected == "V" else "Differente"
+    assert expected in (tmp_path / "codici/atti/090A0002.md").read_text()
+
+
+def test_module_history_uses_the_local_command(monkeypatch, tmp_path: Path) -> None:
+    from italia_corpus import __main__
+
+    def forbid_publish(*args, **kwargs):
+        pytest.fail("history must not publish a snapshot")
+
+    monkeypatch.setattr(__main__, "publish_normattiva_snapshot", forbid_publish)
+    archives(tmp_path)
+    with pytest.raises(SystemExit) as result:
+        __main__.main(
+            ["normattiva", "history", str(tmp_path), "--until", str(CUTOFF), "--workers", "1"]
+        )
+    assert result.value.code == 0
+    assert (tmp_path / "codici/.git").is_dir()

@@ -11,12 +11,12 @@ upstream_collections_are_cached = None
 
 def main(argv: list[str] | None = None) -> None:
     args_in = sys.argv[1:] if argv is None else list(argv)
-    if args_in and args_in[0] == "normattiva":
+    if args_in and args_in[0] == "normattiva" and args_in[1:2] != ["history"]:
         args_in = args_in[1:]
     elif args_in and args_in[0] in {
         "get", "search", "verify", "download", "prepare", "gazzetta", "gazzetta-sync",
         "gazzetta-act", "embed", "retrieve", "benchmark", "benchmark-sample", "compare",
-        "eurlex", "publish-hf",
+        "eurlex", "publish-hf", "normattiva",
     }:
         from .cli import main as cli_main
         raise SystemExit(cli_main(args_in))
@@ -29,6 +29,7 @@ def main(argv: list[str] | None = None) -> None:
 
 
 def configure_normattiva(parser: argparse.ArgumentParser) -> None:
+    parser.epilog = "Per la cronologia dei Codici usa italia-corpus normattiva history --help."
     parser.set_defaults(handler=run_normattiva, normattiva_parser=parser)
     parser.add_argument(
         "--dry-run",

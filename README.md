@@ -30,6 +30,40 @@ gli indici dello snapshot precedente. La prima importazione stabilisce la base.
 La procedura non riscrive i commit esistenti. Con `--dry-run --baseline` puoi leggere
 gli eventi ricostruiti in `history.json` nella directory di lavoro, se presenti.
 
+### Pilota sui Codici dal 1970
+
+Per ricostruire la collezione **Codici** in una nuova directory locale:
+
+```bash
+italia-corpus normattiva history ../history-1970 --download --workers 3
+```
+
+La directory contiene gli ZIP originali, vigenti e multivigenti in `sources/`,
+le versioni con i rispettivi hash in `history.sqlite`, il rapporto `report.json`
+e il repository Git `codici/` sul ramo `history`, senza remoti. Per riprendere
+un'importazione interrotta ripeti il comando. Un archivio già indicizzato deve
+mantenere lo stesso SHA-256. Il comando rifiuta di sovrascrivere il repository.
+
+Il primo commit contiene l'ultima versione disponibile per ogni codice al
+1° gennaio 1970. I testi precedenti restano negli ZIP e nel database.
+Le pubblicazioni successive usano la data dell'originale. Le altre modifiche
+seguono la data `VIGENZA` del membro multivigente, che può cambiare anche
+quando la data del decreto che approva un codice rimane invariata.
+Il pilota raggruppa i cambiamenti di testo per giorno e usa le 12:00 di Roma
+come ora convenzionale. La mezzanotte italiana del 1° gennaio 1970 precede
+l'epoca Unix. Con `--until YYYY-MM-DD` puoi anticipare la data finale.
+
+Il controllo confronta il corpo Markdown con le edizioni originali e vigenti.
+Se la data finale precede l'esportazione vigente, `current_match` resta nullo.
+Per le discordanze con il vigente, `--download` richiede il testo a Normattiva
+sia al giorno della versione sia alla data finale. Senza questa opzione servono
+le copie locali. Se le due risposte confermano lo stesso archivio, il rapporto
+indica quale testo è stato scelto. Altrimenti il pilota conserva il multivigente
+e segnala il codice in `unresolved`. Le annotazioni editoriali delle fonti possono
+essere posteriori alla data della versione. La cronologia riguarda i soli atti
+presenti nella collezione scaricata. Non certifica la copertura di tutta la
+legislazione in vigore nel 1970.
+
 ## Garanzie
 
 Ogni esecuzione completa tutte le collezioni prima di modificare il repository:

@@ -469,7 +469,12 @@ def _compare(args):
 
 def main(argv: list[str] | None = None) -> int:
     try:
-        args = build_parser().parse_args(argv)
+        arguments = sys.argv[1:] if argv is None else argv
+        if arguments[:2] == ["normattiva", "history"]:
+            from .history import history_cli
+
+            return history_cli(arguments[2:])
+        args = build_parser().parse_args(arguments)
         return args.handler(args)
     except (OSError, sqlite3.Error, json.JSONDecodeError, ValueError, ImportError) as exc:
         print(exc, file=sys.stderr)
