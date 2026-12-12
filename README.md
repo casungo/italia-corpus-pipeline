@@ -42,8 +42,11 @@ Il runner controlla numero di atti, ETag e lunghezza per ogni formato.
 Se manca un'impronta affidabile ripete il download. Le nuove edizioni
 aggiornano solo gli archivi cambiati. Anche senza nuovi ZIP il controllo
 riprende le versioni che nel frattempo hanno raggiunto la data prevista.
-Ogni ciclo considera tutti gli eventi intermedi, deduplica per URN e
-confronta i corpi Markdown. Due testi incompatibili per lo stesso atto e
+Ogni ciclo considera tutti gli eventi intermedi, identifica gli atti con la
+coppia URN e codice redazionale e confronta i corpi Markdown. Due atti con la
+stessa URN e codici diversi conservano cronologie separate. Al primo avvio la
+migrazione di `history.sqlite` conserva le versioni già indicizzate e ricrea
+i piani di sincronizzazione. Due testi incompatibili per lo stesso atto e
 giorno, una perdita di copertura o una correzione retroattiva non verificata
 fermano l'intero aggiornamento. Il ramo resta sull'ultimo commit verificato.
 

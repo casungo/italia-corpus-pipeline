@@ -307,23 +307,30 @@ def test_urn_collision_keeps_both_decrees_and_published_paths(tmp_path):
     git(tmp_path, "fsck", "--strict")
 
 
-def test_migration_preserves_rowids_and_rejects_duplicate_urn(tmp_path):
+@pytest.mark.parametrize("old_key", ["code", "urn"])
+def test_migration_preserves_rowids_and_rejects_duplicate_act(tmp_path, old_key):
     import sqlite3
     from italia_corpus.history import _schema
 
     with sqlite3.connect(tmp_path / "old.sqlite") as db:
-        db.execute("""CREATE TABLE versions (
+        db.execute(f"""CREATE TABLE versions (
             archive TEXT, member TEXT, code TEXT, urn TEXT, day TEXT, event TEXT, articles INTEGER,
             source_sha256 TEXT, body_sha256 TEXT, markdown_sha256 TEXT, markdown BLOB,
-            PRIMARY KEY (archive,member), UNIQUE (archive,code,day,event))""")
+            PRIMARY KEY (archive,member), UNIQUE (archive,{old_key},day,event))""")
         db.execute("""INSERT INTO versions(rowid,archive,member,code,urn,day,event,markdown)
                       VALUES(42,'M','old','094G0047','urn:a','1994-07-16','versione',x'AB')""")
+        db.execute("CREATE TABLE plans (name TEXT PRIMARY KEY, plan TEXT)")
+        db.execute("INSERT INTO plans VALUES ('old','obsolete')")
         _schema(db)
+        assert not db.execute("SELECT * FROM plans").fetchall()
+        db.execute("INSERT INTO plans VALUES ('new','valid')")
         _schema(db)
+        assert db.execute("SELECT * FROM plans").fetchall() == [("new", "valid")]
         assert db.execute("SELECT rowid,markdown FROM versions").fetchone() == (42, b"\xab")
         sql = """INSERT INTO versions(archive,member,code,urn,day,event)
                  VALUES('M',?,'094G0047',?,'1994-07-16','versione')"""
         db.execute(sql, ("new", "urn:b"))
+        db.execute(sql.replace("094G0047", "094G0048"), ("other", "urn:a"))
         with pytest.raises(sqlite3.IntegrityError):
             db.execute(sql, ("another", "urn:a"))
 
@@ -392,3 +399,75 @@ def test_render_accepts_articleless_nonempty_act_and_rejects_empty_body(tmp_path
 
     with pytest.raises(QualityGateError, match="Empty historical text"):
         _render((archive_path, member_empty, None))
+
+
+def test_shared_urn_has_separate_git_events_and_snapshot_revisions(tmp_path):
+    from pathlib import Path
+    from italia_corpus.converter import ConversionReport, discover_candidate
+    from italia_corpus.history import _identities, _identities_urn_index
+    from italia_corpus.law_history import snapshot_revisions
+
+    files = inputs(tmp_path)
+    (tmp_path / "sources").mkdir()
+    template = (Path(__file__).parent / "fixtures/first_version.akn").read_text()
+    codes = ("061U0408", "061U9206", "061U9207")
+    for code in codes:
+        prefix = f"1990-08-18_{code}_"
+        xml = template.replace("090G0294", code).replace("Testo iniziale", f"Originale {code}")
+        final = xml.replace("Originale", "Modificato")
+        for kind, path in files["Codici"].items():
+            with ZipFile(path, "a") as archive:
+                if kind in "OM":
+                    archive.writestr(prefix + "ORIGINALE_V0.xml", xml)
+                if kind in "MV":
+                    archive.writestr(prefix + "VIGENZA_2011-02-10_V1.xml", final)
+        result = sync.sync_history(tmp_path, CUTOFF, archives=files)
+        assert result["added"] == 2
+    assert result["acts"] == 3 and result["changes"] == 6
+    assert sync.sync_history(tmp_path, CUTOFF, archives=files)["added"] == 0
+    current = files["Codici"]["V"]
+    assert not _identities_urn_index(_identities(current))
+    snapshot = tmp_path / "snapshot"
+    (snapshot / "atti").mkdir(parents=True)
+    candidates = []
+    with ZipFile(current) as archive:
+        for name in archive.namelist():
+            candidate = discover_candidate(
+                "Codici", "V", name, archive.read(name), ConversionReport()
+            )
+            assert candidate
+            candidates.append(candidate)
+            path = candidate.repo_path
+            (snapshot / path).write_text(git(tmp_path, "show", "HEAD:" + path))
+    revisions = snapshot_revisions(
+        candidates, {}, tmp_path / "baseline", snapshot,
+        {"coverage_date": "1970-01-01", "files": {"old": "old"}},
+        {"coverage_date": str(CUTOFF), "files": {c.repo_path: "new" for c in candidates}},
+        lambda *_: pytest.fail("unexpected fetch"), history_root=tmp_path,
+    )
+    for code in codes:
+        texts = [r.markdown for r in revisions if r.path == f"atti/{code}.md"]
+        assert len(texts) == 2
+        assert f"Originale {code}" in texts[0] and f"Modificato {code}" in texts[1]
+    git(tmp_path, "fsck", "--strict")
+
+
+def test_shared_urn_cannot_hide_missing_editorial_code(tmp_path):
+    from pathlib import Path
+
+    name = "Regi decreti"
+    files = {kind: tmp_path / f"{sync._key(name)}-{kind}.zip" for kind in "MV"}
+    xml = (Path(__file__).parent / "fixtures/first_version.akn").read_text()
+    with ZipFile(files["M"], "w") as archive:
+        for code in ("061U9206", "061U9207"):
+            archive.writestr(
+                f"1990-08-18_{code}_ORIGINALE_V0.xml", xml.replace("090G0294", code)
+            )
+    with ZipFile(files["V"], "w") as archive:
+        archive.writestr(
+            "1990-08-18_061U9206_VIGENZA_2011-02-10_V1.xml",
+            xml.replace("090G0294", "061U9206"),
+        )
+    with pytest.raises(QualityGateError, match="Different act inventories"):
+        sync.sync_history(tmp_path, CUTOFF, archives={name: files})
+    assert not (tmp_path / "state.json").exists()

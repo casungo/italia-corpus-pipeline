@@ -20,6 +20,8 @@ from .converter import SnapshotDeadlineReached, worker_mp_context
 from .git_ops import git
 from .history import (
     START,
+    ActKey,
+    Stems,
     _identities,
     _index_members,
     _schema,
@@ -193,32 +195,30 @@ def _plan(
     direct: Path,
     download: bool,
     fingerprints: dict,
-    assigned: dict[str, str],
+    assigned: Stems,
 ) -> tuple[list[tuple], dict]:
     report: dict = {"until": str(until), "collections": {}, "unresolved": [], "future_versions": 0}
     deadlines: list[str] = []
-    owners = {stem: urn for urn, stem in assigned.items()}
-    paths: dict[str, str] = {}
-    changes: dict[tuple[str, str], tuple] = {}
+    owners = {stem: identity for identity, stem in assigned.items()}
+    changes: dict[tuple[ActKey, str], tuple] = {}
     for name in sorted(archives, key=lambda n: (n != "Codici", n)):
         key = _key(name)
         formats = "".join(sorted(archives[name]))
-        codes: dict[str, str] = {}
+        acts: set[ActKey] = set()
         for kind in formats:
             archive = f"{key}-{kind}"
-            rows = db.execute("SELECT DISTINCT code,urn FROM versions WHERE archive=?", (archive,))
+            rows = db.execute("SELECT DISTINCT urn,code FROM versions WHERE archive=?", (archive,))
             members = list(rows)
             count = fingerprints.get(archive, {}).get("numero_atti", 0)
             if count and (kind != "M" or formats == "M") and len(members) < count:
                 raise QualityGateError(
                     f"{name}-{kind}: expected {count} acts, found {len(members)}"
                 )
-            for code, urn in members:
-                codes[urn] = code
-                if paths.setdefault(urn, code) != code:
-                    raise QualityGateError(f"Ambiguous URN or editorial code: {name} {code}")
-        stems = _stems(codes)
-        identities = {stem: urn for urn, stem in stems.items()}
+            acts.update(members)
+        stems = _stems(acts)
+        identities = {stem: identity for identity, stem in stems.items()}
+        if len(identities) != len(stems):
+            raise QualityGateError(f"Conflicting historical paths: {name}")
         if formats == "V":
             report["unresolved"].append(f"{name}: V alone cannot date a version")
             continue
@@ -280,24 +280,23 @@ def _plan(
             if act["resolution"].get("unresolved"):
                 report["unresolved"].append(f"{name}/{code}")
         for day, code, event, rowid, digest in events:
-            urn = identities[code]
-            if urn not in assigned:
-                if owners.setdefault(code, urn) != urn:
-                    code = paths[urn] + "-" + hashlib.sha256(urn.encode()).hexdigest()[:12]
-                    if owners.setdefault(code, urn) != urn:
+            identity = identities[code]
+            urn, editorial_code = identity
+            if identity not in assigned:
+                if owners.setdefault(code, identity) != identity:
+                    code = editorial_code + "-" + hashlib.sha256(urn.encode()).hexdigest()[:12]
+                    if owners.setdefault(code, identity) != identity:
                         raise QualityGateError(f"Conflicting historical path: {code}")
-                assigned[urn] = code
-            code = assigned[urn]
-            if code.split("-")[0] != paths[urn]:
-                raise QualityGateError(f"Editorial code changed for {urn}")
+                assigned[identity] = code
+            code = assigned[identity]
             item = (day, code, event, rowid, digest, urn)
-            old = changes.setdefault((urn, day[:10]), item)
+            old = changes.setdefault((identity, day[:10]), item)
             if old != item and _text(db, old[3]) != _text(db, rowid):
                 raise QualityGateError(f"Conflicting collections for {urn} on {day}")
             if len(day) > 10 and len(old[0]) > 10 and day != old[0]:
                 raise QualityGateError(f"Conflicting source timestamps for {urn} on {day}")
             if len(day) > 10 and len(old[0]) == 10:
-                changes[urn, day[:10]] = item
+                changes[identity, day[:10]] = item
     report["next_due"] = min(deadlines, default=None)
     if report["unresolved"]:
         raise QualityGateError(f"Unresolved Normattiva history: {report['unresolved']}")
@@ -473,12 +472,11 @@ def _sync(
                     ).hexdigest()
                     direct = direct / edition
                 state = root / "state.json"
-                assigned = {}
+                assigned: Stems = {}
                 if state.exists():
-                    assigned = {
-                        record[0]: key.split("/", 1)[0]
-                        for key, record in json.loads(state.read_text())["events"].items()
-                    }
+                    for key, record in json.loads(state.read_text())["events"].items():
+                        stem = key.split("/", 1)[0]
+                        assigned[record[0], stem.split("-", 1)[0]] = stem
                 events, report = _plan(
                     db, archives, until, direct, download, fingerprints, assigned
                 )

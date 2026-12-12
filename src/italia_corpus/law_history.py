@@ -205,7 +205,7 @@ def _verified_revisions(
     db: sqlite3.Connection,
     events: list[tuple[str, str, str]],
     path: str,
-    urn: str,
+    identity: tuple[str, str],
     before_body: str | None,
     after_body: str,
     until: date,
@@ -219,7 +219,8 @@ def _verified_revisions(
         if when.date() > until:
             raise QualityGateError(f"{path}: history is newer than snapshot")
         row = db.execute(
-            "SELECT markdown FROM versions WHERE markdown_sha256=? AND urn=?", (digest, urn)
+            "SELECT markdown FROM versions WHERE markdown_sha256=? AND urn=? AND code=?",
+            (digest, *identity),
         ).fetchone()
         if not row:
             raise QualityGateError(f"{path}: missing verified version on {day}")
@@ -232,7 +233,7 @@ def _verified_revisions(
             raise QualityGateError(f"{path}: snapshot differs from verified history")
         if before_body is not None and body == before_body:
             break
-        revisions.append(ActRevision(when, event, path, urn, markdown, len(day) == 10))
+        revisions.append(ActRevision(when, event, path, identity[0], markdown, len(day) == 10))
     else:
         if before_body is not None or not revisions:
             raise QualityGateError(f"{path}: cannot connect snapshot to verified history")
@@ -262,15 +263,19 @@ def snapshot_revisions(
             continue
         changed.append(candidate)
     revisions = []
-    verified: dict[str, list[tuple[str, str, str]]] = {}
+    verified: dict[tuple[str, str], list[tuple[str, str, str]]] = {}
     index = {}
     if history_root:
-        verified = {c.metadata.urn or "": [] for c in changed if c.metadata.fonte == "Normattiva"}
+        verified = {
+            (c.metadata.urn or "", c.metadata.codice_redazionale or ""): []
+            for c in changed if c.metadata.fonte == "Normattiva"
+        }
         state = json.loads((history_root / "state.json").read_text())
         for key, (urn, _, digest) in state["events"].items():
-            _, day, event = key.split("/", 2)
-            if urn in verified:
-                verified[urn].append((day, event, digest))
+            stem, day, event = key.split("/", 2)
+            identity = (urn, stem.split("-", 1)[0])
+            if identity in verified:
+                verified[identity].append((day, event, digest))
         del state
     else:
         index = {c.metadata.urn or "": c.repo_path for c in canonical}
@@ -294,13 +299,13 @@ def snapshot_revisions(
                     db.execute(
                         "CREATE INDEX IF NOT EXISTS by_markdown ON versions(markdown_sha256)"
                     )
-                urn = candidate.metadata.urn or ""
+                identity = (candidate.metadata.urn or "", candidate.metadata.codice_redazionale or "")
                 revisions.extend(
                     _verified_revisions(
                         db,
-                        verified[urn],
+                        verified[identity],
                         path,
-                        urn,
+                        identity,
                         before_body if before else None,
                         after_body,
                         until,
