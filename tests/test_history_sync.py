@@ -361,3 +361,34 @@ def test_history_render_recovers_truncated_1mib_xml_from_recovery_cache(tmp_path
     row = _render((archive_path, member, None, recovery_dir))
     assert row[2] == "090G0294"
     assert row[3] == "urn:nir:stato:legge:1990-08-07;241"
+
+
+def test_render_accepts_articleless_nonempty_act_and_rejects_empty_body(tmp_path) -> None:
+    import zlib
+    from pathlib import Path
+
+    from italia_corpus.history import _render
+    from italia_corpus.snapshot import QualityGateError
+
+    template = (Path(__file__).parent / "fixtures/first_version.akn").read_text(encoding="utf-8")
+    body_start = template.index("<body>")
+    body_end = template.index("</body>") + len("</body>")
+    articleless = (
+        template[:body_start]
+        + "<body><p>Tariffa in formato grafico</p></body>"
+        + template[body_end:]
+    )
+    empty = template[:body_start] + "<body></body>" + template[body_end:]
+    member_ok = "1990-08-18_090G0294_ORIGINALE_V0.xml"
+    member_empty = "1990-08-18_090G0294_ORIGINALE_V1.xml"
+    archive_path = tmp_path / "test-O.zip"
+    with ZipFile(archive_path, "w") as zf:
+        zf.writestr(member_ok, articleless)
+        zf.writestr(member_empty, empty)
+
+    row = _render((archive_path, member_ok, None))
+    assert row[6] == 0
+    assert "Tariffa in formato grafico" in zlib.decompress(row[10]).decode("utf-8")
+
+    with pytest.raises(QualityGateError, match="Empty historical text"):
+        _render((archive_path, member_empty, None))

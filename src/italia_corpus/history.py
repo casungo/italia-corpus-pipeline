@@ -159,7 +159,7 @@ def _render(
         index = {fm.urn: f"atti/{code}.md"}
         _add_date_number_aliases(index)
     body, stats = body_to_markdown(root, RefContext(index, index[fm.urn]))
-    if not stats.articles or not body.strip():
+    if not body.strip():
         raise QualityGateError(f"Empty historical text: {name}")
     # M names date the entire text, including attachments. The expression date
     # of the enacting decree alone can remain unchanged for decades.
@@ -348,7 +348,7 @@ def _confirm_latest(
         ):
             raise QualityGateError(f"Direct export identity mismatch: {path}")
         body, stats = body_to_markdown(root, RefContext(index, target))
-        if not stats.articles:
+        if not body.strip():
             raise QualityGateError(f"Empty direct export: {path}")
         if not path.exists():
             temporary = path.with_suffix(".partial")
