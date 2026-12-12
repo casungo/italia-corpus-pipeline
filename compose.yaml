@@ -1,13 +1,20 @@
 services:
   normattiva:
+    extends:
+      file: compose.publish.yaml
+      service: ${PUBLISH_TARGET:-local}
     build: .
     init: true
     restart: unless-stopped
     # i full run sono CPU-bound (discovery + rendering): il tappo lascia responsivo il resto
     cpus: 2.5
-    env_file: ${ITALIA_CORPUS_ENV_FILE:-.env}
+    env_file:
+      - path: ${ITALIA_CORPUS_ENV_FILE:-.env}
+        required: false
+    environment:
+      NORMATTIVA_HISTORY: ${NORMATTIVA_HISTORY:-1}
     volumes:
-      - ${NORMATTIVA_DATA_DIR:-${ITALIA_CORPUS_DATA_DIR:-./data}}:/data
+      - ${NORMATTIVA_DATA_DIR:-${ITALIA_CORPUS_DATA_DIR:-normattiva-data}}:/data
     # /data/work non contiene solo uno spool effimero: ci finiscono snapshot renderizzato,
     # artifact e l'archivio della collezione in corso. Misurato su uno smoke run: ~2 GB per
     # 11k atti; un run completo scala oltre i 10 GB, più della RAM di un host tipico.
@@ -22,9 +29,6 @@ services:
       timeout: 10s
       start_period: 5m
       retries: 1
-    secrets:
-      - github_token
-      # - hf_token
 
   gazzetta:
     build: .
@@ -91,3 +95,6 @@ secrets:
     file: ${GITHUB_TOKEN_SECRET_FILE:-./github_token}
   # hf_token:
   #   file: ${HF_TOKEN_SECRET_FILE:-./hf_token}
+
+volumes:
+  normattiva-data:

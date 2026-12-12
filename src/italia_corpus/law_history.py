@@ -3,6 +3,11 @@
 from __future__ import annotations
 
 import re
+import sqlite3
+import json
+import zlib
+import hashlib
+from contextlib import closing
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
@@ -196,6 +201,45 @@ def act_revisions(
     return list(reversed(revisions))
 
 
+def _verified_revisions(
+    root: Path,
+    events: list[tuple[str, str, str]],
+    path: str,
+    urn: str,
+    before: str,
+    after: str,
+    until: date,
+) -> list[ActRevision]:
+    """Use only the suffix after the previous snapshot's verified text."""
+    from .history import event_time
+
+    revisions: list[ActRevision] = []
+    with closing(sqlite3.connect(root / "history.sqlite")) as db:
+        db.execute("CREATE INDEX IF NOT EXISTS by_markdown ON versions(markdown_sha256)")
+        for day, event, digest in sorted(events, key=lambda e: event_time(e[0]), reverse=True):
+            when = event_time(day)
+            if when.date() > until:
+                raise QualityGateError(f"{path}: history is newer than snapshot")
+            row = db.execute(
+                "SELECT markdown FROM versions WHERE markdown_sha256=? AND urn=?", (digest, urn)
+            ).fetchone()
+            if not row:
+                raise QualityGateError(f"{path}: missing verified version on {day}")
+            raw = zlib.decompress(row[0])
+            if hashlib.sha256(raw).hexdigest() != digest:
+                raise QualityGateError(f"{path}: corrupted verified version on {day}")
+            markdown = raw.decode()
+            if not revisions and _body(markdown) != _body(after):
+                raise QualityGateError(f"{path}: snapshot differs from verified history")
+            if before and _body(markdown) == _body(before):
+                break
+            revisions.append(ActRevision(when, event, path, urn, markdown, len(day) == 10))
+        else:
+            if before or not revisions:
+                raise QualityGateError(f"{path}: cannot connect snapshot to verified history")
+    return list(reversed(revisions))
+
+
 def snapshot_revisions(
     canonical: list[Candidate],
     carried: dict[str, str],
@@ -204,6 +248,8 @@ def snapshot_revisions(
     previous: dict | None,
     manifest: dict,
     fetch: Callable[[str, str], bytes],
+    *,
+    history_root: Path | None = None,
 ) -> list[ActRevision]:
     if not previous or not previous.get("coverage_date") or not previous.get("files"):
         return []
@@ -212,6 +258,12 @@ def snapshot_revisions(
     index = {c.metadata.urn or "": c.repo_path for c in canonical}
     index.update(carried)
     revisions = []
+    verified: dict[str, list[tuple[str, str, str]]] = {}
+    if history_root:
+        state = json.loads((history_root / "state.json").read_text())
+        for key, (urn, _, digest) in state["events"].items():
+            _, day, event = key.split("/", 2)
+            verified.setdefault(urn, []).append((day, event, digest))
     preserved = set(carried.values())
     for candidate in canonical:
         path = candidate.repo_path
@@ -220,7 +272,22 @@ def snapshot_revisions(
         old = baseline / path
         before = old.read_text(encoding="utf-8") if old.exists() else ""
         after = (snapshot / path).read_text(encoding="utf-8")
-        revisions.extend(act_revisions(candidate, before, after, since, until, index, fetch))
+        if history_root and candidate.metadata.fonte == "Normattiva":
+            if _body(before) != _body(after):
+                urn = candidate.metadata.urn or ""
+                revisions.extend(
+                    _verified_revisions(
+                        history_root,
+                        verified.get(urn, []),
+                        path,
+                        urn,
+                        before,
+                        after,
+                        until,
+                    )
+                )
+        else:
+            revisions.extend(act_revisions(candidate, before, after, since, until, index, fetch))
     # Only originals that the pipeline already includes in Git belong in this history.
     for path in manifest.get("gazzetta", {}).get("files", []):
         relative = Path(path)

@@ -1,0 +1,238 @@
+from datetime import date
+import json
+import subprocess
+from zipfile import ZipFile
+
+import pytest
+
+from italia_corpus import history_sync as sync
+from italia_corpus.snapshot import QualityGateError
+from test_history import archives, CUTOFF
+
+
+def inputs(root):
+    return {"Codici": {k: root / f"sources/Codici-{k}.zip" for k in "MOV"}}
+
+
+def git(root, *args):
+    return subprocess.check_output(["git", *args], cwd=root / "history.git", text=True).strip()
+
+
+def rewrite(path, change):
+    with ZipFile(path) as old:
+        rows = [(name, old.read(name)) for name in old.namelist()]
+    with ZipFile(path, "w") as new:
+        for name, xml in rows:
+            new.writestr(name, change(name, xml))
+
+
+def test_bootstrap_pause_resume_and_retry(tmp_path, monkeypatch):
+    archives(tmp_path)
+    files = inputs(tmp_path)
+    first = sync.sync_history(tmp_path, date(1970, 1, 1), archives=files)
+    assert first["changes"] == first["acts"] == 1
+    assert "Testo 2" in git(tmp_path, "show", "HEAD:atti/060A0001.md")
+    monkeypatch.setattr(sync, "_index_members", lambda *_: pytest.fail("unchanged archive"))
+    plan = sync.sync_history(tmp_path, CUTOFF, archives=files, dry_run=True)
+    assert plan["added"] == 4 and git(tmp_path, "rev-parse", "HEAD") == first["head"]
+    original = sync.git
+
+    def interrupt(args, *a, **kw):
+        if args[:2] == ["update-ref", sync.REF]:
+            raise InterruptedError
+        return original(args, *a, **kw)
+
+    monkeypatch.setattr(sync, "git", interrupt)
+    with pytest.raises(InterruptedError):
+        sync.sync_history(tmp_path, CUTOFF, archives=files)
+    assert git(tmp_path, "rev-parse", "HEAD") == first["head"]
+    monkeypatch.setattr(sync, "git", original)
+    result = sync.sync_history(tmp_path, CUTOFF, archives=files)
+    assert result["added"] == 4 and result["future_versions"] == 2
+    assert git(tmp_path, "log", "--reverse", "--format=%as").splitlines() == [
+        "1970-01-01",
+        "1970-01-02",
+        "1990-08-18",
+        "2020-01-01",
+    ]
+    assert git(tmp_path, "rev-parse", "HEAD~3") == first["head"]
+    assert sync.sync_history(tmp_path, CUTOFF, archives=files)["added"] == 0
+    git(tmp_path, "fsck", "--strict")
+
+
+def test_changed_archive_conflict_preserves_head(tmp_path, monkeypatch):
+    archives(tmp_path)
+    files = inputs(tmp_path)
+    first = sync.sync_history(tmp_path, CUTOFF, archives=files)
+    rendered = []
+    original = sync._index_members
+
+    def track(db, pool, path, identities):
+        rendered.append(path.stem)
+        original(db, pool, path, identities)
+
+    monkeypatch.setattr(sync, "_index_members", track)
+    rewrite(files["Codici"]["M"], lambda name, xml: xml.replace(b"Testo 3", b"Correzione"))
+    with pytest.raises(QualityGateError, match="Previously verified"):
+        sync.sync_history(tmp_path, CUTOFF, archives=files)
+    assert rendered == ["Codici-M"]
+    assert git(tmp_path, "rev-parse", "HEAD") == first["head"]
+    assert "1970-01-02" in json.loads((tmp_path / "failure.json").read_text())["reason"]
+
+
+def test_original_only_and_time(tmp_path):
+    archives(tmp_path)
+    path = inputs(tmp_path)["Codici"]["O"]
+    rewrite(path, lambda _, xml: xml.replace(b'1990-08-18"', b'1990-08-18T08:13:11Z"'))
+    result = sync.sync_history(tmp_path, CUTOFF, archives={"Codici": {"O": path}})
+    assert result["changes"] == 1
+    assert result["collections"]["Codici"]["excluded_baseline"] == ["060A0001"]
+    assert git(tmp_path, "log", "-1", "--format=%aI") == "1990-08-18T10:13:11+02:00"
+    assert "pubblicazione" in git(tmp_path, "log", "-1", "--format=%B")
+
+
+def test_discovery_incremental(tmp_path, monkeypatch):
+    archives(tmp_path)
+    rows = [{"nomeCollezione": "Codici", "formatoCollezione": k} for k in "MOV"]
+    monkeypatch.setattr(sync, "fetch_predefined_collections", lambda: rows)
+    downloaded = []
+
+    def probe(row, session):
+        kind = row["formatoCollezione"]
+        return {
+            "etag": row.get("etag", kind),
+            "length": inputs(tmp_path)["Codici"][kind].stat().st_size,
+        }
+
+    def download(params, path, cache):
+        downloaded.append(params["formatoRichiesta"])
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes((tmp_path / "sources" / path.name).read_bytes())
+
+    monkeypatch.setattr(sync, "_collection_fingerprint", probe)
+    monkeypatch.setattr(sync, "_download", download)
+    sync.sync_history(tmp_path, CUTOFF)
+    assert sorted(downloaded) == list("MOV")
+    downloaded.clear()
+    rows[0]["dataCreazione"] = "tomorrow"
+    sync.sync_history(tmp_path, CUTOFF)
+    assert downloaded == []
+    rows[0]["etag"] = "changed"
+    sync.sync_history(tmp_path, CUTOFF)
+    assert downloaded == ["M"]
+
+
+def test_snapshot_replays_intermediate_versions_and_rejects_undated_change(tmp_path):
+    from italia_corpus.law_history import _verified_revisions
+
+    archives(tmp_path)
+    sync.sync_history(tmp_path, CUTOFF, archives=inputs(tmp_path))
+    state = json.loads((tmp_path / "state.json").read_text())
+    events = []
+    for key, (urn, _, digest) in state["events"].items():
+        code, day, event = key.split("/")
+        if code == "060A0001":
+            events.append((day, event, digest))
+            identity = urn
+    path = "atti/060A0001.md"
+    before = git(tmp_path, "show", "HEAD~3:" + path)
+    after = git(tmp_path, "show", "HEAD:" + path)
+    revisions = _verified_revisions(tmp_path, events, path, identity, before, after, CUTOFF)
+    assert [r.stamp for r in revisions] == ["1970-01-02", "2020-01-01"]
+    assert "Testo 3" in revisions[0].markdown
+    with pytest.raises(QualityGateError, match="differs"):
+        _verified_revisions(tmp_path, events, path, identity, before, after + "???", CUTOFF)
+
+
+def test_overlapping_collections_and_identity_conflict(tmp_path):
+    archives(tmp_path)
+    files = inputs(tmp_path)
+    other = tmp_path / (sync._key("Leggi") + "-O.zip")
+    other.write_bytes(files["Codici"]["O"].read_bytes())
+    files["Leggi"] = {"O": other}
+    first = sync.sync_history(tmp_path, CUTOFF, archives=files)
+    assert first["changes"] == 5 and first["acts"] == 2
+    rewrite(other, lambda _, xml: xml.replace(b"Testo iniziale", b"Incompatibile"))
+    with pytest.raises(QualityGateError, match="Conflicting collections"):
+        sync.sync_history(tmp_path, CUTOFF, archives=files)
+    assert git(tmp_path, "rev-parse", "HEAD") == first["head"]
+    with pytest.raises(QualityGateError, match="disappeared"):
+        sync.sync_history(tmp_path, CUTOFF, archives=inputs(tmp_path))
+
+
+def test_unresolved_current_never_advances_history(tmp_path):
+    archives(tmp_path)
+    files = inputs(tmp_path)
+    first = sync.sync_history(tmp_path, CUTOFF, archives=files)
+    with ZipFile(files["Codici"]["V"]) as archive:
+        raw = archive.read(next(n for n in archive.namelist() if "090A0002" in n))
+    for day in ("2020-02-01", str(CUTOFF)):
+        (tmp_path / f"sources/090A0002-{day}.xml").write_bytes(raw.replace(b"Ultimo testo", b"C"))
+    rewrite(
+        files["Codici"]["V"],
+        lambda n, xml: xml.replace(b"Ultimo testo", b"B") if "090A0002" in n else xml,
+    )
+    with pytest.raises(QualityGateError, match="Unresolved"):
+        sync.sync_history(tmp_path, CUTOFF, archives=files)
+    assert git(tmp_path, "rev-parse", "HEAD") == first["head"]
+
+
+def test_local_runner_starts_before_schedule_without_credentials(tmp_path, monkeypatch):
+    from italia_corpus import runner
+
+    archives(tmp_path)
+    monkeypatch.setattr(runner, "PUBLISH_TARGET", "local")
+    monkeypatch.setenv("NORMATTIVA_HISTORY", "1")
+    monkeypatch.setenv("PUBLISH_HISTORY", "0")
+    monkeypatch.setenv("HISTORY_COLLECTIONS", "Codici")
+    monkeypatch.setenv("HEARTBEAT_FILE", str(tmp_path / "heartbeat"))
+    monkeypatch.setenv("LAST_FULL_RUN_FILE", str(tmp_path / "last"))
+    monkeypatch.setenv("RUN_AT", "09:00")
+    monkeypatch.setenv("RUN_DAYS", "mon")
+    monkeypatch.setattr(runner, "_seconds_until", lambda *a, **k: 60)
+    monkeypatch.setattr(runner, "publish_normattiva_snapshot", pytest.fail)
+    monkeypatch.setattr(runner, "_install_sigterm_handler", lambda: None)
+
+    def discover(root, selected):
+        assert selected == {"Codici"}
+        return inputs(tmp_path), {}
+
+    def stop(*args):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(sync, "_discover", discover)
+    monkeypatch.setattr(runner.time, "sleep", stop)
+    with pytest.raises(KeyboardInterrupt):
+        runner.run_normattiva_loop(str(tmp_path / "work"), tmp_path / "cache")
+    assert git(tmp_path / "cache/history", "rev-list", "--count", "HEAD") == "4"
+
+
+def test_publication_requires_snapshot_gate_and_explicit_opt_in(tmp_path, monkeypatch):
+    from italia_corpus import runner
+
+    monkeypatch.setattr(runner, "PUBLISH_TARGET", "git")
+    monkeypatch.setenv("NORMATTIVA_HISTORY", "1")
+    monkeypatch.setenv("PUBLISH_HISTORY", "1")
+    monkeypatch.delenv("HISTORY_COLLECTIONS", raising=False)
+    monkeypatch.delenv("HF_DATASET_REPO", raising=False)
+    calls = []
+    (tmp_path / "history").mkdir()
+    monkeypatch.setattr(sync, "sync_history", lambda *a, **kw: {"head": "abc"})
+    monkeypatch.setattr(runner, "_publish_history", lambda root: calls.append("published"))
+
+    def fail(*args, **kwargs):
+        raise QualityGateError("coverage")
+
+    monkeypatch.setattr(runner, "publish_normattiva_snapshot", fail)
+    with pytest.raises(QualityGateError, match="coverage"):
+        runner.run_normattiva_snapshot(str(tmp_path), tmp_path)
+    assert calls == []
+    monkeypatch.setattr(
+        runner, "publish_normattiva_snapshot", lambda *a, **kw: calls.append("snapshot")
+    )
+    monkeypatch.setattr(runner, "_upstream_fresh", lambda cache: True)
+    runner.run_normattiva_snapshot(str(tmp_path), tmp_path)
+    assert calls == ["snapshot", "published"]
+    monkeypatch.setenv("PUBLISH_HISTORY", "0")
+    runner.run_normattiva_snapshot(str(tmp_path), tmp_path)
+    assert calls == ["snapshot", "published"]

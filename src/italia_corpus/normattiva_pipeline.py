@@ -872,6 +872,7 @@ def publish_normattiva_snapshot(
     smoke_test: bool = False,
     download_cache: Path | None = None,
     on_success: Callable[[Path], None] | None = None,
+    history_report: dict | None = None,
 ) -> Path:
     """Build a validated snapshot and publish it unless ``dry_run`` is set."""
     if smoke_test and not dry_run:
@@ -881,7 +882,7 @@ def publish_normattiva_snapshot(
     cache_root = download_cache or work_root / "download-cache"
     cache_root.mkdir(parents=True, exist_ok=True)
     collections = merge_collections_by_name(fetch_predefined_collections())
-    if PUBLISH_TARGET not in {"github", "git"}:
+    if PUBLISH_TARGET not in {"github", "git"} and not (dry_run and PUBLISH_TARGET == "local"):
         raise RuntimeError("PUBLISH_TARGET must be github or git")
     using_github = PUBLISH_TARGET == "github"
     if not dry_run and using_github and (not TARGET_REPO_NAME or not GITHUB_USERNAME or gh is None):
@@ -892,6 +893,8 @@ def publish_normattiva_snapshot(
     run_fingerprints = None if dry_run else _probe_upstream(collections)
     repo = get_or_create_repo(gh, TARGET_REPO_NAME) if using_github and gh else None
     branch = (repo.default_branch or "main") if repo else GIT_TARGET_BRANCH
+    if history_report is not None and branch == "history":
+        raise QualityGateError("Snapshot and history branches must be distinct")
     clone_url = f"https://github.com/{repo.full_name}.git" if repo else GIT_TARGET_URL
 
     workspace = (
@@ -951,9 +954,27 @@ def publish_normattiva_snapshot(
                 number, len(collections), name,
                 ",".join(collection.get("formatiDisponibili") or []),
             )
-            download = _download_collection_for_run(
-                collection, None, cache_root, smoke_test=smoke_test
-            )
+            download: tuple[dict, bool] | None
+            if history_report is not None and run_fingerprints is not None:
+                from .history_sync import snapshot_archive
+
+                source = snapshot_archive(
+                    cache_root / "history", history_report, collection, run_fingerprints[name]
+                )
+                params = collection_download_params(collection)
+                cache = cache_root / _archive_cache_name(collection, params)
+                if not cache.exists() or not cache.samefile(source):
+                    temporary_zip = cache.with_suffix(".link")
+                    temporary_zip.unlink(missing_ok=True)
+                    temporary_zip.hardlink_to(source)
+                    with ZipFile(source) as shared:
+                        count = len(safe_zip_members(shared))
+                    _cache_zip(cache, temporary_zip, params, sha256_file(source), count)
+                download = params, True
+            else:
+                download = _download_collection_for_run(
+                    collection, None, cache_root, smoke_test=smoke_test
+                )
             if download is None:
                 continue
             params, cache_hit = download
@@ -1230,6 +1251,7 @@ def publish_normattiva_snapshot(
             revisions = snapshot_revisions(
                 canonical, carried_index, source_dir, snapshot, previous, manifest,
                 lambda source, day: _fetch_direct_akn(session, source, day),
+                history_root=cache_root / "history" if history_report is not None else None,
             )
         if dry_run and revisions:
             (root / "history.json").write_text(json.dumps([

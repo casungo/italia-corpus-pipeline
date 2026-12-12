@@ -5,9 +5,8 @@ if [ "${1:-}" = "--help" ]; then
     cat <<'EOF'
 Usage: docker run IMAGE [--once | COMMAND ARGS...]
 
-With no argument the container waits for RUN_DAYS at RUN_AT to check Normattiva,
-runs a full snapshot when an edition changes, and forces one every
-FULL_RUN_INTERVAL_SECONDS. Pass --once to run one snapshot and exit.
+The first run builds Normattiva history immediately. Later checks follow
+RUN_DAYS and RUN_AT. Pass --once for one cycle. Publication requires a target.
 EOF
     exit 0
 fi

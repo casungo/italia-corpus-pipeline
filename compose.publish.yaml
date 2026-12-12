@@ -1,0 +1,7 @@
+# Only publishing targets mount a Git credential.
+services:
+  local: {}
+  github:
+    secrets: [github_token]
+  git:
+    secrets: [github_token]

@@ -10,25 +10,79 @@ Face usano gli stessi identificatori.
 
 ## Cronologia Git
 
-Per ogni atto cambiato rispetto allo snapshot precedente, la pipeline usa la data
-di pubblicazione per il testo originario e la data della versione AKN per il testo
-consolidato. Se la versione è successiva all'ultimo controllo, interroga Normattiva
-per il giorno precedente a quella versione e risale alle versioni intermedie.
-Controlla URN, codice redazionale, pubblicazione, data e articoli di ogni risposta.
-Un'esportazione storica incoerente interrompe la pubblicazione.
+Con un checkout nuovo, `docker compose up -d` avvia subito la ricostruzione
+locale delle collezioni Normattiva disponibili. Servono spazio per gli ZIP,
+SQLite e Git e tempo per convertire tutte le versioni. Per una prima prova
+limitata ai Codici usa un volume separato.
 
-Anche i testi originali della Gazzetta inclusi nello snapshot Git ricevono la data di pubblicazione.
-I commit `atti:` raggruppano le modifiche con la stessa data e ora. Git registra
-la data della fonte sia per l'autore sia per il commit. Quando la fonte indica solo
-il giorno, la mezzanotte di Roma è una convenzione tecnica. Non si creano commit
-vuoti nei giorni senza modifiche. Un nuovo testo privo di data verificabile, un
-cambio di formato o una correzione senza nuova versione restano nello snapshot.
+```bash
+HISTORY_COLLECTIONS=Codici NORMATTIVA_DATA_DIR=./prova-codici docker compose up -d normattiva
+docker compose logs -f normattiva
+git --git-dir=prova-codici/download-cache/history/history.git log --format="%aI %s" -- atti/042U0262.md
+```
 
-Il commit `snapshot:` registra la sincronizzazione, aggiorna manifest, indici e delta
-e riceve il tag. I commit intermedi contengono le modifiche agli atti e conservano
-gli indici dello snapshot precedente. La prima importazione stabilisce la base.
-La procedura non riscrive i commit esistenti. Con `--dry-run --baseline` puoi leggere
-gli eventi ricostruiti in `history.json` nella directory di lavoro, se presenti.
+Per la prova crea prima `prova-codici` con permessi di scrittura per UID 1000
+e imposta `PUBLISH_TARGET=local` nel file di ambiente. Per impostazione predefinita
+il container usa il volume Docker `normattiva-data`. Le cartelle configurate in
+`NORMATTIVA_DATA_DIR` o `ITALIA_CORPUS_DATA_DIR` hanno precedenza.
+
+### Ramo history
+
+Il ramo contiene solo gli atti. Il primo commit raccoglie i testi documentati
+al 1° gennaio 1970. Per gli atti precedenti serve una versione di vigenza
+o una data di entrata in vigore, senza abrogazione già nota a quella data.
+I successivi originali documentano la pubblicazione. Le versioni seguono la
+data `VIGENZA` del membro M, inclusi gli allegati. L'ordinale Vn e la data di
+download non datano il testo. Un orario esplicito con fuso, coerente con il
+giorno, vale per autore e commit. Altrimenti Git usa le 12:00 di Roma.
+La sola edizione O non prova la vigenza. Le esclusioni iniziali sono in
+`excluded_baseline`. Una collezione con solo V blocca la ricostruzione.
+
+Il runner controlla numero di atti, ETag e lunghezza per ogni formato.
+Se manca un'impronta affidabile ripete il download. Le nuove edizioni
+aggiornano solo gli archivi cambiati. Anche senza nuovi ZIP il controllo
+riprende le versioni che nel frattempo hanno raggiunto la data prevista.
+Ogni ciclo considera tutti gli eventi intermedi, deduplica per URN e
+confronta i corpi Markdown. Due testi incompatibili per lo stesso atto e
+giorno, una perdita di copertura o una correzione retroattiva non verificata
+fermano l'intero aggiornamento. Il ramo resta sull'ultimo commit verificato.
+
+In `/data/download-cache/history/` si trovano gli ZIP in `archives/`, gli XML
+diretti in `sources/`, gli indici in `history.sqlite`, il repository bare
+`history.git`, il registro degli eventi `state.json` e il rapporto `report.json`.
+Conserva la directory insieme al database. Gli ZIP storici occupano spazio
+anche dopo una sincronizzazione riuscita. In caso di errore leggi
+`failure.json` e i log. Il retry riparte dai membri indicizzati e recupera un
+eventuale aggiornamento interrotto tra il cambio del riferimento Git e la
+scrittura dello stato. Git comprime e verifica gli oggetti, le date e i testi
+finali prima di spostare il ramo. Per esaminare una data precedente usa
+un'altra directory.
+
+```bash
+italia-corpus normattiva history ./prova --sync --collection Codici --dry-run
+italia-corpus normattiva history ./prova --sync --collection Codici
+git --git-dir=prova/history.git fsck --strict
+```
+
+Il dry-run della cronologia scarica e indicizza senza creare commit.
+Il dry-run degli snapshot resta disponibile con `normattiva --dry-run --baseline`.
+
+### Snapshot e pubblicazione
+
+`PUBLISH_TARGET=local` mantiene la cronologia sul disco. Per gli snapshot
+configura `github` o `git` e le credenziali. Il runner riusa gli archivi
+verificati e ricostruisce le revisioni fra il vecchio testo e quello nuovo.
+Un cambiamento testuale Normattiva senza riscontro nella cronologia blocca
+lo snapshot. Restano attivi i controlli di copertura, i tag e gli artifact.
+Se la release fallisce dopo il push, il rollback aggiunge un commit che
+ripristina l'albero precedente e rimuove il tag nello stesso push atomico.
+
+Solo `PUBLISH_HISTORY=1` abilita anche il push del ramo `history`, dopo il
+successo dello snapshot completo. Il push è separato e accetta solo avanzamenti
+del ramo. Se fallisce, lo snapshot resta disponibile e il runner ritenta.
+Un ramo remoto divergente richiede verifica manuale. Non usare filtri con
+la pubblicazione. `NORMATTIVA_HISTORY=0` con un target Git ripristina il ciclo
+snapshot precedente. Gazzetta ed EUR-Lex restano nei rispettivi profili.
 
 ### Pilota sui Codici dal 1970
 
@@ -177,9 +231,10 @@ docker compose up -d --build
 docker compose logs -f
 ```
 
-Per pubblicare nel tuo corpus, lascia nell'`.env`:
+Per pubblicare gli snapshot nel tuo corpus, configura in `.env`:
 
 ```dotenv
+PUBLISH_TARGET=github
 GITHUB_USERNAME=your-github-username
 GITHUB_TARGET_REPO=italia-corpus
 NORMATTIVA_DATA_DIR=/mnt/storage/DATA/italia-corpus-runner
@@ -193,8 +248,8 @@ WORKER_PROCESSES=2
 ```
 
 Il token sta nel file `github_token`, montato come Docker secret. Deve poter scrivere nel repository
-target. Per default il container attende lunedì, mercoledì o giovedì alle 09:00, ora italiana,
-anche al primo avvio e dopo un errore. `RUN_DAYS` accetta giorni separati da virgole
+target. Dopo la prima ricostruzione il container controlla la fonte lunedì, mercoledì
+e giovedì alle 09:00, ora italiana. In caso di errore riprova dopo `RETRY_DELAY_SECONDS`. `RUN_DAYS` accetta giorni separati da virgole
 (`mon,tue,wed,thu,fri,sat,sun`); `RUN_AT` imposta l'orario `HH:MM` nel fuso `TZ`.
 Il controllo avvia uno snapshot completo solo se trova variazioni o se è scaduto
 `FULL_RUN_INTERVAL_SECONDS` (30 giorni). Uno snapshot già avviato continua fino al termine,

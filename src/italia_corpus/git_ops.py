@@ -228,8 +228,11 @@ def push_snapshot(
 
 def rollback_snapshot(clone_dir: Path, branch: str, tag: str, previous_sha: str) -> None:
     """Best-effort rollback if publishing the release fails after the Git push."""
-    git(["push", "--force-with-lease", "origin", f"{previous_sha}:{branch}"], str(clone_dir), github_auth=True)
-    git(["push", "origin", ":refs/tags/" + tag], str(clone_dir), check=False, github_auth=True)
+    cwd = str(clone_dir)
+    tree = git(["rev-parse", f"{previous_sha}^{{tree}}"], cwd).stdout.strip()
+    restore = git(["commit-tree", tree, "-p", "HEAD", "-m", f"rollback: {tag}"], cwd).stdout.strip()
+    git(["push", "--atomic", "origin", f"{restore}:refs/heads/{branch}", ":refs/tags/" + tag],
+        cwd, github_auth=True)
 
 
 def sync_collection_to_clone(*args, **kwargs) -> None:

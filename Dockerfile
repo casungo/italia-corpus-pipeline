@@ -20,7 +20,9 @@ RUN chmod -R a+rX /app \
     && mkdir -p /data/work /data/download-cache \
     && chown -R corpus:corpus /data
 
-ENV PYTHONPATH=/app/src \
+ENV NORMATTIVA_HISTORY=1 \
+    PUBLISH_TARGET=local \
+    PYTHONPATH=/app/src \
     PYTHONDONTWRITEBYTECODE=1 \
     TZ=Europe/Rome
 

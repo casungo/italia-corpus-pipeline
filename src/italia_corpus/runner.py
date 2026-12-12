@@ -154,6 +154,10 @@ def _validate_hf_environment(repo_id: str | None = None) -> None:
 
 def validate_publish_environment() -> None:
     """Fail before the first snapshot when the publish configuration is incomplete."""
+    if PUBLISH_TARGET == "local" and _truthy_env("NORMATTIVA_HISTORY"):
+        if _truthy_env("PUBLISH_HISTORY"):
+            raise SystemExit("PUBLISH_HISTORY requires a git or github target")
+        return
     if PUBLISH_TARGET == "github":
         if not primary_token():
             raise SystemExit("Set GITHUB_TOKEN, GITHUB_TOKEN_FILE, or PUBLISH_TOKEN_FILE")
@@ -177,8 +181,48 @@ def _hf_publish_token() -> str:
     return token
 
 
+def _publish_history(root: Path) -> None:
+    from .config import GIT_TARGET_BRANCH, GIT_TARGET_URL, TARGET_REPO_NAME
+
+    github = PUBLISH_TARGET == "github"
+    target = (f"https://github.com/{target_repo_full_name(TARGET_REPO_NAME)}.git"
+              if github else GIT_TARGET_URL)
+    if not target or (not github and GIT_TARGET_BRANCH == "history"):
+        raise QualityGateError("History requires a separate snapshot branch")
+    cwd = str(root / "history.git")
+    git(["fsck", "--strict"], cwd)
+    git(["push", target, "refs/heads/history:refs/heads/history"], cwd,
+        github_auth=github, auth_token=GIT_TARGET_TOKEN, auth_username=GIT_TARGET_USERNAME)
+
+
 def run_normattiva_snapshot(root_path: str, download_cache: Path) -> None:
     """Run one complete snapshot for the configured publish target."""
+    history = _truthy_env("NORMATTIVA_HISTORY")
+    history_root = download_cache / "history"
+    options: dict = {}
+    validated = history_root / "snapshot.json"
+    if history:
+        from .history_sync import sync_history
+        from .law_history import ROME
+
+        selected = set(_csv_env("HISTORY_COLLECTIONS"))
+        if selected and PUBLISH_TARGET != "local":
+            raise QualityGateError("Filtered history requires PUBLISH_TARGET=local")
+        report = sync_history(history_root, datetime.now(ROME).date(), selected=selected)
+        if PUBLISH_TARGET == "local":
+            return
+        options["history_report"] = report
+        from .config import GIT_TARGET_BRANCH, GIT_TARGET_URL, TARGET_REPO_NAME
+
+        target = hashlib.sha256(
+            repr((PUBLISH_TARGET, TARGET_REPO_NAME, GIT_TARGET_URL, GIT_TARGET_BRANCH)).encode()
+        ).hexdigest()
+        interval = _seconds("FULL_RUN_INTERVAL_SECONDS", str(DEFAULT_FULL_RUN_INTERVAL_SECONDS))
+        if (validated.exists() and time.time() - validated.stat().st_mtime < interval
+                and validated.read_text() == target + report["head"] and _upstream_fresh(download_cache)):
+            if _truthy_env("PUBLISH_HISTORY"):
+                _publish_history(history_root)
+            return
     gh = None
     if PUBLISH_TARGET == "github":
         gh = github_client()
@@ -186,10 +230,14 @@ def run_normattiva_snapshot(root_path: str, download_cache: Path) -> None:
     if repo_id := os.getenv("HF_DATASET_REPO", "").strip():
         publish_normattiva_snapshot(
             root_path, gh, download_cache=download_cache,
-            on_success=partial(_publish_snapshot_to_hf, repo_id=repo_id),
+            on_success=partial(_publish_snapshot_to_hf, repo_id=repo_id), **options,
         )
     else:
-        publish_normattiva_snapshot(root_path, gh, download_cache=download_cache)
+        publish_normattiva_snapshot(root_path, gh, download_cache=download_cache, **options)
+    if history:
+        validated.write_text(target + report["head"])
+        if _truthy_env("PUBLISH_HISTORY"):
+            _publish_history(history_root)
 
 
 def _read_hf_publication(path: Path, repo_id: str) -> HfPublication:
@@ -433,22 +481,24 @@ def run_normattiva_loop(root_path: str, download_cache: Path) -> None:
         )
         wait(delay)
 
-    if run_at:
+    history = _truthy_env("NORMATTIVA_HISTORY")
+    if run_at and (not history or (download_cache / "history/state.json").exists()):
         wait_for_next_check()
     while True:
         _touch_heartbeat(heartbeat)
-        _retry_hf_publication(Path(root_path), heartbeat)
+        if PUBLISH_TARGET != "local":
+            _retry_hf_publication(Path(root_path), heartbeat)
         _touch_heartbeat(heartbeat)
         last = _read_last_full_run(last_full_run)
         fresh_window = last > 0 and int(time.time()) - last < full_run_interval
-        if fresh_window and _upstream_fresh(download_cache):
+        if not history and fresh_window and _upstream_fresh(download_cache):
             wait_for_next_check()
             continue
         try:
             _snapshot_attempt(root_path, download_cache, heartbeat)
         except Exception as exc:
             logger.error("Snapshot failed: %s", exc)
-            if run_at:
+            if run_at and not history:
                 logger.warning("Retrying at the next scheduled check with the persisted cache.")
                 wait_for_next_check()
             else:
