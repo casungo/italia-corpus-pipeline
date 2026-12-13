@@ -17,7 +17,7 @@ from concurrent.futures import ProcessPoolExecutor
 from contextlib import closing
 from dataclasses import replace
 from datetime import date, datetime, time
-from functools import lru_cache
+from functools import lru_cache, partial
 from itertools import batched, groupby
 from pathlib import Path
 from zipfile import BadZipFile, ZipFile
@@ -99,6 +99,38 @@ def _worker_archive(path: Path) -> ZipFile:
     return ZipFile(path)
 
 
+@lru_cache(maxsize=1)
+def _multiversion_archive(path: Path) -> ZipFile:
+    # Keep the current O/V archive open while looking up oversized acts.
+    return ZipFile(path)
+
+
+def _recover_wrapped_xml(
+    path: Path, name: str, version: str | None, raw: bytes,
+) -> bytes | None:
+    archive = _multiversion_archive(path)
+    candidate = name
+    if version:
+        prefix = name.rsplit("_VIGENZA_", 1)[0] + "_"
+        dated = (
+            (_identity(member)[2] or "", member)
+            for member in archive.namelist()
+            if member.startswith(prefix) and MEMBER.fullmatch(Path(member).name)
+        )
+        candidate = max((item for item in dated if item[0] <= version), default=("", ""))[1]
+    try:
+        info = archive.getinfo(candidate)
+    except KeyError:
+        return None
+    if info.file_size <= len(raw):
+        return None
+    # Some O/V exports wrap at 1 MiB. Verify the entire surviving circular
+    # buffer against the same act in the multiversion archive.
+    full = archive.read(info)
+    offset = len(full) % len(raw)
+    return full if full[-len(raw):] == raw[offset:] + raw[:offset] else None
+
+
 def _recover_truncated_xml(
     archive_key: str,
     name: str,
@@ -115,7 +147,10 @@ def _recover_truncated_xml(
 
     with requests.Session() as session:
         fetched = _fetch_direct_akn(session, name, version_date)
-    parse_akn_xml(_source_xml_text(fetched))
+    try:
+        parse_akn_xml(_source_xml_text(fetched))
+    except (ET.ParseError, ValueError) as exc:
+        raise QualityGateError(f"Invalid Normattiva recovery XML for {name}: {exc}") from exc
     tmp = cached.with_suffix(".partial")
     tmp.write_bytes(fetched)
     tmp.replace(cached)
@@ -142,6 +177,7 @@ def _identities_urn_index(identities: Stems) -> dict[str, str]:
 def _render(
     args: tuple[Path, str, Stems | None]
     | tuple[Path, str, Stems | None, Path | None],
+    *, multiversion: Path | None = None,
 ) -> tuple:
     if len(args) == 4:
         path, name, identities, recovery_dir = args
@@ -153,9 +189,16 @@ def _render(
     try:
         root = parse_akn_xml(_source_xml_text(raw))
     except (ET.ParseError, ValueError):
-        if len(raw) != TRUNCATED_XML_SIZE or recovery_dir is None:
+        if len(raw) != TRUNCATED_XML_SIZE:
             raise
-        raw = _recover_truncated_xml(path.stem, name, version or publication, recovery_dir)
+        recovered = (
+            _recover_wrapped_xml(multiversion, name, version, raw) if multiversion else None
+        )
+        if recovered is None:
+            if recovery_dir is None:
+                raise
+            recovered = _recover_truncated_xml(path.stem, name, version or publication, recovery_dir)
+        raw = recovered
         root = parse_akn_xml(_source_xml_text(raw))
     fm = extract_frontmatter(root, "V" if version else "O")
     published = _publication(fm.data_pubblicazione)
@@ -302,6 +345,7 @@ def _index_members(
     identities: Stems | None,
     *,
     recovery_dir: Path | None = None,
+    multiversion: Path | None = None,
     deadline_monotonic: float | None = None,
 ) -> None:
     with ZipFile(path) as archive:
@@ -310,13 +354,14 @@ def _index_members(
     todo = (name for name in names if name not in done)
     logger.info("%s: %d/%d indexed", path.stem, len(done), len(names))
 
+    render = partial(_render, multiversion=multiversion)
     i = len(done)
     for batch in batched(todo, 256):
         if deadline_monotonic is not None and time_mod.monotonic() >= deadline_monotonic:
             db.commit()
             raise SnapshotDeadlineReached("history_index")
         tasks = ((path, name, identities, recovery_dir) for name in batch)
-        rows = list(pool.map(_render, tasks, chunksize=4))
+        rows = list(pool.map(render, tasks, chunksize=4))
         i += len(rows)
         if rows:
             db.executemany(

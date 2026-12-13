@@ -297,9 +297,23 @@ def test_reuse_stage_checks_parquet_and_skips_export(snapshot, tmp_path, monkeyp
     api.create_commit.return_value = SimpleNamespace(commit_url="https://huggingface.co/commit")
     stage = tmp_path / "stage"
     staged = hf_publish.stage_hf(stage, snapshot=snapshot)
+    card = stage / "README.md"
+    legacy = card.read_text().replace(
+        "license_name: italia-corpus-source-conditions",
+        "license_name: Normattiva and Gazzetta Ufficiale source conditions",
+    ).replace("https://huggingface.co/datasets/casungo/italia-corpus/blob/main/", "")
+    card.write_text(legacy + "tampered")
+    with pytest.raises(hf_publish.InvalidHfStage, match="dataset card"):
+        hf_publish._verify_stage(stage)
+    card.write_text(legacy)
     monkeypatch.setattr(hf_publish, "stage_hf", lambda *_a, **_kw: pytest.fail("Rebuilt stage"))
     result = hf_publish.publish_hf(stage, reuse_stage=True, repo_id="owner/dataset", token="token")
     assert result["configs"] == staged
+    ops = api.create_commit.call_args.kwargs["operations"]
+    uploaded = next(op.path_or_fileobj for op in ops if op.path_in_repo == "README.md")
+    assert b"license_name: italia-corpus-source-conditions" in uploaded
+    assert (b"license_link: https://huggingface.co/datasets/owner/dataset/blob/main/"
+            b"SOURCE_CONDITIONS.md") in uploaded
     assert result["commit_url"] == "https://huggingface.co/commit"
     (stage / "normattiva" / "chunks.parquet").write_bytes(b"corrupt")
     assert cli.main(["publish-hf", str(stage), "--reuse-stage", "--dry-run"]) == 3

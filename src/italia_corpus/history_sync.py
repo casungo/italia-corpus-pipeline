@@ -167,17 +167,12 @@ def _index(
                 if known.get(archive) != digest or archive not in complete:
                     if name == "Codici" and "V" in paths and identities is None:
                         identities = _identities(paths["V"])
-                    if deadline_monotonic is not None or recovery_dir is not None:
-                        _index_members(
-                            db,
-                            pool,
-                            path,
-                            identities,
-                            recovery_dir=recovery_dir,
-                            deadline_monotonic=deadline_monotonic,
-                        )
-                    else:
-                        _index_members(db, pool, path, identities)
+                    _index_members(
+                        db, pool, path, identities,
+                        multiversion=paths.get("M") if kind in {"O", "V"} else None,
+                        recovery_dir=recovery_dir,
+                        deadline_monotonic=deadline_monotonic,
+                    )
                 db.execute("INSERT OR REPLACE INTO indexed VALUES (?,?)", (archive, token))
                 db.commit()
     return sources

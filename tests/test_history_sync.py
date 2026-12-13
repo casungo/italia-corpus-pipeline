@@ -69,9 +69,9 @@ def test_changed_archive_conflict_preserves_head(tmp_path, monkeypatch):
     rendered = []
     original = sync._index_members
 
-    def track(db, pool, path, identities):
+    def track(db, pool, path, identities, **kwargs):
         rendered.append(path.stem)
-        original(db, pool, path, identities)
+        original(db, pool, path, identities, **kwargs)
 
     monkeypatch.setattr(sync, "_index_members", track)
     rewrite(files["Codici"]["M"], lambda name, xml: xml.replace(b"Testo 3", b"Correzione"))
@@ -346,6 +346,33 @@ def test_sync_history_pauses_cleanly_at_deadline_without_failure_json(tmp_path):
     assert not (tmp_path / "failure.json").exists()
     result = sync.sync_history(tmp_path, CUTOFF, archives=files)
     assert result["acts"] == 2 and result["added"] == 5
+
+
+@pytest.mark.parametrize("kind", ["O", "V"])
+def test_wrapped_xml_requires_exact_matching_multiversion(tmp_path, kind):
+    import hashlib
+    from pathlib import Path
+    from italia_corpus.history import TRUNCATED_XML_SIZE as size, _recover_wrapped_xml, _render
+
+    template = (Path(__file__).parent / "fixtures/first_version.akn").read_bytes()
+    full = template + b" " * size + b"\n"
+    offset = len(full) % size
+    wrapped = full[-offset:] + full[-size:-offset]
+    prefix = "act/1990-08-18_090G0294_"
+    original = prefix + "ORIGINALE_V0.xml"
+    version = "1991-01-01" if kind == "V" else None
+    member = prefix + f"VIGENZA_{version}_V0.xml" if version else original
+    multi = tmp_path / "test-M.zip"
+    with ZipFile(multi, "w") as archive:
+        archive.writestr(original, full if kind == "O" else template)
+        archive.writestr(prefix + "VIGENZA_1990-08-18_V1.xml", full)
+        archive.writestr(prefix + "VIGENZA_1992-01-01_V2.xml", template)
+    path = tmp_path / f"test-{kind}.zip"
+    with ZipFile(path, "w") as archive:
+        archive.writestr(member, wrapped)
+    row = _render((path, member, None), multiversion=multi)
+    assert row[7] == hashlib.sha256(full).hexdigest()
+    assert _recover_wrapped_xml(multi, member, version, b"!" + wrapped[1:]) is None
 
 
 def test_history_render_recovers_truncated_1mib_xml_from_recovery_cache(tmp_path):

@@ -752,10 +752,16 @@ def _write_config(
     return _write_config_columnar(destination, single_doc_batches(), provenance, max_chars)
 
 
-def _card(configs: set[str]) -> str:
+def _card(configs: set[str], repo_id: str | None = "casungo/italia-corpus") -> str:
+    # None reproduces the previous card only for checking pending exports.
+    if repo_id is None:
+        license_name = "Normattiva and Gazzetta Ufficiale source conditions"
+        link = SOURCE_CONDITIONS
+    else:
+        license_name = "italia-corpus-source-conditions"
+        link = f"https://huggingface.co/datasets/{repo_id}/blob/main/{SOURCE_CONDITIONS}"
     lines = ["---", "language:", "- it", "license: other",
-             "license_name: Normattiva and Gazzetta Ufficiale source conditions",
-             f"license_link: {SOURCE_CONDITIONS}", "configs:"]
+             f"license_name: {license_name}", f"license_link: {link}", "configs:"]
     for config in CONFIGS:
         if config not in configs:
             continue
@@ -910,7 +916,7 @@ def _verify_stage(destination: Path) -> dict[str, dict]:
                 _verify_parquet(config_dir, metadata)
                 configs[config] = metadata
         card = (destination / "README.md").read_text(encoding="utf-8")
-        if not configs or card != _card(set(configs)):
+        if not configs or card not in (_card(set(configs)), _card(set(configs), None)):
             raise ValueError("Missing or invalid staged dataset card")
         conditions = files("italia_corpus").joinpath(SOURCE_CONDITIONS)
         if (destination / SOURCE_CONDITIONS).read_bytes() != conditions.read_bytes():
@@ -948,7 +954,8 @@ def _upload(destination: Path, configs: set[str], repo_id: str, token: str) -> s
                 for name in paths
             ]
             operations.append(CommitOperationAdd(
-                path_in_repo="README.md", path_or_fileobj=_card(configs | published).encode("utf-8")
+                path_in_repo="README.md",
+                path_or_fileobj=_card(configs | published, repo_id).encode("utf-8")
             ))
             try:
                 return str(api.create_commit(
