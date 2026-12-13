@@ -7,12 +7,140 @@ import re
 import sqlite3
 import zlib
 from collections.abc import Callable
+from datetime import date
 
 from .snapshot import QualityGateError
 
 # Reviewed against the 12 December 2026 release. Never apply the corrections
 # blindly to a refreshed archive or to another regulation with a similar title.
 PENAL_MEMBER_SHA256 = "148ea8588fa905fc256ca81c44bf1938e684b576c1b0478608a1ed1241b132c8"
+
+# Reviewed exceptions to the O/M original-text reconciliation gate, keyed by
+# the (source_sha256, source_sha256) pair of the two renditions: the fac-simile
+# archive O first, the initial multivigente version M second. Each entry is a
+# real textual difference between the two renditions of the same initial text,
+# verified by hand against the pair and not explainable as a mere rendition
+# difference; the reason states what was checked. After the expiry date the
+# exception lapses and the gate fails closed again until the pair is reviewed
+# against the refreshed archives.
+REVIEWED_EXCEPTIONS: dict[tuple[str, str], dict[str, str]] = {
+    ("9616eccdb996d01d635d9bafb5396d938398fc0cd2a68e56e52bf55ae53bf2d0",
+     "98525eb6fcde220dcb04a42cb4688a76068ddb94974e018562cf14438404dbab"): {
+        "code": "000G0304",
+        "reason": "Variante di battitura nella stessa riga: 'testo unico mi ordine' (O) contro 'testo unico in ordine' (M)",
+        "expires": "2027-03-13",
+    },
+    ("c6975025d680e58153a5b6a60033f40842b47a82f40cd707c2144bc782d369f3",
+     "d1891f2205028886067633ab913d8939b1c49646ad1a4ce5240daadcc67856e6"): {
+        "code": "085U0298",
+        "reason": "Cifra della data: '1° settembre 1967' nel fac-simile, '10 settembre 1967' nella resa M",
+        "expires": "2027-03-13",
+    },
+    ("a8e28122a5a9cf8619eae154c4cb6f8797421b157f009efe0cb602409e5b8de3",
+     "aaf0c49df7a8bee0198bda4b1155bc0e4e6868153758e08147e073fe021cb4bb"): {
+        "code": "091G0096",
+        "reason": "Il fac-simile duplica l'intestazione 'TITOLO I DISPOSIZIONI GENERALI' come riga di testo prima dell'ancora; colla di 26 caratteri oltre il tetto",
+        "expires": "2027-03-13",
+    },
+    ("4a36f56c0723ee04ec2fc66fa7b868a10222f5adcf468ee3387bc00dfbe09d34",
+     "a08c7c66a951b40c87b68b3b1ce7ff4ab0705f9831bc6006bb0b578d827c0496"): {
+        "code": "099G0118",
+        "reason": "La resa M numera i commi ('1.', '2.', ...); il fac-simile li lascia senza numero",
+        "expires": "2027-03-13",
+    },
+    ("68984a7932eed6e5023540da9d4a2d48bfb9e59f2ace9f920d3968967d8a0d62",
+     "35058af43aa73e820418599865ac0d6cb57c696e410b5138ccd427bf77633746"): {
+        "code": "20G00198",
+        "reason": "Tabella degli impianti resa con escape <BR> e barre differenti nel fac-simile (5 righe di tabella)",
+        "expires": "2027-03-13",
+    },
+    ("e792175f36266ec40b6067bfbeacd0e56a214f9d9c835909fade7c27dbba1b37",
+     "12bfbb48afb80825b0e93b34fe58f7a89dcb5226cb1599b3b047123b9174193e"): {
+        "code": "22G00111",
+        "reason": "Note rese diversamente: la resa M spezza le note in piu' righe e aggiunge voci ('Si riporta il testo...')",
+        "expires": "2027-03-13",
+    },
+    ("1b9f505ad90b45db9f24a5147515ed4be8ea931333c407872ee4e8120ae9c207",
+     "17fb36805e2bf24d43e17ef04f7aba65cdaf3a3f4feef19ad07cd93ce1eae2f4"): {
+        "code": "22G00201",
+        "reason": "Il fac-simile contiene solo note e rinvii (con parte di provvedimento in formato grafico); la resa M riporta l'intero testo richiamato (1564 righe)",
+        "expires": "2027-03-13",
+    },
+    ("043c26409f3a2926bc6abde98ea1133c4da72a5229b6ba79c983471b08867396",
+     "98e4faa8558d75cff6519366718ddab6d7ecfe77c2d609d1a87bd3f0f439c898"): {
+        "code": "23G00025",
+        "reason": "Tabelle tecniche: frasi ripartite diversamente tra colonne e separatori ('____', '|') presenti solo in una delle due rese",
+        "expires": "2027-03-13",
+    },
+    ("422483e4effcfb9026d5056f67830db2d3c4b07a0513ab5798e93cd856b43b07",
+     "3f38a7319873230e1d85aebb99d275bd278fae95affcdb3d58d738a1d4f11b90"): {
+        "code": "23G00095",
+        "reason": "L'allegato delle modifiche in sede di conversione e' reso come testo in M (324 righe); il fac-simile ne riporta solo l'intestazione",
+        "expires": "2027-03-13",
+    },
+    ("889ee3e9906d4801a6cafe2252c5a5a94831f0953ecd6b4b00344c20c367db97",
+     "6387a1ce33277657447b0b9cd4257b4a404e89c1d9af2e7fe28b9ff70e9c16eb"): {
+        "code": "23G00172",
+        "reason": "L'allegato delle modifiche e' reso come testo in M (272 righe); avvertenze e formule con divisione di righe diversa",
+        "expires": "2027-03-13",
+    },
+    ("9c2056b07c51890878c5e4770c813c5ad7ae6b7e2f771b01898083c5cfffeee8",
+     "71ba538f824d87c46b0453dbb8bb7fe49d694bf825d0855a44c032b8bcf816a6"): {
+        "code": "24G00067",
+        "reason": "La resa M aggiunge un comma citato per esteso (art. 68 D.Lgs. 208/2021) assente dal fac-simile",
+        "expires": "2027-03-13",
+    },
+    ("d622be4574358e5f2f6995f9bd3eac33dcc29b248fcb9d840fdc8dce498678f1",
+     "37c501e366dbe6d089176f643fe5410470767554c8d27681f05df46a0957fcc4"): {
+        "code": "24G00157",
+        "reason": "Il fac-simile impagina il testo delle modifiche su righe brevi (6000+ righe); la resa M su righe piene (9 righe di differenza)",
+        "expires": "2027-03-13",
+    },
+    ("7574cd763a984ead3ccbc5d2fcf969f65c88edb44460aea53f2107721e54669c",
+     "8c61e4958bb34314e34b11bb846c0c037bf67a36999a0391ab0b0f938b187747"): {
+        "code": "24G00231",
+        "reason": "Il fac-simile contiene per esteso allegati e tabellati (1465 righe); la resa M-init solo la parte iniziale (10 righe)",
+        "expires": "2027-03-13",
+    },
+    ("fa416c49b5e0b3dd1ef2685ce6f4bc8f154b694fbd81c80a4aec9f26409100b7",
+     "1f5ca35651346d3a9f2c45d823f970a9d6821ff2548b445a18281795d48ed967"): {
+        "code": "25G00085",
+        "reason": "Numera del comma ('2.') presente solo nella resa M",
+        "expires": "2027-03-13",
+    },
+    ("ec114caafdca68b5ad759c595f38ed7bfce1b8e1cce02346ffaf5eb73413b2fa",
+     "2d151b614b866adb100fa6f9dcb98f6d1dbba2ecd7a37f5a2d94841790679c66"): {
+        "code": "25G00149",
+        "reason": "La resa M aggiunge ancoraggi HTML e intestazioni 'Art. N' per ogni articolo dell'allegato assenti dal fac-simile",
+        "expires": "2027-03-13",
+    },
+    ("6b287c7ac05292785928f72509aa7fa4003dee43957924054a19bc6cf2a0929a",
+     "f1777c572c694ac964edcc6adffff7bfec6bc005f103a616f7f29880ad847a81"): {
+        "code": "25G00212",
+        "reason": "Entita' HTML '&amp;' non decodificata nella resa M ('&AMP;' al posto di '&')",
+        "expires": "2027-03-13",
+    },
+    ("94c273a8690009af01ef2ec3cbef2ae121b01baba4370845977451b91d84398d",
+     "996991849d75d089a557f36860ba4453e21559de45f3ee063c31bbeb802fb64a"): {
+        "code": "26G00131",
+        "reason": "Gli allegati A/C/D (TUIR, D.P.R. 917/1986) sono in formato grafico nel fac-simile; la resa M li riporta come testo (5100+ righe con ancoraggi HTML)",
+        "expires": "2027-03-13",
+    },
+    ("f41de7af2f202c27d6bbf0de4ba6d28e5d62d84801ff2e0702ccdf4dc14be96e",
+     "5d8c669fb2e1394b4c943f279b75c18b385eb7c573d6a08fe61bb7a0e9d0fd34"): {
+        "code": "26G00160",
+        "reason": "Parte di provvedimento in formato grafico nel fac-simile; la resa M riporta formula di promulgazione e testo esteso in ordine diverso (4100+ righe)",
+        "expires": "2027-03-13",
+    },
+}
+
+
+def reviewed_exception(original: str, multi: str, today: date) -> dict[str, str] | None:
+    """The reviewed exception for this pair of source digests, if not expired."""
+    entry = REVIEWED_EXCEPTIONS.get((original, multi))
+    if entry is not None and entry["expires"] >= today.isoformat():
+        return entry
+    return None
 
 
 def navigation_headings(text: str) -> str:

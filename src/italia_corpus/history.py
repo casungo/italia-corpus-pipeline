@@ -13,6 +13,7 @@ import time as time_mod
 import xml.etree.ElementTree as ET
 import zlib
 from collections import Counter
+from collections.abc import Iterable
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import closing
 from dataclasses import replace
@@ -30,7 +31,12 @@ from .converter import (
     _source_xml_text,
     worker_mp_context,
 )
-from .history_review import PENAL_MEMBER_SHA256, navigation_headings, review_penal
+from .history_review import (
+    PENAL_MEMBER_SHA256,
+    navigation_headings,
+    review_penal,
+    reviewed_exception,
+)
 from .law_history import ROME, _publication
 from .refs import RefContext
 from .snapshot import QualityGateError, safe_zip_members, sha256_file
@@ -62,6 +68,15 @@ def _members(archive: ZipFile) -> list[str]:
 
 ActKey = tuple[str, str, str]  # URN, codice redazionale, data di pubblicazione
 Stems = dict[ActKey, str]
+CAPO_HEADING = re.compile(r"^## - — (Capo [IVXLCDM]+) ", re.M)
+ENVELOPE_LINES = 25  # Fac-simile envelope lines allowed beyond the initial text.
+ENVELOPE_SHARE = 0.05  # ... or this share of the initial-text lines, whichever is larger.
+GLUE_RUN = 8  # Re-aligned fragments may insert runs of at most this size...
+GLUE_CHARS = 500  # ... up to this many glued characters in the middle of the text.
+MARGIN_CHARS = 4000  # The envelope may add this many characters at the text edges.
+GRAPHIC_MARKER = "INFORMATOGRAFICO"  # "in formato grafico", unspaced and uppercased.
+DECORATIVE_LINE = re.compile(r"[-<>]+")  # Lines made of dashes and arrows only.
+BORDER_CHARS = "=+-|" + "".join(chr(cp) for cp in range(0x2500, 0x25A0))  # Table borders.
 
 
 def _stems(acts: set[ActKey]) -> Stems:
@@ -469,6 +484,189 @@ def _confirm_latest(
     return latest, {"selected": "M", "unresolved": True, "direct": evidence}
 
 
+def _history_body(blob: bytes) -> str:
+    """Body of a cached Markdown rendition, without the front matter."""
+    return zlib.decompress(blob).decode().split("\n---\n", 1)[1]
+
+
+def _rendition_line(line: str) -> str:
+    """One rendered line regardless of spacing and letter case.
+
+    Headings render differently across the two exports: "Capo" can sit before
+    the dash or after it, and a rubric can follow the article number after an
+    em dash or start its own lines. Drop the dash on heading lines so both
+    renditions compare equal; em dashes in the body stay discriminating.
+    Tables also render with different borders: strip the border characters
+    (box drawing, runs of "=", "-" and "+", cell pipes) from the line edges.
+    """
+    if line.startswith("#"):
+        line = CAPO_HEADING.sub(r"## \1 — ", line).replace("—", "")
+    else:
+        line = CAPO_HEADING.sub(r"## \1 — ", line)
+    return re.sub(r"\s+", "", line).upper().strip(BORDER_CHARS)
+
+
+def _rendition(text: str) -> str:
+    """The act text regardless of spacing, line wrapping and letter case.
+
+    Only the rendered presentation of the same characters may differ: any
+    difference that survives this normalization is substantive.
+    """
+    return "".join(_rendition_lines(text))
+
+
+def _rendition_lines(text: str) -> list[str]:
+    """Per-line renditions, dropping blank and purely decorative lines.
+
+    Separators made of dashes and arrows ("---->", "<----", "---") are the
+    graphic ruling of the fac-simile and carry no text.
+    """
+    return [
+        rendition
+        for rendition in (_rendition_line(line) for line in text.splitlines())
+        if rendition and not DECORATIVE_LINE.fullmatch(rendition)
+    ]
+
+
+def _envelope_limit(m_lines: list[str]) -> float:
+    return max(ENVELOPE_LINES, ENVELOPE_SHARE * len(m_lines))
+
+
+def _subsequence(needle: Iterable[str], haystack: list[str]) -> bool:
+    """Every needle item appears in the haystack, in this order."""
+    remaining = iter(haystack)
+    for item in needle:
+        for candidate in remaining:
+            if candidate == item:
+                break
+        else:
+            return False
+    return True
+
+
+def _lines_reconcile(o_lines: list[str], m_lines: list[str]) -> bool:
+    """Every initial-text line appears in the fac-simile, in order, within the cap."""
+    return _subsequence(m_lines, o_lines) and len(o_lines) - len(m_lines) <= _envelope_limit(
+        m_lines
+    )
+
+
+def _graphic_segments(o_lines: list[str]) -> list[list[str]] | None:
+    """Fac-simile lines split at the graphic-attachment markers.
+
+    Returns None when the fac-simile announces no graphic attachment. The
+    marker lines and the attachment headings immediately beside them carry no
+    comparable text and are dropped.
+    """
+    marked = {i for i, line in enumerate(o_lines) if GRAPHIC_MARKER in line}
+    if not marked:
+        return None
+    drop = set(marked)
+    for i in marked:
+        for j in (i - 1, i + 1):
+            if j not in marked and 0 <= j < len(o_lines) and o_lines[j].startswith("#"):
+                drop.add(j)
+    segments: list[list[str]] = [[]]
+    for i, line in enumerate(o_lines):
+        if i in marked:
+            segments.append([])
+        elif i not in drop:
+            segments[-1].append(line)
+    return segments
+
+
+def _graphic_reconciles(o_lines: list[str], m_lines: list[str]) -> bool:
+    """The fac-simile announces a graphic attachment: the containment inverts.
+
+    The multivigente export renders as text what the fac-simile keeps as an
+    image: every fac-simile line (minus the marker lines and the attachment
+    headings beside them, capped like an envelope) must still appear in the
+    multivigente text, in order. The additional multivigente content is the
+    attachment itself and is not bounded.
+    """
+    segments = _graphic_segments(o_lines)
+    if segments is None:
+        return False
+    kept = sum(len(segment) for segment in segments)
+    if len(o_lines) - kept > _envelope_limit(m_lines):
+        return False  # too many dropped marker and heading lines to be an envelope
+    remaining = iter(m_lines)
+    for segment in segments:
+        for line in segment:
+            for candidate in remaining:
+                if candidate == line:
+                    break
+            else:
+                return False
+    return True
+
+
+def _glued(o_stream: str, m_stream: str) -> bool:
+    """concat(M) is a subsequence of concat(O) with insertions only on the O side.
+
+    Renditions may re-wrap lines, number paragraphs or decorate headings
+    differently: every initial-text character must still be there, in order.
+    The fac-simile may only insert glue inside the text (a run of at most
+    GLUE_RUN characters, GLUE_CHARS in total: numbering prefixes, decorative
+    markers) or the envelope at its edges (at most MARGIN_CHARS characters).
+    Longer inserted runs mean reordered or substituted text and fail.
+    """
+    margin = max(MARGIN_CHARS, ENVELOPE_SHARE * len(m_stream))
+    edge = 0  # characters inserted before the first or after the last match
+    glue = 0
+    started = False
+    j = 0
+    n = len(o_stream)
+    for char in m_stream:
+        run = 0
+        while j < n and o_stream[j] != char:
+            j += 1
+            run += 1
+        if j == n:
+            return False  # initial text missing from the fac-simile
+        j += 1
+        if run:
+            if started:
+                glue += run
+                if run > GLUE_RUN or glue > GLUE_CHARS:
+                    return False
+            else:
+                edge += run
+        started = True
+    return edge + n - j <= margin
+
+
+def _glued_reconciles(o_lines: list[str], m_lines: list[str]) -> bool:
+    """Fallback for renditions that re-wrap lines or number paragraphs differently.
+
+    The initial text is still all there: compare the concatenated renditions,
+    character by character, with only O-side insertions. The line cap keeps
+    bounding the exchange: the fac-simile cannot gain lines beyond the envelope
+    limit even when every inserted character would fit the glue budget.
+    """
+    if len(o_lines) - len(m_lines) > _envelope_limit(m_lines):
+        return False
+    return _glued("".join(o_lines), "".join(m_lines))
+
+
+def _original_reconciles(original: str, multi: str) -> str | None:
+    """Classify how the fac-simile O relates to the initial multivigente text.
+
+    Returns the reconciliation class, or None when the renditions differ
+    substantively and the pair can only pass through a reviewed exception.
+    """
+    if _rendition(original) == _rendition(multi):
+        return "resa"
+    o_lines, m_lines = _rendition_lines(original), _rendition_lines(multi)
+    if _lines_reconcile(o_lines, m_lines):
+        return "busta"
+    if _glued_reconciles(o_lines, m_lines):
+        return "blocchi"
+    if _graphic_reconciles(o_lines, m_lines):
+        return "allegato_grafico"
+    return None
+
+
 def _timeline(
     db: sqlite3.Connection,
     until: date,
@@ -540,24 +738,29 @@ def _timeline(
         if not active:
             continue
         original_match = "O" not in formats or originals[identity] == versions[0][3]
+        reconciliation: str | None = None
         if not original_match:
-            # One archive places "Capo I" in the heading, another in the number.
-            # Accept only equivalent headings, with every other line identical.
+            # The fac-simile may re-render the same text, carry an envelope or
+            # announce a graphic attachment; anything else is a substantive
+            # difference between the renditions, tolerated only by a reviewed,
+            # unexpired exception (history_review.REVIEWED_EXCEPTIONS).
             original = db.execute(
-                "SELECT rowid,markdown_sha256,markdown FROM versions "
+                "SELECT rowid,markdown_sha256,source_sha256,markdown FROM versions "
                 "WHERE urn=? AND code=? AND publication=? AND archive=?",
                 (*identity, collection + "-O"),
             ).fetchone()
             multi = db.execute(
-                "SELECT markdown FROM versions WHERE rowid=?", (versions[0][4],)
-            ).fetchone()[0]
-
-            def headings(blob: bytes) -> str:
-                text = zlib.decompress(blob).decode().split("\n---\n", 1)[1]
-                return re.sub(r"^## - — (Capo [IVXLCDM]+) ", r"## \1 — ", text, flags=re.M)
-
-            if headings(original[2]) != headings(multi):
-                raise QualityGateError(f"Original text mismatch for {code}")
+                "SELECT source_sha256,markdown FROM versions WHERE rowid=?", (versions[0][4],)
+            ).fetchone()
+            reconciliation = _original_reconciles(
+                _history_body(original[3]), _history_body(multi[1])
+            )
+            if reconciliation is None and reviewed_exception(
+                original[2], multi[0], datetime.now(ROME).date()
+            ) is None:
+                raise QualityGateError(f"Original text mismatch for {code} ({identity[0]})")
+            if reconciliation is None:
+                reconciliation = "eccezione_revisionata"
             active[0] = (*active[0][:3], originals[identity], original[0], original[1])
         match = current[identity] == active[-1][3] if compare_current else None
         resolution: dict = {}
@@ -605,7 +808,7 @@ def _timeline(
                 report["pending_today"] = True
                 continue
             events.append((day, code, event, rowid, digest))
-        report["acts"][code] = {
+        act = {
             "versions": len(active),
             "baseline": baseline[-1][0] if baseline else None,
             "last": active[-1][0],
@@ -615,6 +818,9 @@ def _timeline(
             "resolution": resolution,
             "final_body_sha256": active[-1][3],
         }
+        if reconciliation is not None:
+            act["reconciliation"] = reconciliation
+        report["acts"][code] = act
     if not events and not continuous:
         raise QualityGateError("No act before the cutoff")
     if compare_current and set(report["acts"]) != {stems[identity] for identity in current}:

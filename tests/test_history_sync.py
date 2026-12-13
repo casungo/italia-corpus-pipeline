@@ -93,6 +93,278 @@ def test_original_only_and_time(tmp_path):
     assert "pubblicazione" in git(tmp_path, "log", "-1", "--format=%B")
 
 
+def rewrite_original(files, code, change):
+    rewrite(files["Codici"]["O"], lambda n, xml: change(xml) if f"_{code}_" in n else xml)
+
+
+def test_original_with_equivalent_rendition_is_accepted(tmp_path):
+    from italia_corpus.history import _original_reconciles
+
+    assert _original_reconciles("Art. 1\n\nTesto  iniziale.\n", "art. 1\ntesto iniziale.\n")
+    assert not _original_reconciles("Testo iniziale.\n", "Testo sostituito.\n")
+    archives(tmp_path)
+    files = inputs(tmp_path)
+    rewrite_original(
+        files, "090A0002", lambda xml: xml.replace(b"<p>Testo iniziale.</p>", b"<p>Testo  \niniziale.</p>")
+    )
+    result = sync.sync_history(tmp_path, CUTOFF, archives=files)
+    act = result["collections"]["Codici"]["acts"]["090A0002"]
+    assert act["original_match"] is False and act["original_source"] == "O"
+    assert "Testo  \niniziale." in git(tmp_path, "show", "HEAD~1:atti/090A0002.md")
+
+
+def test_original_with_promulgation_envelope_is_accepted(tmp_path):
+    archives(tmp_path)
+    files = inputs(tmp_path)
+    envelope = (
+        b"<body><p>IL PRESIDENTE DELLA REPUBBLICA</p>"
+        b"<p>Visti gli articoli 76 e 87 della Costituzione;</p><p>E M A N A</p>"
+    )
+    rewrite_original(files, "090A0002", lambda xml: xml.replace(b"<body>", envelope))
+    result = sync.sync_history(tmp_path, CUTOFF, archives=files)
+    act = result["collections"]["Codici"]["acts"]["090A0002"]
+    assert act["original_match"] is False and act["original_source"] == "O"
+    assert "IL PRESIDENTE DELLA REPUBBLICA" in git(tmp_path, "show", "HEAD~1:atti/090A0002.md")
+
+
+def test_original_missing_initial_text_fails(tmp_path):
+    archives(tmp_path)
+    files = inputs(tmp_path)
+    rewrite_original(files, "090A0002", lambda xml: xml.replace(b"Testo iniziale", b"Altro testo"))
+    # Also the absent-exception path: no reviewed entry covers this pair, so
+    # the reconciliation fails closed.
+    with pytest.raises(
+        QualityGateError,
+        match=r"Original text mismatch for 090A0002 \(urn:nir:stato:legge:1990-08-07;241\)",
+    ):
+        sync.sync_history(tmp_path, CUTOFF, archives=files)
+
+
+@pytest.mark.parametrize("lines,accepted", [(25, True), (26, False)])
+def test_original_envelope_cap(tmp_path, lines, accepted):
+    archives(tmp_path)
+    files = inputs(tmp_path)
+    envelope = b"<body>" + b"".join(b"<p>Riga di busta %d</p>" % i for i in range(lines))
+    rewrite_original(files, "090A0002", lambda xml: xml.replace(b"<body>", envelope))
+    if accepted:
+        result = sync.sync_history(tmp_path, CUTOFF, archives=files)
+        act = result["collections"]["Codici"]["acts"]["090A0002"]
+        assert act["original_source"] == "O"
+    else:
+        with pytest.raises(QualityGateError, match="Original text mismatch for 090A0002"):
+            sync.sync_history(tmp_path, CUTOFF, archives=files)
+
+
+def test_original_heading_rubric_is_accepted(tmp_path):
+    from italia_corpus.history import _original_reconciles, _rendition
+
+    rubric = "### Art. 2. — Principi generali del diritto tributario nazionale\n"
+    split = "### Art. 2.\nPrincipi generali\ndel diritto tributario nazionale\n"
+    assert _rendition(rubric) == _rendition(split)
+    # The rubric split breaks the line rule; the block fallback accepts it,
+    # with the envelope still capped.
+    assert _original_reconciles("IL PRESIDENTE DELLA REPUBBLICA\n" + split, rubric)
+    assert not _original_reconciles(
+        "### Art. 2. — Altri principi\nCorpo\n", "### Art. 2.\nCorpo\n"
+    )
+    assert not _original_reconciles(
+        "Seconda riga.\nPrima riga.\n", "Prima riga.\nSeconda riga.\n"
+    )
+
+
+def test_original_glue_budget(tmp_path):
+    from italia_corpus.history import _original_reconciles
+
+    assert _original_reconciles("68.Testo del comma.\n", "Testo del comma.\n")
+    assert _original_reconciles(
+        "".join(f"<p>{i % 10}. Riga {i}.</p>\n" for i in range(30)),
+        "".join(f"<p>Riga {i}.</p>\n" for i in range(30)),
+    )
+    # Inserted runs in the middle of the text are glue: short runs only, and
+    # the promulgation envelope may only sit at the edges of the text.
+    assert not _original_reconciles("TestoxxxxxxxxxAltro\n", "TestoAltro\n")
+    assert not _original_reconciles("Testo" + "x" * 600 + "Altro\n", "TestoAltro\n")
+    assert not _original_reconciles("x" * 5000 + "Testo\n", "Testo\n")
+
+
+def rewrite_initial(files, code, change):
+    rewrite(
+        files["Codici"]["M"],
+        lambda n, xml: change(xml) if f"_{code}_" in n and "ORIGINALE" in n else xml,
+    )
+
+
+def test_original_missing_article_is_not_subsequence(tmp_path):
+    archives(tmp_path)
+    files = inputs(tmp_path)
+    article = (
+        b'<article eId="art_2"><num>Art. 2</num>'
+        b"<paragraph><content><p>Articolo aggiuntivo.</p></content></paragraph></article>"
+    )
+    rewrite_initial(
+        files, "090A0002", lambda xml: xml.replace(b"</article></body>", b"</article>" + article + b"</body>")
+    )
+    # The added initial-text lines are missing from the fac-simile: neither the
+    # line rule nor the block fallback may accept them.
+    with pytest.raises(QualityGateError, match="Original text mismatch for 090A0002"):
+        sync.sync_history(tmp_path, CUTOFF, archives=files)
+
+
+def test_original_reordered_lines_fail(tmp_path):
+    archives(tmp_path)
+    files = inputs(tmp_path)
+    rewrite_original(
+        files,
+        "090A0002",
+        lambda xml: xml.replace(b"<body>", b"<body><p>Prima riga.</p><p>Seconda riga.</p>"),
+    )
+    rewrite_initial(
+        files,
+        "090A0002",
+        lambda xml: xml.replace(b"<body>", b"<body><p>Seconda riga.</p><p>Prima riga.</p>"),
+    )
+    with pytest.raises(QualityGateError, match="Original text mismatch for 090A0002"):
+        sync.sync_history(tmp_path, CUTOFF, archives=files)
+
+
+def test_original_graphic_attachment_is_accepted(tmp_path):
+    from italia_corpus.history import _original_reconciles
+
+    marker = "L'allegato A \u00e8 riprodotto in formato grafico.\n"
+    attachment = "".join(f"Riga {i} dell'allegato reso come testo.\n" for i in range(60))
+    facsimile = "Testo iniziale.\n" + marker
+    # The multivigente export renders the attachment as text: the containment
+    # inverts and the fac-simile lines must all appear in it, in order.
+    assert _original_reconciles(facsimile, "Testo iniziale.\n" + attachment) == "allegato_grafico"
+    # Without the marker the same multivigente surplus is substantive: refused.
+    assert _original_reconciles("Testo iniziale.\n", "Testo iniziale.\n" + attachment) is None
+    # A fac-simile line missing from the multivigente text still fails.
+    assert (
+        _original_reconciles(
+            facsimile.replace("Testo iniziale.", "Testo sostituito."),
+            "Testo iniziale.\n" + attachment,
+        )
+        is None
+    )
+    archives(tmp_path)
+    files = inputs(tmp_path)
+    rewrite_original(
+        files,
+        "090A0002",
+        lambda xml: xml.replace(
+            b"<p>Testo iniziale.</p>",
+            b"<p>Testo iniziale.</p><p>Allegato A: in formato grafico.</p>",
+        ),
+    )
+    rewrite_initial(
+        files,
+        "090A0002",
+        lambda xml: xml.replace(
+            b"<p>Testo iniziale.</p>",
+            b"<p>Testo iniziale.</p><p>Allegato A: in formato grafico.</p>"
+            b"<p>Riga dell'allegato reso come testo.</p>",
+        ),
+    )
+    result = sync.sync_history(tmp_path, CUTOFF, archives=files)
+    act = result["collections"]["Codici"]["acts"]["090A0002"]
+    assert act["original_match"] is False and act["original_source"] == "O"
+    assert act["reconciliation"] == "allegato_grafico"
+    assert "in formato grafico" in git(tmp_path, "show", "HEAD~1:atti/090A0002.md")
+
+
+def test_original_without_graphic_marker_fails(tmp_path):
+    archives(tmp_path)
+    files = inputs(tmp_path)
+    rewrite_initial(
+        files,
+        "090A0002",
+        lambda xml: xml.replace(
+            b"<p>Testo iniziale.</p>",
+            b"<p>Testo iniziale.</p><p>Riga dell'allegato reso come testo.</p>",
+        ),
+    )
+    # The attachment appears only in the multivigente text and the fac-simile
+    # does not announce it: without the marker this is substantive.
+    with pytest.raises(QualityGateError, match="Original text mismatch for 090A0002"):
+        sync.sync_history(tmp_path, CUTOFF, archives=files)
+
+
+def test_original_decorative_lines_are_dropped():
+    from italia_corpus.history import _original_reconciles, _rendition
+
+    assert _rendition("---->\nTesto iniziale.\n<----\n") == _rendition("Testo iniziale.\n")
+    assert _original_reconciles("Testo iniziale.\n----\n---->\n", "Testo iniziale.\n")
+    # Decorative ruling around real text is not itself decorative: a replaced
+    # word still fails.
+    assert not _original_reconciles("Testo ----> sostituito.\n", "Testo iniziale.\n")
+
+
+def test_original_table_borders_are_stripped():
+    from italia_corpus.history import _original_reconciles, _rendition_line
+
+    assert _rendition_line("| Riga | tabella |") == "RIGA|TABELLA"
+    assert _original_reconciles("+-----+-----+\n| uno | due |\n+-----+-----+\n", "uno | due\n")
+    # The borders are presentation: a different cell still fails.
+    assert not _original_reconciles("| uno | due |\n", "| uno | tre |\n")
+
+
+def test_original_reviewed_exception_is_accepted(tmp_path, monkeypatch):
+    import hashlib
+
+    from italia_corpus import history_review
+
+    archives(tmp_path)
+    files = inputs(tmp_path)
+    rewrite_original(
+        files, "090A0002", lambda xml: xml.replace(b"Testo iniziale", b"Testo sostituito")
+    )
+    with ZipFile(files["Codici"]["O"]) as o_zip:
+        o_member = next(n for n in o_zip.namelist() if "_090A0002_" in n)
+        o_sha = hashlib.sha256(o_zip.read(o_member)).hexdigest()
+    with ZipFile(files["Codici"]["M"]) as m_zip:
+        m_member = next(n for n in m_zip.namelist() if "_090A0002_" in n and "ORIGINALE" in n)
+        m_sha = hashlib.sha256(m_zip.read(m_member)).hexdigest()
+    monkeypatch.setattr(
+        history_review,
+        "REVIEWED_EXCEPTIONS",
+        {
+            **history_review.REVIEWED_EXCEPTIONS,
+            (o_sha, m_sha): {"code": "090A0002", "reason": "prova", "expires": "2099-01-01"},
+        },
+    )
+    result = sync.sync_history(tmp_path, CUTOFF, archives=files)
+    act = result["collections"]["Codici"]["acts"]["090A0002"]
+    assert act["original_match"] is False and act["original_source"] == "O"
+    assert act["reconciliation"] == "eccezione_revisionata"
+    assert "Testo sostituito" in git(tmp_path, "show", "HEAD~1:atti/090A0002.md")
+
+
+def test_original_reviewed_exception_expires(tmp_path, monkeypatch):
+    import hashlib
+
+    from italia_corpus import history_review
+
+    archives(tmp_path)
+    files = inputs(tmp_path)
+    rewrite_original(
+        files, "090A0002", lambda xml: xml.replace(b"Testo iniziale", b"Testo sostituito")
+    )
+    with ZipFile(files["Codici"]["O"]) as o_zip:
+        o_member = next(n for n in o_zip.namelist() if "_090A0002_" in n)
+        o_sha = hashlib.sha256(o_zip.read(o_member)).hexdigest()
+    with ZipFile(files["Codici"]["M"]) as m_zip:
+        m_member = next(n for n in m_zip.namelist() if "_090A0002_" in n and "ORIGINALE" in n)
+        m_sha = hashlib.sha256(m_zip.read(m_member)).hexdigest()
+    monkeypatch.setattr(
+        history_review,
+        "REVIEWED_EXCEPTIONS",
+        {(o_sha, m_sha): {"code": "090A0002", "reason": "prova", "expires": "2000-01-01"}},
+    )
+    # The entry is there but lapsed: the gate fails closed again.
+    with pytest.raises(QualityGateError, match="Original text mismatch for 090A0002"):
+        sync.sync_history(tmp_path, CUTOFF, archives=files)
+
+
 def test_discovery_incremental(tmp_path, monkeypatch):
     archives(tmp_path)
     rows = [{"nomeCollezione": "Codici", "formatoCollezione": k} for k in "MOV"]
