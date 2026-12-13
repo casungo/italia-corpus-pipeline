@@ -438,15 +438,14 @@ Testo {idx}.
     assert ref_rows["urn:gu:sg:2026-01-01;1"]["canonical_urn"] == "urn:nir:stato:legge:2026-01-01;1"
 
 
-def test_eurlex_hf_staging_and_checksum_validation(snapshot, archive, tmp_path):
-    import pyarrow.parquet as pq
+def add_eurlex_act(eurlex_dir, code):
     from italia_corpus import eurlex_archive as el
 
-    eurlex_dir = tmp_path / "eurlex"
-    (eurlex_dir / "xml" / "R" / "2024").mkdir(parents=True)
+    celex = f"32024{code}1689"
+    (eurlex_dir / "xml" / code / "2024").mkdir(parents=True)
     xml_root = el._build_eurlex_akn(
         {
-            "celex": "32024R1689", "urn": "urn:eurlex:celex:32024R1689",
+            "celex": celex, "urn": f"urn:eurlex:celex:{celex}",
             "type": "REGOLAMENTO UE", "number": "1689", "doc_date": "2024-06-13",
             "publication_date": "2024-07-12", "entry_into_force": "2024-08-01",
             "consolidated_date": "2024-08-01", "title": "AI Act",
@@ -455,22 +454,30 @@ def test_eurlex_hf_staging_and_checksum_validation(snapshot, archive, tmp_path):
         },
         [("1", "Oggetto del regolamento sull'intelligenza artificiale.")],
     )
-    xml_path = eurlex_dir / "xml" / "R" / "2024" / "32024R1689.xml"
+    xml_path = eurlex_dir / "xml" / code / "2024" / f"{celex}.xml"
     ET.ElementTree(xml_root).write(xml_path, encoding="utf-8", xml_declaration=True)
     record = {
-        "celex": "32024R1689", "urn": "urn:eurlex:celex:32024R1689",
-        "doc_type": "R", "year": 2024, "target_celex": "02024R1689-20240801",
+        "celex": celex, "urn": f"urn:eurlex:celex:{celex}",
+        "doc_type": code, "year": 2024, "target_celex": f"02024{code}1689-20240801",
         "source_format": "V", "consolidated_date": "2024-08-01",
         "path": xml_path.relative_to(eurlex_dir).as_posix(),
         "xml_sha256": hashlib.sha256(xml_path.read_bytes()).hexdigest(),
     }
     with el._database(eurlex_dir) as db:
         db.execute(
-            "INSERT INTO acts VALUES ('32024R1689','R',2024,'02024R1689-20240801','2024-08-01','complete',?,NULL)",
-            (json.dumps(record),),
+            "INSERT INTO acts VALUES (?,?,2024,?,'2024-08-01','complete',?,NULL)",
+            (celex, code, record["target_celex"], json.dumps(record)),
         )
         db.commit()
 
+    return xml_path
+
+
+def test_eurlex_hf_staging_and_checksum_validation(snapshot, archive, tmp_path):
+    import pyarrow.parquet as pq
+
+    eurlex_dir = tmp_path / "eurlex"
+    xml_path = add_eurlex_act(eurlex_dir, "R")
     stage = tmp_path / "stage-all"
     configs = hf_publish.stage_hf(
         stage, snapshot=snapshot, gazzetta_archive=archive, eurlex_archive=eurlex_dir,
@@ -478,6 +485,7 @@ def test_eurlex_hf_staging_and_checksum_validation(snapshot, archive, tmp_path):
     assert set(configs) == {"normattiva", "gazzetta", "eurlex"}
     card = (stage / "README.md").read_text(encoding="utf-8")
     assert "config_name: eurlex" in card
+    assert "(Regulations `R`)" in card
     assert "path: eurlex/documents.parquet" in card
     docs = pq.read_table(stage / "eurlex" / "documents.parquet").to_pylist()
     assert len(docs) == 1
@@ -511,3 +519,65 @@ def test_normattiva_identity_index_uses_sqlite_fast_path(tmp_path):
         db.commit()
     index = hf_publish.normattiva_identity_index(snapshot)
     assert index == {("26G00001", "2026-01-02"): {"urn:nir:stato:legge:2026-01-01;1"}}
+
+@pytest.mark.parametrize("codes", [["R", "L"], ["R", "L", "D"]])
+def test_eurlex_coverage_survives_later_publication(tmp_path, snapshot, hub, codes):
+    archive = tmp_path / "archive"
+    for code in codes:
+        add_eurlex_act(archive, code)
+    stage = tmp_path / "stage"
+    hf_publish.stage_hf(stage, eurlex_archive=archive)
+    manifest = stage / "eurlex/dataset.json"
+    assert json.loads(manifest.read_text())["provenance"]["doc_types"] == codes
+    card = (stage / "README.md").read_text()
+    assert "Regulations `R`, Directives `L`" in card
+    assert ("Decisions `D`" in card) == ("D" in codes)
+    hf_publish._verify_stage(stage)
+
+    api = hub[0].return_value
+    api.dataset_info.return_value = SimpleNamespace(
+        sha="a" * 40,
+        siblings=[SimpleNamespace(rfilename=f"eurlex/{name}") for name in
+                  ("dataset.json", "documents.parquet", "chunks.parquet")],
+    )
+    api.hf_hub_download.return_value = str(manifest)
+    hf_publish.publish_hf(tmp_path / "next", snapshot=snapshot, repo_id="owner/repo", token="t")
+    api.hf_hub_download.assert_called_once_with(
+        "owner/repo", "eurlex/dataset.json", repo_type="dataset", revision="a" * 40,
+    )
+    operations = api.create_commit.call_args.kwargs["operations"]
+    ops = {op.path_in_repo: op.path_or_fileobj for op in operations}
+    assert not any(name.startswith("eurlex/") for name in ops)
+    assert b"config_name: normattiva" in ops["README.md"]
+    coverage = next(line for line in card.splitlines() if line.startswith("- `eurlex`"))
+    assert coverage in ops["README.md"].decode()
+
+
+def test_reuse_legacy_eurlex_corrects_upload_without_changing_stage(tmp_path, hub):
+    archive = tmp_path / "archive"
+    add_eurlex_act(archive, "R")
+    stage = tmp_path / "stage"
+    configs = hf_publish.stage_hf(stage, eurlex_archive=archive)
+    metadata = configs["eurlex"]
+    metadata["provenance"]["doc_types"] = ["R", "L", "D"]
+    manifest = stage / "eurlex/dataset.json"
+    manifest.write_text(json.dumps(metadata))
+    card = stage / "README.md"
+    legacy = card.read_text().replace(
+        "(Regulations `R`)", "(Regulations `R`, Directives `L`, Decisions `D`)",
+    )
+    card.write_text(legacy)
+    api = hub[0].return_value
+    api.dataset_info.return_value = SimpleNamespace(sha="b" * 40, siblings=[])
+    hf_publish.publish_hf(stage, reuse_stage=True, repo_id="owner/repo", token="t")
+    operations = api.create_commit.call_args.kwargs["operations"]
+    ops = {op.path_in_repo: op.path_or_fileobj for op in operations}
+    assert b"(Regulations `R`)" in ops["README.md"]
+    assert json.loads(ops["eurlex/dataset.json"])["provenance"]["doc_types"] == ["R"]
+    assert card.read_text() == legacy
+    assert json.loads(manifest.read_text()) == metadata
+
+    metadata["provenance"]["doc_types"] = ["R", "L"]
+    manifest.write_text(json.dumps(metadata))
+    with pytest.raises(hf_publish.InvalidHfStage, match="document types"):
+        hf_publish._verify_stage(stage)

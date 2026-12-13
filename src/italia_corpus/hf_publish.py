@@ -752,7 +752,31 @@ def _write_config(
     return _write_config_columnar(destination, single_doc_batches(), provenance, max_chars)
 
 
-def _card(configs: set[str], repo_id: str | None = "casungo/italia-corpus") -> str:
+def _eurlex_types(directory: Path) -> list[str]:
+    import pyarrow.parquet as pq
+
+    seen = set()
+    with pq.ParquetFile(directory / "documents.parquet") as documents:
+        for batch in documents.iter_batches(columns=["collections"]):
+            for types in batch.column(0).to_pylist():
+                if not types or len(types) != 1 or types[0] not in EURLEX_TYPES:
+                    raise ValueError("Invalid EUR-Lex document type")
+                seen.add(types[0])
+    return [code for code in EURLEX_TYPES if code in seen]
+
+
+def _declared_eurlex_types(metadata: dict) -> list[str]:
+    provenance = metadata.get("provenance") if isinstance(metadata, dict) else None
+    codes = provenance.get("doc_types") if isinstance(provenance, dict) else None
+    if not codes or not isinstance(codes, list) or any(code not in EURLEX_TYPES for code in codes):
+        raise ValueError("Invalid EUR-Lex document types")
+    return codes
+
+
+def _card(
+    configs: set[str], repo_id: str | None = "casungo/italia-corpus",
+    *, eurlex_types: list[str] | None = None,
+) -> str:
     # None reproduces the previous card only for checking pending exports.
     if repo_id is None:
         license_name = "Normattiva and Gazzetta Ufficiale source conditions"
@@ -788,9 +812,13 @@ def _card(configs: set[str], repo_id: str | None = "casungo/italia-corpus") -> s
             "to their `urn:nir:` act. The archive and snapshot can be updated independently.",
         ]
     if "eurlex" in configs:
+        names = {"R": "Regulations", "L": "Directives", "D": "Decisions"}
+        if not eurlex_types:
+            raise ValueError("Missing EUR-Lex document types")
+        coverage = ", ".join(f"{names[code]} `{code}`" for code in eurlex_types)
         lines += [
-            "- `eurlex` contains in-force EU secondary legislation (Regulations `R`, Directives "
-            "`L`, Decisions `D`) in Italian from EUR-Lex CELLAR, preferring the latest "
+            f"- `eurlex` contains in-force EU secondary legislation ({coverage}) "
+            "in Italian from EUR-Lex CELLAR, preferring the latest "
             "consolidated version (`fonte_versione: vigente`) with fallback to the original "
             "Official Journal text (`originale`). Its [manifest summary](eurlex/dataset.json) "
             "describes the export.",
@@ -884,16 +912,21 @@ def stage_hf(
             if reconciled:
                 provenance.update(reconciliation_stats)
                 write_json(stage / "gazzetta" / "dataset.json", configs["gazzetta"])
+        eurlex_types = []
         if eurlex_archive is not None:
             configs["eurlex"] = _write_config_columnar(
                 stage / "eurlex", _eurlex_columnar_batches(eurlex_archive, max_chars),
-                {"source": "EUR-Lex CELLAR Italian secondary legislation",
-                 "doc_types": list(EURLEX_TYPES)},
+                {"source": "EUR-Lex CELLAR Italian secondary legislation"},
                 max_chars,
             )
+            eurlex_types = _eurlex_types(stage / "eurlex")
+            configs["eurlex"]["provenance"]["doc_types"] = eurlex_types
+            write_json(stage / "eurlex" / "dataset.json", configs["eurlex"])
         conditions = files("italia_corpus").joinpath(SOURCE_CONDITIONS)
         (stage / SOURCE_CONDITIONS).write_bytes(conditions.read_bytes())
-        (stage / "README.md").write_text(_card(set(configs)), encoding="utf-8")
+        (stage / "README.md").write_text(
+            _card(set(configs), eurlex_types=eurlex_types), encoding="utf-8"
+        )
         if destination.is_dir():
             destination.rmdir()
         stage.rename(destination)
@@ -916,7 +949,18 @@ def _verify_stage(destination: Path) -> dict[str, dict]:
                 _verify_parquet(config_dir, metadata)
                 configs[config] = metadata
         card = (destination / "README.md").read_text(encoding="utf-8")
-        if not configs or card not in (_card(set(configs)), _card(set(configs), None)):
+        declared = None
+        if "eurlex" in configs:
+            declared = _declared_eurlex_types(configs["eurlex"])
+            actual = _eurlex_types(destination / "eurlex")
+            # Older stages declared every supported type. Correct only the upload copy.
+            if declared not in (actual, list(EURLEX_TYPES)):
+                raise ValueError("Invalid staged EUR-Lex document types")
+            configs["eurlex"]["provenance"]["doc_types"] = actual
+        if not configs or card not in (
+            _card(set(configs), eurlex_types=declared),
+            _card(set(configs), None, eurlex_types=declared),
+        ):
             raise ValueError("Missing or invalid staged dataset card")
         conditions = files("italia_corpus").joinpath(SOURCE_CONDITIONS)
         if (destination / SOURCE_CONDITIONS).read_bytes() != conditions.read_bytes():
@@ -926,7 +970,7 @@ def _verify_stage(destination: Path) -> dict[str, dict]:
         raise InvalidHfStage(f"Invalid Hugging Face stage: {exc}") from None
 
 
-def _upload(destination: Path, configs: set[str], repo_id: str, token: str) -> str:
+def _upload(destination: Path, configs: dict[str, dict], repo_id: str, token: str) -> str:
     try:
         from huggingface_hub import CommitOperationAdd, HfApi
         from huggingface_hub.errors import HfHubHTTPError, RepositoryNotFoundError
@@ -945,17 +989,30 @@ def _upload(destination: Path, configs: set[str], repo_id: str, token: str) -> s
                 raise ValueError("Hugging Face response lacks dataset revision or file list")
             remote_files = {file.rfilename for file in info.siblings}
             published = {config for config in CONFIGS if set(_config_files(config)) <= remote_files}
-            paths = [SOURCE_CONDITIONS]
-            for config in CONFIGS:
-                if config in configs:
-                    paths.extend(_config_files(config))
+            eurlex = configs.get("eurlex")
+            if "eurlex" in published and eurlex is None:
+                # Read the same revision we are about to extend, including on conflict retries.
+                manifest = api.hf_hub_download(
+                    repo_id, "eurlex/dataset.json", repo_type="dataset", revision=info.sha,
+                )
+                eurlex = load_json(Path(manifest))
+            paths: dict[str, Path | bytes] = {SOURCE_CONDITIONS: destination / SOURCE_CONDITIONS}
+            for config in configs:
+                for name in _config_files(config):
+                    paths[name] = destination / name
+            if "eurlex" in configs:
+                summary = json.dumps(eurlex, ensure_ascii=False, sort_keys=True, indent=2)
+                paths["eurlex/dataset.json"] = (summary + "\n").encode()
             operations = [
-                CommitOperationAdd(path_in_repo=name, path_or_fileobj=destination / name)
-                for name in paths
+                CommitOperationAdd(path_in_repo=name, path_or_fileobj=content)
+                for name, content in paths.items()
             ]
             operations.append(CommitOperationAdd(
                 path_in_repo="README.md",
-                path_or_fileobj=_card(configs | published, repo_id).encode("utf-8")
+                path_or_fileobj=_card(
+                    set(configs) | published, repo_id,
+                    eurlex_types=_declared_eurlex_types(eurlex) if eurlex is not None else None,
+                ).encode("utf-8")
             ))
             try:
                 return str(api.create_commit(
@@ -1029,7 +1086,7 @@ def publish_hf(
     if not dry_run:
         started = time.monotonic()
         try:
-            result["commit_url"] = _upload(destination, set(configs), repo_id, token)
+            result["commit_url"] = _upload(destination, configs, repo_id, token)
         finally:
             logger.info("Hugging Face upload attempt took %.1fs (%d staged bytes)",
                         time.monotonic() - started, stage_bytes)
