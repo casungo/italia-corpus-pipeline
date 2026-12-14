@@ -1759,3 +1759,62 @@ def test_publish_history_pushes_in_batches_resumes_and_fails_closed(tmp_path, mo
     run_git(["push", "origin", "history"], str(diverged))
     with pytest.raises(RuntimeError, match="rejected|non-fast-forward|fetch first"):
         runner._publish_history(history_root)
+
+
+def test_prune_history_cache_removes_stale_editions_and_preserves_direct_xml(tmp_path):
+    fingerprints = {"Codici-M": {"etag": "e1", "length": 100}}
+    sources = {"Codici-M": "a" * 64}
+    active_token = hashlib.sha256(
+        json.dumps(fingerprints["Codici-M"], sort_keys=True).encode()
+    ).hexdigest()
+    current_edition = hashlib.sha256(
+        json.dumps(sources, sort_keys=True).encode()
+    ).hexdigest()
+
+    active_arch = tmp_path / "archives" / active_token
+    stale_arch = tmp_path / "archives" / ("0" * 64)
+    active_arch.mkdir(parents=True)
+    stale_arch.mkdir(parents=True)
+    (active_arch / "Codici-M.zip").write_bytes(b"active")
+    (stale_arch / "Codici-M.zip").write_bytes(b"stale-zip-bytes")
+
+    direct_bytes = b"<akomaNtoso>verified-direct</akomaNtoso>"
+    direct_sha = hashlib.sha256(direct_bytes).hexdigest()
+    old_edition = tmp_path / "sources" / ("1" * 64)
+    (old_edition / "subcol").mkdir(parents=True)
+    (old_edition / "subcol" / "030U1398-2026-11-18.xml").write_bytes(direct_bytes)
+    (old_edition / "unused.xml").write_bytes(b"unused")
+    (tmp_path / "sources" / current_edition).mkdir(parents=True)
+
+    with sqlite3.connect(tmp_path / "history.sqlite") as db:
+        db.execute("CREATE TABLE versions (archive TEXT, member TEXT, source_sha256 TEXT)")
+        db.execute(
+            "INSERT INTO versions VALUES ('direct', '030U1398-2026-11-18.xml', ?)",
+            (direct_sha,),
+        )
+        removed_arch, removed_src, reclaimed = sync._prune_history_cache(
+            tmp_path, db, fingerprints, sources
+        )
+        assert removed_arch == 1
+        assert removed_src == 1
+        assert reclaimed > 0
+        assert (active_arch / "Codici-M.zip").is_file()
+        assert not stale_arch.exists()
+        assert not old_edition.exists()
+        preserved = tmp_path / "sources" / current_edition / "030U1398-2026-11-18.xml"
+        assert preserved.read_bytes() == direct_bytes
+
+        # If a referenced direct XML is missing everywhere, older source dirs are not pruned.
+        other_old = tmp_path / "sources" / ("2" * 64)
+        other_old.mkdir(parents=True)
+        (other_old / "other.xml").write_bytes(b"other")
+        db.execute(
+            "INSERT INTO versions VALUES ('direct', 'missing.xml', ?)",
+            ("f" * 64,),
+        )
+        removed_arch2, removed_src2, _ = sync._prune_history_cache(
+            tmp_path, db, fingerprints, sources
+        )
+        assert removed_arch2 == 0
+        assert removed_src2 == 0
+        assert other_old.is_dir()

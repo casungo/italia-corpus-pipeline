@@ -2943,3 +2943,84 @@ def test_release_full_text_search_across_batches_and_article_versions(tmp_path, 
     assert [row["urn"] for row in json.loads(capsys.readouterr().out)] == [
         f"urn:{i}" for i in range(7)
     ]
+
+
+def test_recover_missing_from_history_restores_omitted_act_and_fails_closed(tmp_path: Path) -> None:
+    from italia_corpus.history_sync import _key
+
+    xml = (Path(__file__).parent / "fixtures/complex.xml").read_text(encoding="utf-8")
+    discovered = discover_candidate("DPR", "V", "sample.xml", xml.encode("utf-8"), ConversionReport())
+    assert discovered is not None
+    urn = discovered.metadata.urn
+    code = discovered.metadata.codice_redazionale
+    assert urn and code
+
+    source_dir = tmp_path / "baseline"
+    (source_dir / "collections").mkdir(parents=True)
+    (source_dir / "collections" / "dpr.json").write_text(
+        json.dumps({"urns": [urn]}), encoding="utf-8"
+    )
+    previous = {"by_collection": {"DPR": {"converted": 1}}}
+    published = {urn: {"path": discovered.repo_path}}
+
+    history_root = tmp_path / "history"
+    archive_name = f"{_key('DPR')}-M"
+    fingerprint = {"etag": "dpr-m", "length": 123}
+    token = hashlib.sha256(json.dumps(fingerprint, sort_keys=True).encode()).hexdigest()
+    archive_dir = history_root / "archives" / token
+    archive_dir.mkdir(parents=True)
+    member = f"DPR_20000630_230/2000-08-22_{code}_VIGENZA_2020-06-30_V6.xml"
+    xml_bytes = xml.encode("utf-8")
+    with zipfile.ZipFile(archive_dir / f"{archive_name}.zip", "w") as zf:
+        zf.writestr(member, xml_bytes)
+    md = akn_xml_to_markdown(xml, {}, discovered.repo_path)[1].encode("utf-8")
+    md_sha = hashlib.sha256(md).hexdigest()
+    src_sha = hashlib.sha256(xml_bytes).hexdigest()
+
+    with sqlite3.connect(history_root / "history.sqlite") as db:
+        db.execute(
+            "CREATE TABLE versions (archive TEXT, member TEXT, code TEXT, urn TEXT, day TEXT, "
+            "event TEXT, source_sha256 TEXT, markdown_sha256 TEXT, markdown BLOB, "
+            "publication TEXT NOT NULL DEFAULT '')"
+        )
+        db.execute(
+            "INSERT INTO versions VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (archive_name, member, code, urn, "2020-06-30", "versione", src_sha, md_sha, zlib.compress(md), "2000-08-22"),
+        )
+    (history_root / "state.json").write_text(
+        json.dumps({
+            "events": {f"{code}/2020-06-30/versione": [urn, "body", md_sha]},
+            "publications": {code: "2000-08-22"},
+        }),
+        encoding="utf-8",
+    )
+    history_report = {"fingerprints": {archive_name: fingerprint}, "sources": {archive_name: "0" * 64}}
+
+    memberships: dict[str, set[str]] = {"DPR": set()}
+    retained: list[pipeline.Candidate] = []
+    report = ConversionReport()
+
+    def retain(cands: list[pipeline.Candidate]) -> None:
+        for cand in cands:
+            memberships.setdefault(cand.collection, set()).add(cand.metadata.urn or "")
+            retained.append(cand)
+
+    recovered = pipeline._recover_missing_from_history(
+        memberships, previous, source_dir, published, history_root, history_report, retain, report,
+    )
+    assert recovered == 1
+    assert urn in memberships["DPR"]
+    assert len(retained) == 1 and retained[0].metadata.urn == urn
+    assert pipeline._detect_collection_fallbacks(memberships, previous, source_dir, published)[0] == []
+
+    # Fail-closed: if the verified archive is missing, the act is NOT restored and FALLBACK still triggers.
+    (archive_dir / f"{archive_name}.zip").unlink()
+    memberships_fail: dict[str, set[str]] = {"DPR": set()}
+    retained_fail: list[pipeline.Candidate] = []
+    recovered_fail = pipeline._recover_missing_from_history(
+        memberships_fail, previous, source_dir, published, history_root, history_report,
+        lambda cands: retained_fail.extend(cands), ConversionReport(),
+    )
+    assert recovered_fail == 0
+    assert retained_fail == []
+    assert pipeline._detect_collection_fallbacks(memberships_fail, previous, source_dir, published)[0] == ["DPR"]

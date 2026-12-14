@@ -669,12 +669,12 @@ def run_normattiva_loop(root_path: str, download_cache: Path) -> None:
     if run_at and (
         not history
         or (download_cache / "history/state.json").exists()
-        or (stop_at and time.monotonic() >= (_deadline_monotonic(stop_at, "NORMATTIVA_STOP_AT") or 0.0))
+        or (stop_at and time.monotonic() >= (_deadline_monotonic(stop_at, "NORMATTIVA_STOP_AT", run_at=run_at) or 0.0))
     ):
         wait_for_next_check()
     while True:
         _touch_heartbeat(heartbeat)
-        deadline = _deadline_monotonic(stop_at, "NORMATTIVA_STOP_AT")
+        deadline = _deadline_monotonic(stop_at, "NORMATTIVA_STOP_AT", run_at=run_at)
         if PUBLISH_TARGET != "local":
             _retry_hf_publication(Path(root_path), heartbeat, deadline_monotonic=deadline)
         _touch_heartbeat(heartbeat)
@@ -752,15 +752,20 @@ def _parse_hhmm(name: str, value: str) -> tuple[int, int]:
     return hour, minute
 
 
-def _deadline_monotonic(stop_at: str, name: str) -> float | None:
+def _deadline_monotonic(stop_at: str, name: str, *, run_at: str = "") -> float | None:
     if not stop_at:
         return None
     hour, minute = _parse_hhmm(name, stop_at)
     now_wall = time.time()
     now_mono = time.monotonic()
-    target = datetime.fromtimestamp(now_wall).replace(
-        hour=hour, minute=minute, second=0, microsecond=0,
-    )
+    current = datetime.fromtimestamp(now_wall)
+    target = current.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    if run_at:
+        run_hour, run_minute = _parse_hhmm("RUN_AT", run_at)
+        if (hour, minute) <= (run_hour, run_minute) and (current.hour, current.minute) >= (
+            run_hour, run_minute
+        ):
+            target += timedelta(days=1)
     remaining = time.mktime(target.timetuple()) - now_wall
     return now_mono + remaining
 
@@ -1113,7 +1118,7 @@ def run_gazzetta_archive_loop(
     while True:
         _touch_heartbeat(heartbeat)
         effective_ref = normattiva_reference or _normattiva_reference_path()
-        deadline = _deadline_monotonic(stop_at, "GAZZETTA_STOP_AT")
+        deadline = _deadline_monotonic(stop_at, "GAZZETTA_STOP_AT", run_at=run_at)
         _retry_archive_hf_publication(
             destination,
             heartbeat,
@@ -1284,7 +1289,7 @@ def run_eurlex_archive_loop(
         wait_for_next_check()
     while True:
         _touch_heartbeat(heartbeat)
-        deadline = _deadline_monotonic(stop_at, "EURLEX_STOP_AT")
+        deadline = _deadline_monotonic(stop_at, "EURLEX_STOP_AT", run_at=run_at)
         _retry_archive_hf_publication(
             destination,
             heartbeat,

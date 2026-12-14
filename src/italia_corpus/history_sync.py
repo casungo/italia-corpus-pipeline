@@ -6,6 +6,7 @@ import fcntl
 import hashlib
 import json
 import re
+import shutil
 import sqlite3
 import time
 import zlib
@@ -632,6 +633,98 @@ def sync_history(
         )
 
 
+def _dir_size(path: Path) -> int:
+    total = 0
+    for item in path.rglob("*"):
+        if item.is_file() and not item.is_symlink():
+            try:
+                total += item.stat().st_size
+            except OSError:
+                pass
+    return total
+
+
+def _find_matching_file(directory: Path, member: str, expected_sha256: str) -> Path | None:
+    candidates = [directory / member]
+    if directory.is_dir():
+        candidates.extend(
+            sorted(sub / member for sub in directory.iterdir() if sub.is_dir())
+        )
+    for candidate in candidates:
+        if candidate.is_file() and sha256_file(candidate) == expected_sha256:
+            return candidate
+    return None
+
+
+def _prune_history_cache(
+    root: Path, db: sqlite3.Connection, fingerprints: dict, sources: dict[str, str],
+) -> tuple[int, int, int]:
+    """Remove stale archive/source editions while preserving every referenced direct XML."""
+    removed_archives = 0
+    removed_sources = 0
+    reclaimed = 0
+
+    archives_dir = root / "archives"
+    if archives_dir.is_dir() and fingerprints:
+        active_tokens = {
+            hashlib.sha256(json.dumps(probe, sort_keys=True).encode()).hexdigest()
+            for probe in fingerprints.values()
+        }
+        for entry in sorted(archives_dir.iterdir()):
+            if entry.is_dir() and entry.name not in active_tokens:
+                reclaimed += _dir_size(entry)
+                shutil.rmtree(entry)
+                removed_archives += 1
+
+    sources_dir = root / "sources"
+    if sources_dir.is_dir() and sources:
+        current_edition = hashlib.sha256(
+            json.dumps(sources, sort_keys=True).encode()
+        ).hexdigest()
+        current_dir = sources_dir / current_edition
+        needed_direct = [
+            (member, ssha)
+            for member, ssha in db.execute(
+                "SELECT member, source_sha256 FROM versions WHERE archive='direct'"
+            )
+            if member and "/" not in member and ".." not in member
+        ]
+        prior_dirs = sorted(
+            sub for sub in sources_dir.iterdir() if sub.is_dir() and sub.name != current_edition
+        )
+        preserved = True
+        for member, ssha in needed_direct:
+            if _find_matching_file(current_dir, member, ssha) is not None:
+                continue
+            found = None
+            for prior in prior_dirs:
+                found = _find_matching_file(prior, member, ssha)
+                if found is not None:
+                    break
+            if found is None:
+                preserved = False
+                continue
+            current_dir.mkdir(parents=True, exist_ok=True)
+            target = current_dir / member
+            tmp = target.with_suffix(".tmp")
+            shutil.copy2(found, tmp)
+            tmp.replace(target)
+        if preserved:
+            for prior in prior_dirs:
+                reclaimed += _dir_size(prior)
+                shutil.rmtree(prior)
+                removed_sources += 1
+
+    if removed_archives or removed_sources:
+        logger.info(
+            "Pruned history cache: removed %d stale archive dirs and %d old source edition dirs (%.1f MB reclaimed)",
+            removed_archives,
+            removed_sources,
+            reclaimed / (1024 * 1024),
+        )
+    return removed_archives, removed_sources, reclaimed
+
+
 def _sync(
     root: Path,
     until: date,
@@ -743,6 +836,8 @@ def _sync(
                     raise SnapshotDeadlineReached("history_advance")
                 report.update(sources=sources, fingerprints=fingerprints)
                 result = _advance(db, root, events, report, dry_run)
+            if not dry_run and download and not selected:
+                _prune_history_cache(root, db, result["fingerprints"], result["sources"])
             if not dry_run:
                 (root / "failure.json").unlink(missing_ok=True)
             logger.info(

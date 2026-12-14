@@ -895,6 +895,139 @@ def _detect_collection_fallbacks(
     return sorted(fallbacks), per_collection
 
 
+_MAX_HISTORY_RECOVERY_PER_COLLECTION = 50
+
+
+def _recover_missing_from_history(
+    memberships: dict[str, set[str]],
+    previous: dict,
+    source_dir: Path,
+    published: dict | None,
+    history_root: Path,
+    history_report: dict,
+    retain: Callable[[list[Candidate]], None],
+    report: ConversionReport,
+) -> int:
+    """Restore collection-omitted published URNs from verified history archives (fail-closed)."""
+    import sqlite3
+    import zlib
+    from contextlib import closing
+
+    from .history import event_time
+    from .history_sync import _key
+
+    db_path = history_root / "history.sqlite"
+    state_path = history_root / "state.json"
+    if not db_path.is_file() or not state_path.is_file():
+        return 0
+    if published is None:
+        published = _load_published_documents(source_dir)
+
+    missing_by_collection: dict[str, set[str]] = {}
+    for collection, counts in previous.get("by_collection", {}).items():
+        if int(counts.get("converted", 0)) <= 0:
+            continue
+        slug = "-".join(collection.casefold().split())
+        membership = source_dir / "collections" / f"{slug}.json"
+        if not membership.is_file():
+            continue
+        published_urns = set(json.loads(membership.read_text(encoding="utf-8"))["urns"])
+        if published is not None:
+            published_urns.intersection_update(published)
+        missing = published_urns - memberships.get(collection, set())
+        if 0 < len(missing) <= _MAX_HISTORY_RECOVERY_PER_COLLECTION:
+            missing_by_collection[collection] = missing
+    if not missing_by_collection:
+        return 0
+
+    needed_urns = {urn for urns in missing_by_collection.values() for urn in urns}
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    publications = state.get("publications", {})
+    newest_by_urn: dict[str, tuple[str, str, str, str, str]] = {}
+    for key, record in state["events"].items():
+        urn = record[0]
+        if urn not in needed_urns:
+            continue
+        stem, day, _event = key.split("/", 2)
+        code = stem.split("-", 1)[0]
+        pub = publications.get(stem, "")
+        current = newest_by_urn.get(urn)
+        if current is None or event_time(day) > event_time(current[0]):
+            newest_by_urn[urn] = (day, record[2], code, pub, stem)
+    del state
+
+    recovered = 0
+    with closing(sqlite3.connect(db_path)) as db:
+        db.execute("CREATE INDEX IF NOT EXISTS by_markdown ON versions(markdown_sha256)")
+        db.execute(
+            "CREATE INDEX IF NOT EXISTS versions_identity ON versions(urn, code, publication)"
+        )
+        for collection, missing_urns in sorted(missing_by_collection.items()):
+            col_key = _key(collection)
+            for urn in sorted(missing_urns):
+                row = None
+                day = ""
+                md_sha = ""
+                ev = newest_by_urn.get(urn)
+                if ev is not None:
+                    day, md_sha, code, pub, _ = ev
+                    row = db.execute(
+                        "SELECT archive, member, source_sha256, markdown, day FROM versions "
+                        "WHERE markdown_sha256=? AND urn=? AND code=? "
+                        "AND (publication=? OR archive IN ('direct','Codici-M+586'))",
+                        (md_sha, urn, code, pub),
+                    ).fetchone()
+                if row is None:
+                    row = db.execute(
+                        "SELECT archive, member, source_sha256, markdown, day FROM versions "
+                        "WHERE archive IN (?, ?) AND urn=? ORDER BY day DESC LIMIT 1",
+                        (f"{col_key}-M", f"{col_key}-O", urn),
+                    ).fetchone()
+                if row is None:
+                    continue
+                archive, member, source_sha256, blob, row_day = row
+                day = day or row_day
+                raw_md = zlib.decompress(blob)
+                if md_sha and hashlib.sha256(raw_md).hexdigest() != md_sha:
+                    continue
+                try:
+                    xml = _verified_source_xml(
+                        history_root,
+                        history_report,
+                        archive,
+                        member,
+                        f"{collection}/{urn}",
+                        day,
+                        source_sha256,
+                    )
+                except QualityGateError as exc:
+                    logger.warning("Cannot recover omitted %s/%s from history: %s", collection, urn, exc)
+                    continue
+                source_format = "O" if archive.endswith("-O") else "V"
+                scratch_report = ConversionReport()
+                candidate = discover_candidate(
+                    collection,
+                    source_format,
+                    f"{collection}/verified/{member}",
+                    xml.encode("utf-8"),
+                    scratch_report,
+                )
+                if candidate is None or candidate.metadata.urn != urn:
+                    continue
+                retain([candidate])
+                report.xml_received += 1
+                report.increment(collection, "xml_received", 1)
+                recovered += 1
+                logger.warning(
+                    "RECOVERED_MISSING %s (%s): restored omitted act from verified history (%s on %s)",
+                    collection,
+                    candidate.metadata.codice_redazionale or urn,
+                    archive,
+                    day,
+                )
+    return recovered
+
+
 def _carry_document(
     source_dir: Path, snapshot: Path, urn: str, path: str,
     report: ConversionReport, carried_index: dict[str, str],
@@ -1666,6 +1799,17 @@ def publish_normattiva_snapshot(
         fallback_collections: list[str] = []
         per_collection_urns: dict[str, int] = {}
         if previous is not None:
+            if history_report is not None:
+                _recover_missing_from_history(
+                    memberships,
+                    previous,
+                    source_dir,
+                    published,
+                    cache_root / "history",
+                    history_report,
+                    retain,
+                    report,
+                )
             fallback_collections, per_collection_urns = _detect_collection_fallbacks(
                 memberships, previous, source_dir, published
             )

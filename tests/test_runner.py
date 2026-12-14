@@ -988,3 +988,36 @@ def test_archive_hf_publish_is_deferred_past_daily_cutoff(
     hf_state = json.loads(heartbeat.with_name(".hf-state.json").read_text())
     assert hf_state["pending_watermark"] is not None
     assert hf_state["published_watermark"] is None
+
+
+def test_deadline_monotonic_handles_overnight_windows(monkeypatch: pytest.MonkeyPatch) -> None:
+    from datetime import datetime as real_datetime
+
+    def set_now(dt: real_datetime) -> None:
+        wall = dt.timestamp()
+        monkeypatch.setattr(runner.time, "time", lambda: wall)
+        monkeypatch.setattr(runner.time, "monotonic", lambda: 1000.0)
+
+    # Overnight window 20:00 -> 08:00: at 20:05 the deadline is tomorrow 08:00 (+11h55m).
+    set_now(real_datetime(2026, 12, 14, 20, 5, 0))
+    deadline = runner._deadline_monotonic("08:00", "NORMATTIVA_STOP_AT", run_at="20:00")
+    assert deadline is not None
+    assert round(deadline - 1000.0) == 11 * 3600 + 55 * 60
+
+    # After midnight at 02:00: deadline is today 08:00 (+6h).
+    set_now(real_datetime(2026, 12, 15, 2, 0, 0))
+    deadline = runner._deadline_monotonic("08:00", "NORMATTIVA_STOP_AT", run_at="20:00")
+    assert deadline is not None
+    assert round(deadline - 1000.0) == 6 * 3600
+
+    # Past morning cutoff at 08:05: deadline is in the past (-5m).
+    set_now(real_datetime(2026, 12, 15, 8, 5, 0))
+    deadline = runner._deadline_monotonic("08:00", "NORMATTIVA_STOP_AT", run_at="20:00")
+    assert deadline is not None
+    assert round(deadline - 1000.0) == -5 * 60
+
+    # Same-day window 09:00 -> 18:00 stays unchanged.
+    set_now(real_datetime(2026, 12, 14, 18, 5, 0))
+    deadline = runner._deadline_monotonic("18:00", "NORMATTIVA_STOP_AT", run_at="09:00")
+    assert deadline is not None
+    assert round(deadline - 1000.0) == -5 * 60
