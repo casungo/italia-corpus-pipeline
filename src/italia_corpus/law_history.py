@@ -19,8 +19,14 @@ from .config import logger
 from .converter import Candidate, ConversionReport, discover_candidate
 from .frontmatter import parse_frontmatter
 from .snapshot import QualityGateError
+from .supplemental import GAZZETTA_COLLECTION, NORMATTIVA_COLLECTION
 
 ROME = ZoneInfo("Europe/Rome")
+
+# Acts imported by the supplemental channel are fail-closed at acquisition
+# (identity, wording source and article gates) and are deliberately outside
+# the dated verified history: the snapshot commit is their record.
+_SUPPLEMENTAL_COLLECTIONS = frozenset({NORMATTIVA_COLLECTION, GAZZETTA_COLLECTION})
 
 
 @dataclass(frozen=True)
@@ -53,6 +59,42 @@ def _body(markdown: str) -> str:
     # Frontmatter, anchor attributes and link destinations can change on a re-render.
     body = markdown.partition("\n---\n")[2]
     return re.sub(r"\]\([^)]+\)", "]", re.sub(r"<a [^>]+></a>", "", body)).strip()
+
+
+def _plain(body: str) -> str:
+    """Content-only text, stable across renderer versions.
+
+    Takes the ``_body`` form. Renderer evolution legitimately reformats the
+    same legal text (table cells gained ``<br>`` glue and ``\\|`` escaping,
+    ``<sup>``/``<sub>`` became tags, whitespace runs move, and the two
+    Normattiva channels space ``«quoted passages»`` and their ``[linked]``
+    citations differently). Comparisons between a stored verified version and
+    a file rendered at another time must judge the wording, not the markup:
+    every word, number and punctuation mark still compares equal-or-not, so a
+    reworded act keeps failing.
+    """
+    body = re.sub(r"</?su[bp]>", "", body)
+    body = body.replace("<br>", " ").replace("\\|", "|")
+    body = re.sub(r"\s+", " ", body).strip()
+    return re.sub(r"\s*([«»\[\]])\s*", r"\1", body)
+
+
+def _act_key(candidate: Candidate) -> tuple[str, str, str]:
+    """Identity the verified history records for a snapshot act."""
+    fm = candidate.metadata
+    published = _publication(fm.data_pubblicazione)
+    if published:
+        publication = published.date().isoformat()
+    else:
+        from .history import _identity
+
+        publication, _, _ = _identity(candidate.member_name or candidate.xml_path.name)
+    return (fm.urn or "", fm.codice_redazionale or "", publication)
+
+
+def same_wording(first: str, second: str) -> bool:
+    """True when two markdown renditions carry the same legal wording."""
+    return _plain(_body(first)) == _plain(_body(second))
 
 
 def _starts_on_entry(
@@ -201,6 +243,26 @@ def act_revisions(
     return list(reversed(revisions))
 
 
+def _verified_text(
+    db: sqlite3.Connection, identity: tuple[str, str, str], body: str
+) -> bool:
+    """True when the versions table vouches for this exact wording.
+
+    The dated timeline starts at 1970 and keeps one event per text change, so
+    an act's original text (or an unchanged re-render of it) can have no event
+    while the versions table still vouches for the same wording.
+    """
+    plain = _plain(body)
+    rows = db.execute(
+        "SELECT markdown FROM versions WHERE urn=? AND code=? AND publication=? "
+        "OR (archive IN ('direct','Codici-M+586') AND urn=? AND code=?)",
+        (*identity, identity[0], identity[1]),
+    )
+    return any(
+        _plain(_body(zlib.decompress(blob).decode())) == plain for (blob,) in rows
+    )
+
+
 def _verified_revisions(
     db: sqlite3.Connection,
     events: list[tuple[str, str, str]],
@@ -212,9 +274,21 @@ def _verified_revisions(
 ) -> list[ActRevision]:
     """Use only the suffix after the previous snapshot's verified text."""
     from .history import event_time
+    from .history_review import BASELINE_EXCEPTIONS
 
+    plain_before = _plain(before_body) if before_body is not None else None
+    plain_after = _plain(after_body)
+    baseline_cutoff: date | None = None
+    if before_body is not None:
+        audited = BASELINE_EXCEPTIONS.get(
+            (identity[0], identity[1], hashlib.sha256(before_body.encode()).hexdigest())
+        )
+        if audited is not None and audited.expires >= datetime.now(ROME).date():
+            baseline_cutoff = date.fromisoformat(audited.after_day)
     revisions: list[ActRevision] = []
-    for day, event, digest in sorted(events, key=lambda e: event_time(e[0]), reverse=True):
+    for index, (day, event, digest) in enumerate(
+        sorted(events, key=lambda e: event_time(e[0]), reverse=True)
+    ):
         when = event_time(day)
         if when.date() > until:
             raise QualityGateError(f"{path}: history is newer than snapshot")
@@ -229,15 +303,36 @@ def _verified_revisions(
         if hashlib.sha256(raw).hexdigest() != digest:
             raise QualityGateError(f"{path}: corrupted verified version on {day}")
         markdown = raw.decode()
-        body = _body(markdown)
-        if not revisions and body != after_body:
+        body = _plain(_body(markdown))
+        if index == 0 and body != plain_after:
             raise QualityGateError(f"{path}: snapshot differs from verified history")
-        if before_body is not None and body == before_body:
+        if plain_before is not None and body == plain_before:
+            break
+        if baseline_cutoff is not None and when.date() <= baseline_cutoff:
+            logger.warning(
+                "BASELINE_EXCEPTION %s: stopping at audited %s baseline (%d revisions)",
+                path, baseline_cutoff.isoformat(), len(revisions),
+            )
             break
         revisions.append(ActRevision(when, event, path, identity[0], markdown, len(day) == 10))
     else:
-        if before_body is not None or not revisions:
+        if before_body is None:
+            # A brand-new act needs either a verified event trail or wording
+            # the versions table vouches for: a pre-1970 act re-rendered on a
+            # new path has no event while its text stays a verified version.
+            if not revisions and not _verified_text(db, identity, after_body):
+                raise QualityGateError(f"{path}: cannot connect snapshot to verified history")
+        elif baseline_cutoff is not None:
+            if not revisions and not _verified_text(db, identity, after_body):
+                raise QualityGateError(f"{path}: snapshot differs from verified history")
+            logger.warning(
+                "BASELINE_EXCEPTION %s: accepted audited %s baseline (%d revisions)",
+                path, baseline_cutoff.isoformat(), len(revisions),
+            )
+        elif not _verified_text(db, identity, before_body):
             raise QualityGateError(f"{path}: cannot connect snapshot to verified history")
+        elif not revisions and plain_after != plain_before and not _verified_text(db, identity, after_body):
+            raise QualityGateError(f"{path}: snapshot differs from verified history")
     return list(reversed(revisions))
 
 
@@ -267,20 +362,8 @@ def snapshot_revisions(
     verified: dict[tuple[str, str, str], list[tuple[str, str, str]]] = {}
     index = {}
     if history_root:
-        def act_key(candidate: Candidate) -> tuple[str, str, str]:
-            fm = candidate.metadata
-            published = _publication(fm.data_pubblicazione)
-            if published:
-                publication = published.date().isoformat()
-            else:
-                from .history import _identity
-
-                publication, _, _ = _identity(candidate.member_name or candidate.xml_path.name)
-            return (fm.urn or "", fm.codice_redazionale or "", publication)
-
         verified = {
-            act_key(c): []
-            for c in changed if c.metadata.fonte == "Normattiva"
+            _act_key(c): [] for c in changed if c.metadata.fonte == "Normattiva"
         }
         state = json.loads((history_root / "state.json").read_text())
         publications = state.get("publications", {})
@@ -302,6 +385,8 @@ def snapshot_revisions(
             before = old.read_text(encoding="utf-8") if old.exists() else ""
             after = (snapshot / path).read_text(encoding="utf-8")
             if history_root and candidate.metadata.fonte == "Normattiva":
+                if candidate.collection in _SUPPLEMENTAL_COLLECTIONS:
+                    continue
                 before_body, after_body = _body(before), _body(after)
                 if before_body == after_body:
                     continue
@@ -312,7 +397,10 @@ def snapshot_revisions(
                     db.execute(
                         "CREATE INDEX IF NOT EXISTS by_markdown ON versions(markdown_sha256)"
                     )
-                identity = act_key(candidate)
+                    db.execute(
+                        "CREATE INDEX IF NOT EXISTS versions_identity ON versions(urn, code, publication)"
+                    )
+                identity = _act_key(candidate)
                 revisions.extend(
                     _verified_revisions(
                         db,

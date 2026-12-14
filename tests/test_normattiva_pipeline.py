@@ -6,10 +6,12 @@ import hashlib
 import io
 import json
 import logging
+import shutil
 import sqlite3
 import subprocess
 import sys
 import zipfile
+import zlib
 from dataclasses import replace
 from pathlib import Path
 
@@ -375,6 +377,406 @@ def test_quality_gate_requires_exact_aggregate_exception_count(tmp_path: Path) -
     report.skipped = 1
     with pytest.raises(QualityGateError):
         validate_report(report, exceptions_path=exceptions)
+
+
+def test_total_regression_exception_needs_exact_new_value(tmp_path: Path) -> None:
+    """Normattiva sostitui' ORIGINALE con VIGENZA per sei collezioni a novembre 2026:
+    i testi di vigenza contengono meno riferimenti dei testi originali, quindi la
+    transizione una-tantum passa solo con l'eccezione a valore esatto; ogni altro
+    valore resta fail-closed."""
+    previous = {"counts": {
+        "acts": 191049, "articles": 938354,
+        "internal_links": 949778, "external_links": 281691,
+    }}
+
+    def report(internal: int) -> ConversionReport:
+        return ConversionReport(
+            xml_received=2, converted=191049, urns=191049, editorial_codes=191049,
+            articles=940000, internal_links=internal, external_links=200000,
+        )
+
+    exceptions = tmp_path / "exceptions.json"
+    exceptions.write_text(json.dumps([{
+        "metric": "internal_links",
+        "collection": "*",
+        "expected_value": 908284,
+        "reason": "Normattiva switched ORIGINALE collections to VIGENZA",
+        "expires": "2999-01-01",
+    }]))
+    validate_report(report(908284), previous, exceptions_path=exceptions)
+    with pytest.raises(QualityGateError, match="internal_links regressed from 949778"):
+        validate_report(report(908283), previous, exceptions_path=exceptions)
+    with pytest.raises(QualityGateError, match="internal_links regressed from 949778"):
+        validate_report(report(908284), previous)
+
+
+def test_total_regression_exception_expires(tmp_path: Path) -> None:
+    previous = {"counts": {"acts": 2, "articles": 10, "internal_links": 100, "external_links": 10}}
+    report = ConversionReport(
+        xml_received=2, converted=2, urns=2, editorial_codes=2, articles=10,
+        internal_links=90, external_links=10,
+    )
+    exceptions = tmp_path / "exceptions.json"
+    exceptions.write_text(json.dumps([{
+        "metric": "internal_links",
+        "collection": "*",
+        "expected_value": 90,
+        "reason": "one-time source format transition",
+        "expires": "2000-01-01",
+    }]))
+    with pytest.raises(QualityGateError, match="internal_links regressed from 100 to 90"):
+        validate_report(report, previous, exceptions_path=exceptions)
+
+
+def test_vigenza_render_loses_no_source_reference(tmp_path: Path) -> None:
+    """Il calo dei link interni dipende solo dalla fonte (la VIGENZA contiene meno
+    <ref> dell'ORIGINALE): il renderer non deve mai perdere un ref di nessuna delle
+    due forme. Ogni <ref> con href diventa esattamente un link markdown."""
+    origin = (
+        '<akomaNtoso xmlns="http://docs.oasis-open.org/legaldocml/ns/akn/3.0">'
+        '<act name="monovigente"><meta><identification source="#src">'
+        '<FRBRWork><FRBRthis value="/akn/it/act/legge/stato/2012-12-24/228/!main"/>'
+        '<FRBRalias name="urn:nir" value="urn:nir:stato:legge:2012-12-24;228"/></FRBRWork>'
+        '<FRBRExpression><FRBRdate date="2012-12-29"/></FRBRExpression>'
+        "</identification></meta><mainBody><article eId=\"art_1\"><num>Art. 1.</num>"
+        "<paragraph><content><p>Riferimento all'"
+        '<ref eId="r1" href="/akn/it/act/legge/stato/2009-12-31/196/!main#art_11">legge 196/2009</ref>'
+        " e all'<ref eId=\"r2\" href=\"/akn/it/act/legge/stato/1989-03-09/88/!main\">legge 88/1989</ref>"
+        ".</p></content></paragraph></article></mainBody></act></akomaNtoso>"
+    )
+    vigenza = (
+        '<akomaNtoso xmlns="http://docs.oasis-open.org/legaldocml/ns/akn/3.0">'
+        '<act name="monovigente"><meta><identification source="#src">'
+        '<FRBRWork><FRBRthis value="/akn/it/act/legge/stato/2012-12-24/228/!main"/>'
+        '<FRBRalias name="urn:nir" value="urn:nir:stato:legge:2012-12-24;228"/></FRBRWork>'
+        '<FRBRExpression><FRBRdate date="2026-02-19"/></FRBRExpression>'
+        "</identification></meta><mainBody><article eId=\"art_1\"><num>Art. 1.</num>"
+        "<paragraph><content><p>Disposizione vigente con solo l'"
+        '<ref eId="r1" href="/akn/it/act/legge/stato/2009-12-31/196/!main#art_11">legge 196/2009</ref>'
+        ".</p></content></paragraph></article></mainBody></act></akomaNtoso>"
+    )
+    index = {
+        "urn:nir:stato:legge:2009-12-31;196": "atti/009G0201.md",
+        "urn:nir:stato:legge:1989-03-09;88": "atti/089G0088.md",
+    }
+    for xml in (origin, vigenza):
+        _, _, stats = akn_xml_to_markdown(xml, index, "atti/012G0252.md")
+        total = stats.internal_links + stats.external_links + stats.unresolved_links
+        assert total == xml.count("<ref ")
+    _, _, stats = akn_xml_to_markdown(origin, index, "atti/012G0252.md")
+    assert (stats.internal_links, stats.external_links) == (2, 0)
+    _, _, stats = akn_xml_to_markdown(vigenza, index, "atti/012G0252.md")
+    assert (stats.internal_links, stats.external_links) == (1, 0)
+
+
+def _stale_vigenza_history(tmp_path: Path) -> dict:
+    """Verified history whose Codici VIGENZA export still carries the first wording.
+
+    The multiversion member (2020-01-01, "Ultimo testo") is the newest verified
+    version and the dated direct export confirms it, while the collection's
+    VIGENZA member still holds the publication text: the exact shape that made
+    the snapshot gate reject atti/088G0492.md.
+    """
+    from test_history import archives, CUTOFF
+    from test_history_sync import inputs, rewrite
+    from italia_corpus import history_sync as sync
+
+    archives(tmp_path)
+    stale = tmp_path / "sources/Codici-V.zip"
+    member = "1990-08-18_090A0002_VIGENZA_2025-01-01_V0.xml"
+    rewrite(stale, lambda name, xml: (
+        xml.replace(b"Ultimo testo", b"Testo iniziale") if name == member else xml
+    ))
+    with zipfile.ZipFile(tmp_path / "sources/Codici-M.zip") as archive:
+        authoritative = archive.read("1990-08-18_090A0002_VIGENZA_2020-02-01_V5.xml")
+    for day in ("2020-02-01", str(CUTOFF)):
+        (tmp_path / f"sources/090A0002-{day}.xml").write_bytes(authoritative)
+    files = inputs(tmp_path)
+    report = sync.sync_history(tmp_path, CUTOFF, archives=files)
+    assert report["collections"]["Codici"]["acts"]["090A0002"]["resolution"]["selected"] == "M"
+    probe = {"etag": "edition", "length": (tmp_path / "sources/Codici-M.zip").stat().st_size}
+    token = hashlib.sha256(json.dumps(probe, sort_keys=True).encode()).hexdigest()
+    layout = tmp_path / "archives" / token
+    layout.mkdir(parents=True)
+    shutil.copy(tmp_path / "sources/Codici-M.zip", layout / "Codici-M.zip")
+    report["fingerprints"] = {"Codici-M": probe}
+    return report
+
+
+def _vigenza_candidates(snapshot: Path, source: Path) -> list:
+    from test_history_sync import inputs
+
+    files = inputs(source)
+    candidates = []
+    with zipfile.ZipFile(files["Codici"]["V"]) as archive:
+        for name in archive.namelist():
+            candidate = discover_candidate("Codici", "V", name, archive.read(name), report_dummy())
+            assert candidate
+            candidates.append(candidate)
+    return candidates
+
+
+def report_dummy() -> ConversionReport:
+    return ConversionReport()
+
+
+def test_reconciliation_publishes_verified_text_and_passes_gate(tmp_path: Path) -> None:
+    from italia_corpus.law_history import snapshot_revisions
+
+    history_report = _stale_vigenza_history(tmp_path)
+    snapshot = tmp_path / "snapshot"
+    report = ConversionReport()
+    canonical = select_canonical(_vigenza_candidates(snapshot, tmp_path), report)
+    previous = {"coverage_date": "2025-06-01", "files": {c.repo_path: "previous" for c in canonical}}
+    urn_index = pipeline.render_candidates(canonical, snapshot, report, None)
+    stale = (snapshot / "atti/090A0002.md").read_text()
+    assert "Testo iniziale" in stale and "Ultimo testo" not in stale
+
+    pipeline.reconcile_verified_history(
+        canonical, snapshot, report, urn_index, tmp_path, history_report, previous, None
+    )
+
+    reconciled = (snapshot / "atti/090A0002.md").read_text()
+    assert "Ultimo testo" in reconciled and "Testo iniziale" not in reconciled.partition("---\n")[2]
+    assert "Ultimo testo" in (snapshot / "atti/060A0001.md").read_text()
+    assert report.converted == 2 and report.urns == 2 and report.editorial_codes == 2
+    assert report.hashes["atti/090A0002.md"] == hashlib.sha256(
+        (snapshot / "atti/090A0002.md").read_bytes()
+    ).hexdigest()
+    # the verified-history gate accepts the reconciled snapshot and records the
+    # verified revision between the stale published text and the verified text
+    baseline = tmp_path / "baseline/atti"
+    baseline.mkdir(parents=True)
+    (baseline / "090A0002.md").write_text(stale)
+    (baseline / "060A0001.md").write_text((snapshot / "atti/060A0001.md").read_text())
+    manifest = {"coverage_date": "2026-01-01", "files": dict(report.hashes)}
+    revisions = snapshot_revisions(
+        canonical, {}, tmp_path / "baseline", snapshot, previous, manifest,
+        lambda *_: pytest.fail("unexpected fetch"), history_root=tmp_path,
+    )
+    assert [(r.path, r.event, r.stamp) for r in revisions] == [
+        ("atti/090A0002.md", "versione", "2020-01-01")
+    ]
+
+
+def test_reconciliation_catches_stale_text_without_file_change(tmp_path: Path) -> None:
+    history_report = _stale_vigenza_history(tmp_path)
+    snapshot = tmp_path / "snapshot"
+    report = ConversionReport()
+    canonical = select_canonical(_vigenza_candidates(snapshot, tmp_path), report)
+    urn_index = pipeline.render_candidates(canonical, snapshot, report, None)
+    # the stale render is byte-identical to the previous publish, but a verified
+    # event is newer than the previous coverage date: it must still reconcile
+    previous = {
+        "coverage_date": "1991-01-01",
+        "files": {c.repo_path: report.hashes[c.repo_path] for c in canonical},
+    }
+    pipeline.reconcile_verified_history(
+        canonical, snapshot, report, urn_index, tmp_path, history_report, previous, None
+    )
+    assert "Ultimo testo" in (snapshot / "atti/090A0002.md").read_text()
+
+
+def test_reconciliation_fails_closed_on_corrupted_verified_version(tmp_path: Path) -> None:
+    history_report = _stale_vigenza_history(tmp_path)
+    snapshot = tmp_path / "snapshot"
+    report = ConversionReport()
+    canonical = select_canonical(_vigenza_candidates(snapshot, tmp_path), report)
+    urn_index = pipeline.render_candidates(canonical, snapshot, report, None)
+    previous = {"coverage_date": "2025-06-01", "files": {c.repo_path: "previous" for c in canonical}}
+    with sqlite3.connect(tmp_path / "history.sqlite") as db:
+        blob = zlib.compress(b"corrupted", 1)
+        db.execute(
+            "UPDATE versions SET markdown=? WHERE archive='Codici-M' AND urn=? AND day='2020-01-01'",
+            (blob, "urn:nir:stato:legge:1990-08-07;241"),
+        )
+    with pytest.raises(QualityGateError, match="corrupted verified version"):
+        pipeline.reconcile_verified_history(
+            canonical, snapshot, report, urn_index, tmp_path, history_report, previous, None
+        )
+
+
+def test_reconciliation_fails_closed_on_missing_verified_source(tmp_path: Path) -> None:
+    history_report = _stale_vigenza_history(tmp_path)
+    snapshot = tmp_path / "snapshot"
+    report = ConversionReport()
+    canonical = select_canonical(_vigenza_candidates(snapshot, tmp_path), report)
+    urn_index = pipeline.render_candidates(canonical, snapshot, report, None)
+    previous = {"coverage_date": "2025-06-01", "files": {c.repo_path: "previous" for c in canonical}}
+    for archive in (tmp_path / "archives").rglob("Codici-M.zip"):
+        archive.unlink()
+    with pytest.raises(QualityGateError, match="missing verified archive"):
+        pipeline.reconcile_verified_history(
+            canonical, snapshot, report, urn_index, tmp_path, history_report, previous, None
+        )
+
+
+def test_reconciliation_fails_closed_when_source_words_differ(tmp_path: Path) -> None:
+    history_report = _stale_vigenza_history(tmp_path)
+    snapshot = tmp_path / "snapshot"
+    report = ConversionReport()
+    canonical = select_canonical(_vigenza_candidates(snapshot, tmp_path), report)
+    urn_index = pipeline.render_candidates(canonical, snapshot, report, None)
+    previous = {"coverage_date": "2025-06-01", "files": {c.repo_path: "previous" for c in canonical}}
+    from test_history_sync import rewrite
+
+    for archive in (tmp_path / "archives").rglob("Codici-M.zip"):
+        rewrite(archive, lambda _, xml: xml.replace(b"Ultimo testo", b"Parole alterate"))
+    with pytest.raises(QualityGateError, match="does not reproduce the verified text"):
+        pipeline.reconcile_verified_history(
+            canonical, snapshot, report, urn_index, tmp_path, history_report, previous, None
+        )
+
+
+def _direct_verified_history(
+    tmp_path: Path,
+) -> tuple[dict, Path, ConversionReport, list, dict, bytes]:
+    """Verified history whose newest 090A0002 event is a dated direct export.
+
+    Mirrors the rows review_penal writes: the member names the dated export,
+    source_sha256 pins the exact XML bytes and the verified markdown renders
+    them. The snapshot still carries the stale VIGENZA wording.
+    """
+    history_report = _stale_vigenza_history(tmp_path)
+    with zipfile.ZipFile(tmp_path / "sources/Codici-M.zip") as archive:
+        xml_bytes = archive.read("1990-08-18_090A0002_VIGENZA_2020-02-01_V5.xml")
+    snapshot = tmp_path / "snapshot"
+    report = ConversionReport()
+    canonical = select_canonical(_vigenza_candidates(snapshot, tmp_path), report)
+    urn_index = pipeline.render_candidates(canonical, snapshot, report, None)
+    _, rendered, stats = akn_xml_to_markdown(
+        xml_bytes.decode("utf-8"), urn_index, "atti/090A0002.md"
+    )
+    body = rendered.partition("\n---\n")[2]
+    with sqlite3.connect(tmp_path / "history.sqlite") as db:
+        db.execute(
+            "INSERT INTO versions(archive,member,code,urn,day,event,articles,source_sha256,"
+            "body_sha256,markdown_sha256,markdown,publication) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                "direct", "090A0002-2020-02-01.xml", "090A0002",
+                "urn:nir:stato:legge:1990-08-07;241", "2020-02-01", "versione", stats.articles,
+                hashlib.sha256(xml_bytes).hexdigest(), hashlib.sha256(body.encode()).hexdigest(),
+                hashlib.sha256(rendered.encode()).hexdigest(), zlib.compress(rendered.encode(), 1),
+                "",
+            ),
+        )
+    state = json.loads((tmp_path / "state.json").read_text())
+    state["events"]["090A0002/2020-02-01/versione"] = [
+        "urn:nir:stato:legge:1990-08-07;241",
+        hashlib.sha256(body.encode()).hexdigest(),
+        hashlib.sha256(rendered.encode()).hexdigest(),
+    ]
+    (tmp_path / "state.json").write_text(json.dumps(state))
+    return history_report, snapshot, report, canonical, urn_index, xml_bytes
+
+
+def _direct_reconciliation_previous(canonical: list) -> dict:
+    return {"coverage_date": "2025-06-01", "files": {c.repo_path: "previous" for c in canonical}}
+
+
+def test_reconciliation_reads_direct_source_from_collection_subdir(tmp_path: Path) -> None:
+    history_report, snapshot, report, canonical, urn_index, _ = _direct_verified_history(tmp_path)
+    edition = hashlib.sha256(
+        json.dumps(history_report["sources"], sort_keys=True).encode()
+    ).hexdigest()
+    # Collections outside Codici file their exports in a key subdirectory of the
+    # edition: the only copy of this verified source.
+    subdir = tmp_path / "sources" / edition / hashlib.sha256(b"Regi decreti").hexdigest()
+    subdir.mkdir(parents=True)
+    (tmp_path / "sources/090A0002-2020-02-01.xml").rename(subdir / "090A0002-2020-02-01.xml")
+    pipeline.reconcile_verified_history(
+        canonical, snapshot, report, urn_index, tmp_path, history_report,
+        _direct_reconciliation_previous(canonical), None,
+    )
+    assert "Ultimo testo" in (snapshot / "atti/090A0002.md").read_text().partition("---\n")[2]
+
+
+def test_reconciliation_reads_direct_source_from_prior_edition(tmp_path: Path) -> None:
+    history_report, snapshot, report, canonical, urn_index, _ = _direct_verified_history(tmp_path)
+    # A cached plan keeps its exports in the edition that fetched them: hash the
+    # sources map as it was before one archive moved on.
+    prior = hashlib.sha256(json.dumps(
+        {k: v for k, v in history_report["sources"].items() if k != "Codici-M"}, sort_keys=True
+    ).encode()).hexdigest()
+    (tmp_path / "sources" / prior).mkdir()
+    (tmp_path / "sources/090A0002-2020-02-01.xml").rename(
+        tmp_path / "sources" / prior / "090A0002-2020-02-01.xml"
+    )
+    pipeline.reconcile_verified_history(
+        canonical, snapshot, report, urn_index, tmp_path, history_report,
+        _direct_reconciliation_previous(canonical), None,
+    )
+    assert "Ultimo testo" in (snapshot / "atti/090A0002.md").read_text().partition("---\n")[2]
+
+
+def test_reconciliation_fails_closed_on_unverified_direct_bytes(tmp_path: Path) -> None:
+    history_report, snapshot, report, canonical, urn_index, _ = _direct_verified_history(tmp_path)
+    (tmp_path / "sources/090A0002-2020-02-01.xml").write_bytes(
+        b"<akomaNtoso>testo non verificato</akomaNtoso>"
+    )
+    with pytest.raises(
+        QualityGateError, match="missing verified source direct/090A0002-2020-02-01.xml"
+    ):
+        pipeline.reconcile_verified_history(
+            canonical, snapshot, report, urn_index, tmp_path, history_report,
+            _direct_reconciliation_previous(canonical), None,
+        )
+    assert "Testo iniziale" in (snapshot / "atti/090A0002.md").read_text()
+
+
+def test_reconciliation_restores_recovered_archive_member(tmp_path: Path) -> None:
+    history_report = _stale_vigenza_history(tmp_path)
+    snapshot = tmp_path / "snapshot"
+    report = ConversionReport()
+    canonical = select_canonical(_vigenza_candidates(snapshot, tmp_path), report)
+    urn_index = pipeline.render_candidates(canonical, snapshot, report, None)
+    fingerprint = history_report["fingerprints"]["Codici-M"]
+    token = hashlib.sha256(json.dumps(fingerprint, sort_keys=True).encode()).hexdigest()
+    archive = tmp_path / "archives" / token / "Codici-M.zip"
+    with zipfile.ZipFile(archive) as source:
+        originals = {
+            name: source.read(name)
+            for name in source.namelist() if name.endswith("VIGENZA_2020-01-01_V4.xml")
+        }
+    from test_history_sync import rewrite
+
+    rewrite(archive, lambda _, xml: xml.replace(b"Ultimo testo", b"Parole alterate"))
+    # A member recovered from an upstream truncation carries the SHA-256 of the
+    # recovered bytes, not of the truncated ZIP entry: the recovery file backs it.
+    recovery = tmp_path / "recovery"
+    recovery.mkdir()
+    for name, raw in originals.items():
+        digest = hashlib.sha256(f"Codici-M:{name}".encode()).hexdigest()
+        (recovery / f"{digest}.xml").write_bytes(raw)
+    pipeline.reconcile_verified_history(
+        canonical, snapshot, report, urn_index, tmp_path, history_report,
+        _direct_reconciliation_previous(canonical), None,
+    )
+    assert "Ultimo testo" in (snapshot / "atti/090A0002.md").read_text().partition("---\n")[2]
+
+
+def test_reconciliation_keeps_render_cache_converged(tmp_path: Path) -> None:
+    history_report = _stale_vigenza_history(tmp_path)
+    snapshot = tmp_path / "snapshot"
+    report = ConversionReport()
+    canonical = select_canonical(_vigenza_candidates(snapshot, tmp_path), report)
+    cache_path = tmp_path / "render-cache.sqlite"
+    urn_index = pipeline.render_candidates(canonical, snapshot, report, None, render_cache_path=cache_path)
+    previous = {"coverage_date": "2025-06-01", "files": {c.repo_path: "previous" for c in canonical}}
+    pipeline.reconcile_verified_history(
+        canonical, snapshot, report, urn_index, tmp_path, history_report, previous, cache_path
+    )
+    verified_digest = report.hashes["atti/090A0002.md"]
+    # the next run rediscovers the same VIGENZA member and must reuse the
+    # verified text instead of re-rendering the stale wording
+    next_report = ConversionReport()
+    next_canonical = select_canonical(_vigenza_candidates(snapshot, tmp_path), next_report)
+    pipeline.render_candidates(
+        next_canonical, snapshot, next_report, None,
+        reuse_source=snapshot, render_cache_path=cache_path,
+    )
+    assert next_report.hashes["atti/090A0002.md"] == verified_digest
+    assert "Ultimo testo" in (snapshot / "atti/090A0002.md").read_text()
 
 
 def test_manifest_and_sqlite(tmp_path: Path) -> None:
@@ -1910,6 +2312,99 @@ def test_range_probe_uses_status_and_closes_without_reading(monkeypatch, status,
 
     assert result["length"] == length
     assert events == ["closed"]
+
+
+class _ProbeResponse:
+    """Fake streamable response for the one-byte fingerprint probe."""
+
+    def __init__(self, status_code: int, error: Exception | None = None) -> None:
+        self.status_code = status_code
+        self.error = error
+        self.headers = (
+            {"Content-Range": "bytes 0-0/12345", "ETag": "test"} if status_code < 400 else {}
+        )
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return None
+
+    def raise_for_status(self) -> None:
+        if self.error is not None:
+            raise self.error
+        if self.status_code >= 400:
+            raise pipeline.requests.HTTPError(f"{self.status_code} HTTP error", response=self)
+
+
+def test_collection_fingerprint_retries_a_transient_503(monkeypatch) -> None:
+    sleeps = []
+    responses = [_ProbeResponse(503), _ProbeResponse(206)]
+
+    monkeypatch.setattr(pipeline.requests, "get", lambda *args, **kwargs: responses.pop(0))
+    monkeypatch.setattr(pipeline.time, "sleep", lambda seconds: sleeps.append(seconds))
+
+    result = pipeline._collection_fingerprint({"nomeCollezione": "Probe", "numeroAtti": 7})
+
+    assert result == {
+        "format": "V", "numero_atti": 7, "etag": "test", "length": 12345,
+    }
+    assert sleeps == [pipeline.DOWNLOAD_RETRY_SLEEP_SEC]
+
+
+def test_collection_fingerprint_fails_closed_after_persistent_503(monkeypatch) -> None:
+    sleeps = []
+    calls = []
+
+    def get(*args, **kwargs):
+        calls.append(kwargs["headers"])
+        return _ProbeResponse(503)
+
+    monkeypatch.setattr(pipeline.requests, "get", get)
+    monkeypatch.setattr(pipeline.time, "sleep", lambda seconds: sleeps.append(seconds))
+
+    with pytest.raises(pipeline.requests.HTTPError, match="503 HTTP error"):
+        pipeline._collection_fingerprint({"nomeCollezione": "Probe"})
+
+    assert len(calls) == pipeline.DOWNLOAD_MAX_ATTEMPTS
+    assert sleeps == [
+        pipeline.DOWNLOAD_RETRY_SLEEP_SEC * attempt
+        for attempt in range(1, pipeline.DOWNLOAD_MAX_ATTEMPTS)
+    ]
+
+
+def test_collection_fingerprint_does_not_retry_a_404(monkeypatch) -> None:
+    calls = []
+
+    def get(*args, **kwargs):
+        calls.append(kwargs["headers"])
+        return _ProbeResponse(404)
+
+    monkeypatch.setattr(pipeline.requests, "get", get)
+    monkeypatch.setattr(
+        pipeline.time, "sleep", lambda *_: pytest.fail("404 must not be retried")
+    )
+
+    with pytest.raises(pipeline.requests.HTTPError, match="404 HTTP error"):
+        pipeline._collection_fingerprint({"nomeCollezione": "Probe"})
+
+    assert len(calls) == 1
+
+
+def test_collection_fingerprint_retries_a_dropped_connection(monkeypatch) -> None:
+    attempts = []
+
+    def get(*args, **kwargs):
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise pipeline.requests.ConnectionError("connection reset")
+        return _ProbeResponse(206)
+
+    monkeypatch.setattr(pipeline.requests, "get", get)
+    monkeypatch.setattr(pipeline.time, "sleep", lambda *_: None)
+
+    assert pipeline._collection_fingerprint({"nomeCollezione": "Probe"})["etag"] == "test"
+    assert len(attempts) == 2
 
 
 @pytest.mark.parametrize("failure", ["push", "publish", "no_change"])

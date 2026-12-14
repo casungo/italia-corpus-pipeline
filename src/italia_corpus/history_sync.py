@@ -5,13 +5,16 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import json
+import re
 import sqlite3
 import time
 import zlib
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from contextlib import closing
 from datetime import date, datetime
+from itertools import combinations
 from pathlib import Path
+from zipfile import BadZipFile, ZipFile
 
 import requests
 
@@ -22,14 +25,18 @@ from .history import (
     START,
     ActKey,
     Stems,
+    _history_body,
     _identities,
     _index_members,
+    _members,
+    _rendition,
     _schema,
     _stems,
     _timeline,
     _write_commits,
     event_time,
 )
+from .history_review import CATALOG_EXCEPTIONS, OVERLAP_EXCEPTIONS, OverlapSource, overlap_digest
 from .law_history import ROME, _body
 from .normattiva import collection_download_params, fetch_predefined_collections
 from .normattiva_pipeline import _collection_fingerprint, _download
@@ -37,6 +44,15 @@ from .snapshot import QualityGateError, sha256_file
 
 REF = "refs/heads/history"
 CANDIDATE = "refs/italia-corpus/candidate"
+PLAN_VERSION = 2
+_HEADING_ANCHOR = re.compile(r'^<a id="([^"]+)"[^\n]*></a>$', re.M)
+_PROMULGATING_AUTHORITY = re.compile(r"\s*(?:IL|LA) (?:PRESIDENTE|MINISTR[OA])\b", re.I)
+_ENACTING_FORMULA = re.compile(
+    r"\b(?:adotta|a d o t t a|decreta|emana|promulga)[^.!?:;\n]*:\s*$", re.I
+)
+
+type HistoryEvent = tuple[str, str, str, int, str, str, str]
+type OverlapCandidate = tuple[str, str, HistoryEvent]  # collection, formats, event
 
 
 def _save(path: Path, value: dict) -> None:
@@ -183,6 +199,139 @@ def _text(db: sqlite3.Connection, rowid: int) -> str:
     return _body(zlib.decompress(blob).decode())
 
 
+def _matches_initial_multiversion(
+    db: sqlite3.Connection, collection: str, identity: ActKey, facsimile: int, alternate: int,
+) -> bool:
+    return db.execute(
+        """SELECT 1 FROM versions
+           WHERE archive=? AND urn=? AND code=? AND publication=? AND event='pubblicazione'
+           AND (source_sha256,body_sha256) = (
+               SELECT source_sha256,body_sha256 FROM versions WHERE rowid=?
+           )
+           AND (SELECT archive FROM versions WHERE rowid=?) = ?""",
+        (collection + "-M", *identity, alternate, facsimile, collection + "-O"),
+    ).fetchone() is not None
+
+
+def _missing_preamble(complete: str, original_only: str) -> bool:
+    """Recognize the Abrogati export that starts at the first heading."""
+    first = _HEADING_ANCHOR.search(complete)
+    other = _HEADING_ANCHOR.search(original_only)
+    if not first or not other or original_only[:other.start()].strip():
+        return False
+    preamble = complete[:first.start()]
+    return bool(
+        len(preamble) <= 12000
+        and len(preamble.splitlines()) <= 64
+        and _PROMULGATING_AUTHORITY.match(preamble)
+        and _ENACTING_FORMULA.search(preamble)
+        and first[1] == other[1]
+        and _rendition(_body("---\n\n---\n" + complete[first.end():]))
+        == _rendition(_body("---\n\n---\n" + original_only[other.end():]))
+    )
+
+
+def _resolve_overlap(
+    db: sqlite3.Connection,
+    identity: ActKey,
+    day: str,
+    candidates: list[OverlapCandidate],
+    reconciled_originals: dict[int, str],
+    today: date,
+) -> tuple[HistoryEvent, list[dict]]:
+    stamps = {item[0] for _, _, item in candidates if len(item[0]) > 10}
+    if len(stamps) > 1:
+        raise QualityGateError(f"Conflicting source timestamps for {identity[0]} on {day}")
+    rejected: set[int] = set()
+    decisions: list[dict] = []
+    bodies: dict[int, str] = {}
+    renditions: dict[int, str] = {}
+    sources: dict[int, OverlapSource] = {}
+    for (a, a_formats, left), (b, b_formats, right) in combinations(candidates, 2):
+        x, y = left[3], right[3]
+        if x == y:
+            continue
+        for rowid in (x, y):
+            if rowid not in bodies:
+                bodies[rowid] = _text(db, rowid)
+        if bodies[x] == bodies[y]:
+            continue
+        for rowid in (x, y):
+            if rowid not in sources:
+                sources[rowid] = db.execute(
+                    "SELECT archive,source_sha256,body_sha256 FROM versions WHERE rowid=?",
+                    (rowid,),
+                ).fetchone()
+        a_archive, b_archive = sources[x][0], sources[y][0]
+        selection = None
+        reason = None
+        review = None
+        if a != b and left[2] == right[2] == "pubblicazione":
+            if (prior := reconciled_originals.get(x)) and _matches_initial_multiversion(
+                db, prior, identity, x, y
+            ):
+                selection, reason = x, "originale_riconciliato"
+            elif (prior := reconciled_originals.get(y)) and _matches_initial_multiversion(
+                db, prior, identity, y, x
+            ):
+                selection, reason = y, "originale_riconciliato"
+            else:
+                for complete, incomplete, name, complete_formats, incomplete_formats in (
+                    (x, y, b, a_formats, b_formats), (y, x, a, b_formats, a_formats),
+                ):
+                    if (
+                        name != "Atti normativi abrogati (in originale)"
+                        or "M" not in complete_formats
+                        or incomplete_formats != "O"
+                        or not sources[incomplete][0].endswith("-O")
+                    ):
+                        continue
+                    full, short = (_history_body(db.execute(
+                        "SELECT markdown FROM versions WHERE rowid=?", (rowid,),
+                    ).fetchone()[0]) for rowid in (complete, incomplete))
+                    if _missing_preamble(full, short):
+                        selection, reason = complete, "preambolo"
+                        break
+        if (
+            a != b and reason is None and left[2] == right[2]
+            and a_archive[-2:] in {"-M", "-O"} and b_archive[-2:] in {"-M", "-O"}
+        ):
+            for rowid in (x, y):
+                if rowid not in renditions:
+                    renditions[rowid] = _rendition(bodies[rowid])
+            if renditions[x] == renditions[y]:
+                reason = "resa"
+        if a != b and reason is None:
+            for winner, loser in ((x, y), (y, x)):
+                pin = overlap_digest((identity, day, sources[winner], sources[loser]))
+                reviewed = OVERLAP_EXCEPTIONS.get(pin)
+                if reviewed and reviewed.expires >= today:
+                    selection, reason, review = winner, "eccezione_revisionata", reviewed
+                    break
+        if reason is None:
+            raise QualityGateError(
+                f"Conflicting collections for {identity[0]} ({identity[1]}) on {day}: "
+                f"{a} [{sources[x][1]}] and {b} [{sources[y][1]}]"
+            )
+        decision: dict = {"collections": [a, b], "class": reason}
+        if selection is not None:
+            rejected.add(y if selection == x else x)
+            decision["selected"] = a if selection == x else b
+        if review is not None:
+            decision.update(reason=review.reason, expires=review.expires.isoformat())
+            decision["sources"] = {a: sources[x][1], b: sources[y][1]}
+            if review.reference:
+                decision["reference"] = review.reference
+            if review.evidence_sha256:
+                decision["evidence_sha256"] = review.evidence_sha256
+        decisions.append(decision)
+    available = [item for _, _, item in candidates if item[3] not in rejected]
+    if not available:
+        raise QualityGateError(f"Contradictory overlap reviews for {identity[0]} on {day}")
+    preferred = max(available, key=lambda item: len(item[0]))
+    return (next(iter(stamps), day), *preferred[1:]), decisions
+
+
 def _plan(
     db: sqlite3.Connection,
     archives: dict,
@@ -192,24 +341,59 @@ def _plan(
     fingerprints: dict,
     assigned: Stems,
 ) -> tuple[list[tuple], dict]:
-    report: dict = {"until": str(until), "collections": {}, "unresolved": [], "future_versions": 0}
+    report: dict = {
+        "until": str(until), "plan_version": PLAN_VERSION, "collections": {},
+        "unresolved": [], "future_versions": 0,
+        "catalog_exceptions": {}, "overlap_reconciliations": {},
+    }
+    today = datetime.now(ROME).date()
     deadlines: list[str] = []
+    review_expiries: list[str] = []
     owners = {stem: identity for identity, stem in assigned.items()}
-    changes: dict[tuple[ActKey, str], tuple] = {}
+    changes: dict[tuple[ActKey, str], OverlapCandidate] = {}
+    overlapping: dict[tuple[ActKey, str], list[OverlapCandidate]] = {}
+    reconciled_originals: dict[int, str] = {}
     for name in sorted(archives, key=lambda n: (n != "Codici", n)):
         key = _key(name)
         formats = "".join(sorted(archives[name]))
-        acts: set[ActKey] = set()
+        inventories: dict[str, set[ActKey]] = {}
         for kind in formats:
             archive = f"{key}-{kind}"
-            rows = db.execute("SELECT DISTINCT urn,code,publication FROM versions WHERE archive=?", (archive,))
-            members = list(rows)
+            path = archives[name][kind]
+            try:
+                with ZipFile(path) as source:
+                    names = _members(source)
+            except BadZipFile as exc:
+                raise QualityGateError(f"{name}-{kind}: invalid ZIP archive") from exc
+            indexed_names = [member for (member,) in db.execute(
+                "SELECT member FROM versions WHERE archive=? ORDER BY member", (archive,)
+            )]
+            if names != indexed_names:
+                raise QualityGateError(f"{name}-{kind}: indexed members differ from the ZIP")
+            members: set[ActKey] = set(db.execute(
+                "SELECT DISTINCT urn,code,publication FROM versions WHERE archive=?", (archive,)
+            ))
             count = fingerprints.get(archive, {}).get("numero_atti", 0)
-            if count and (kind != "M" or formats == "M") and len(members) < count:
-                raise QualityGateError(
-                    f"{name}-{kind}: expected {count} acts, found {len(members)}"
-                )
-            acts.update(members)
+            if len(members) < count:
+                exception = CATALOG_EXCEPTIONS.get((name, kind))
+                if (
+                    exception is None
+                    or exception.expires < today
+                    or count - len(members) != exception.shortfall
+                    or len(members) < exception.min_found
+                ):
+                    raise QualityGateError(
+                        f"{name}-{kind}: expected {count} acts, found {len(members)}"
+                    )
+                report["catalog_exceptions"][f"{name}-{kind}"] = {
+                    "expected": count,
+                    "found": len(members),
+                    "shortfall": exception.shortfall,
+                    "expires": exception.expires.isoformat(),
+                    "reason": exception.reason,
+                }
+            inventories[kind] = members
+        acts = inventories.get("M", set()) | inventories.get("O", set())
         stems = _stems(acts)
         identities = {stem: identity for identity, stem in stems.items()}
         if len(identities) != len(stems):
@@ -221,10 +405,23 @@ def _plan(
         evidence.mkdir(parents=True, exist_ok=True)
         row = db.execute("SELECT plan FROM plans WHERE name=?", (name,)).fetchone()
         saved = json.loads(row[0]) if row else {}
+        saved_details = saved.get("details", {})
+        expiry = saved_details.get("review_expires")
         if (
-            saved.get("formats") == formats
+            saved.get("version") == PLAN_VERSION
+            and saved.get("formats") == formats
+            and all(members == acts for members in inventories.values())
+            and "inventory_exception" not in saved_details
             and saved["until"] <= str(until)
             and (not saved["due"] or saved["due"] > str(until))
+            and (expiry is None or expiry >= str(today))
+            and (
+                "review_expires" in saved_details
+                or not any(
+                    act.get("reconciliation") == "eccezione_revisionata"
+                    for act in saved_details["acts"].values()
+                )
+            )
         ):
             events, details = saved["events"], saved["details"]
             next_due = saved["due"]
@@ -238,6 +435,7 @@ def _plan(
                 formats=formats,
                 continuous=True,
                 stems=stems,
+                collection_name=name,
             )
             due = []
             for kind in formats:
@@ -253,6 +451,7 @@ def _plan(
             next_due = min(due, default=None)
             if not any(a["resolution"].get("unresolved") for a in details["acts"].values()):
                 plan = dict(
+                    version=PLAN_VERSION,
                     events=events,
                     details=details,
                     formats=formats,
@@ -263,6 +462,8 @@ def _plan(
                 db.commit()
         if next_due:
             deadlines.append(next_due)
+        if expiry := details.get("review_expires"):
+            review_expiries.append(expiry)
         if details.get("pending_today"):
             report["pending_today"] = True
         report["collections"][name] = {
@@ -270,6 +471,8 @@ def _plan(
             "acts": details["acts"],
             "excluded_baseline": details.get("excluded_baseline", []),
         }
+        if "inventory_exception" in details:
+            report["collections"][name]["inventory_exception"] = details["inventory_exception"]
         report["future_versions"] += details["future_versions"]
         for code, act in details["acts"].items():
             if act["resolution"].get("unresolved"):
@@ -277,6 +480,9 @@ def _plan(
         for day, code, event, rowid, digest in events:
             identity = identities[code]
             urn, editorial_code, publication = identity
+            reconciliation = details["acts"][code].get("reconciliation")
+            if event == "pubblicazione" and reconciliation:
+                reconciled_originals[rowid] = key
             if identity not in assigned:
                 if owners.setdefault(code, identity) != identity:
                     code = editorial_code + "-" + hashlib.sha256(urn.encode()).hexdigest()[:12]
@@ -287,18 +493,24 @@ def _plan(
                 assigned[identity] = code
             code = assigned[identity]
             item = (day, code, event, rowid, digest, urn, publication)
-            old = changes.setdefault((identity, day[:10]), item)
-            if old != item and _text(db, old[3]) != _text(db, rowid):
-                raise QualityGateError(f"Conflicting collections for {urn} on {day}")
-            if len(day) > 10 and len(old[0]) > 10 and day != old[0]:
-                raise QualityGateError(f"Conflicting source timestamps for {urn} on {day}")
-            if len(day) > 10 and len(old[0]) == 10:
-                changes[identity, day[:10]] = item
-    report["next_due"] = min(deadlines, default=None)
+            change = identity, day[:10]
+            candidate = name, formats, item
+            first = changes.setdefault(change, candidate)
+            if first != candidate:
+                overlapping.setdefault(change, [first]).append(candidate)
     if report["unresolved"]:
         raise QualityGateError(f"Unresolved Normattiva history: {report['unresolved']}")
+    merged = [item for change, (_, _, item) in changes.items() if change not in overlapping]
+    for (identity, day), candidates in overlapping.items():
+        item, decisions = _resolve_overlap(db, identity, day, candidates, reconciled_originals, today)
+        merged.append(item)
+        if decisions:
+            report["overlap_reconciliations"].setdefault(item[1], {})[day] = decisions
+            review_expiries.extend(d["expires"] for d in decisions if "expires" in d)
+    report["next_due"] = min(deadlines, default=None)
+    report["review_expires"] = min(review_expiries, default=None)
     return sorted(
-        changes.values(), key=lambda e: (event_time(e[0]).timestamp(), e[0], e[1])
+        merged, key=lambda e: (event_time(e[0]).timestamp(), e[0], e[1])
     ), report
 
 
@@ -461,7 +673,19 @@ def _sync(
                 )
             if (
                 previous.get("identity_version") == 2
+                and previous.get("plan_version") == PLAN_VERSION
                 and previous.get("sources") == sources
+                and previous.get("fingerprints") == fingerprints
+                and previous.get("catalog_exceptions") == {}
+                and not previous.get("overlap_reconciliations")
+                and not any(
+                    "inventory_exception" in details
+                    for details in previous.get("collections", {}).values()
+                )
+                and (
+                    not previous.get("review_expires")
+                    or previous["review_expires"] >= str(datetime.now(ROME).date())
+                )
                 and previous.get("until", "") <= str(until)
                 and (not previous.get("next_due") or previous["next_due"] > str(until))
                 and (root / "state.json").exists()

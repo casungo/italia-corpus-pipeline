@@ -1,11 +1,26 @@
-from datetime import date
+from dataclasses import replace
+from datetime import date, datetime, time
+import hashlib
 import json
+import sqlite3
 import subprocess
+import zlib
+from pathlib import Path
 from zipfile import ZipFile
 
 import pytest
 
 from italia_corpus import history_sync as sync
+from italia_corpus import normattiva_pipeline as pipeline
+from italia_corpus.history_review import (
+    INVENTORY_EXCEPTIONS,
+    OVERLAP_EXCEPTIONS,
+    REVIEWED_EXCEPTIONS,
+    CatalogException,
+    InventoryException,
+    OverlapException,
+    overlap_digest,
+)
 from italia_corpus.snapshot import QualityGateError
 from test_history import archives, CUTOFF
 
@@ -91,6 +106,235 @@ def test_original_only_and_time(tmp_path):
     assert result["collections"]["Codici"]["excluded_baseline"] == ["060A0001"]
     assert git(tmp_path, "log", "-1", "--format=%aI") == "1990-08-18T10:13:11+02:00"
     assert "pubblicazione" in git(tmp_path, "log", "-1", "--format=%B")
+
+
+@pytest.mark.parametrize("change", ["shortfall", "min_found", "expired", "truncated", "missing", "extra"])
+def test_catalog_review_requires_exact_shortfall_and_complete_index(tmp_path, monkeypatch, change):
+    archives(tmp_path)
+    path = inputs(tmp_path)["Codici"]["O"]
+    files = {"Codici": {"O": path}}
+    probe = {"numero_atti": 3, "etag": "edition", "length": path.stat().st_size}
+    fingerprints = {"Codici-O": probe}
+    monkeypatch.setattr(sync, "_discover", lambda *_: (files, fingerprints))
+
+    def review(expires):
+        monkeypatch.setitem(
+            sync.CATALOG_EXCEPTIONS, ("Codici", "O"),
+            CatalogException(1, 2, expires, "One catalog entry has no XML."),
+        )
+
+    with pytest.raises(QualityGateError, match="expected 3 acts, found 2"):
+        sync.sync_history(tmp_path, CUTOFF)
+    review(date.max)
+    first = sync.sync_history(tmp_path, CUTOFF)
+    assert first["catalog_exceptions"]["Codici-O"]["shortfall"] == 1
+    assert first["catalog_exceptions"]["Codici-O"]["found"] == 2
+    assert sync.sync_history(tmp_path, CUTOFF)["added"] == 0
+    # A refreshed edition may re-serve the same acts in different archive bytes.
+    with ZipFile(path, "a") as source:
+        source.comment = b"Different archive bytes without changing the members"
+    assert sync.sync_history(tmp_path, CUTOFF)["added"] == 0
+    # A second edition without the comment passes as well; the scenarios below
+    # mutate this comment-free archive.
+    rewrite(path, lambda _, xml: xml)
+    assert sync.sync_history(tmp_path, CUTOFF)["added"] == 0
+
+    message = "expected 3 acts, found 2"
+    if change == "shortfall":
+        probe["numero_atti"] = 4
+        message = "expected 4 acts, found 2"
+    elif change == "min_found":
+        # Same shortfall as the audited review, but found dropped below its floor.
+        probe["numero_atti"] = 2
+        with ZipFile(path) as old:
+            members = [(name, old.read(name)) for name in old.namelist()]
+        with ZipFile(path, "w") as new:
+            for name, xml in members:
+                if "090A0002" not in name:
+                    new.writestr(name, xml)
+        message = "expected 2 acts, found 1"
+    elif change == "expired":
+        review(date.min)
+    elif change == "truncated":
+        path.write_bytes(path.read_bytes()[:-32])
+        message = "invalid ZIP archive"
+    else:
+        message = "indexed members differ from the ZIP"
+        with sqlite3.connect(tmp_path / "history.sqlite") as db:
+            if change == "missing":
+                db.execute("DELETE FROM versions WHERE code='090A0002'")
+            else:
+                db.execute(
+                    "UPDATE versions SET member='unexpected.xml' WHERE code='090A0002'"
+                )
+    with pytest.raises(QualityGateError, match=message):
+        sync.sync_history(tmp_path, CUTOFF)
+    assert git(tmp_path, "rev-parse", "HEAD") == first["head"]
+
+
+@pytest.fixture
+def inventory_review(tmp_path, monkeypatch):
+    collection = "Inventario di prova"
+    key = sync._key(collection)
+    paths = {kind: tmp_path / f"{key}-{kind}.zip" for kind in "MOV"}
+    template = (Path(__file__).parent / "fixtures/first_version.akn").read_text()
+    urn = "urn:nir:stato:legge:1990-08-07;241"
+    publication = "1990-08-18"
+    memberships = {
+        "M": ("090G0001", "090G0002", "090G0003"),
+        "O": ("090G0001", "090G0003", "090G0004"),
+        "V": ("090G0001", "090G0002", "090G0004", "090G0005"),
+    }
+    for kind, codes in memberships.items():
+        with ZipFile(paths[kind], "w") as archive:
+            for code in codes:
+                edition = "VIGENZA_2025-01-01" if kind == "V" else "ORIGINALE"
+                archive.writestr(
+                    f"{publication}_{code}_{edition}_V0.xml", template.replace("090G0294", code)
+                )
+    fingerprints = {
+        f"{key}-{kind}": {"etag": "audited", "length": path.stat().st_size}
+        for kind, path in paths.items()
+    }
+    monkeypatch.setattr(sync, "_discover", lambda *_: ({collection: paths}, fingerprints))
+
+    def fingerprint(*codes):
+        identities = [[urn, code, publication] for code in codes]
+        data = json.dumps(identities, separators=(",", ":")).encode()
+        return len(codes), hashlib.sha256(data).hexdigest()
+
+    diff = {
+        "O": {"missing": fingerprint("090G0002"), "extra": fingerprint("090G0004")},
+        "V": {"missing": fingerprint("090G0003"), "extra": fingerprint("090G0004", "090G0005")},
+    }
+    review = InventoryException(
+        "MOV", diff, date.max, "Reviewed incomplete and overlapping exports.",
+    )
+    return collection, paths, review, (urn, "090G0005", publication)
+
+
+def test_inventory_review_preserves_dated_acts_and_reports_v_only(
+    tmp_path, monkeypatch, inventory_review,
+):
+    collection, _, review, v_only = inventory_review
+    with pytest.raises(QualityGateError, match="O: 1 missing, 1 extra; V: 1 missing, 2 extra"):
+        sync.sync_history(tmp_path, CUTOFF)
+    assert not (tmp_path / "state.json").exists()
+
+    monkeypatch.setitem(INVENTORY_EXCEPTIONS, collection, review)
+    result = sync.sync_history(tmp_path, CUTOFF)
+    details = result["collections"][collection]
+    assert details["inventory_exception"] == {
+        "formats": "MOV",
+        "differences": {
+            "O": {
+                "missing": 1, "extra": 1,
+                "missing_sha256": review.differences["O"]["missing"][1],
+                "extra_sha256": review.differences["O"]["extra"][1],
+            },
+            "V": {
+                "missing": 1, "extra": 2,
+                "missing_sha256": review.differences["V"]["missing"][1],
+                "extra_sha256": review.differences["V"]["extra"][1],
+            },
+        },
+        "reason": review.reason,
+        "expires": review.expires.isoformat(),
+        "excluded_v_only": [v_only],
+    }
+    assert result["review_expires"] == review.expires.isoformat()
+    acts = details["acts"]
+    assert set(acts) == {"090G0001", "090G0002", "090G0003", "090G0004"}
+    assert acts["090G0002"]["original_match"] is None
+    assert acts["090G0002"]["original_source"] == "M"
+    assert acts["090G0002"]["current_match"] is True
+    assert acts["090G0003"]["original_match"] is True
+    assert acts["090G0003"]["current_match"] is None
+    assert acts["090G0004"]["original_source"] == "O"
+    assert acts["090G0004"]["current_match"] is True
+    assert git(tmp_path, "ls-tree", "-r", "--name-only", "HEAD").splitlines() == [
+        f"atti/{code}.md" for code in sorted(acts)
+    ]
+    assert sync.sync_history(tmp_path, CUTOFF)["added"] == 0
+
+
+@pytest.mark.parametrize("change", ["count", "identity", "expired"])
+def test_inventory_review_is_rechecked_after_success(tmp_path, monkeypatch, inventory_review, change):
+    collection, _, review, _ = inventory_review
+    key = sync._key(collection)
+    monkeypatch.setitem(INVENTORY_EXCEPTIONS, collection, review)
+    first = sync.sync_history(tmp_path, CUTOFF)
+
+    if change == "expired":
+        monkeypatch.setitem(INVENTORY_EXCEPTIONS, collection, replace(review, expires=date.min))
+    else:
+        # A count change or a same-count identity substitution in the current
+        # export both leave the audited difference sets behind.
+        code = "090G0001" if change == "count" else "090G0005"
+        with sqlite3.connect(tmp_path / "history.sqlite") as db:
+            db.execute(
+                "UPDATE versions SET code='090G0099' WHERE archive=? AND code=?",
+                (key + "-V", code),
+            )
+    with pytest.raises(QualityGateError, match="Different act inventories.*unexpired review"):
+        sync.sync_history(tmp_path, CUTOFF)
+    assert git(tmp_path, "rev-parse", "HEAD") == first["head"]
+
+
+def test_inventory_review_survives_new_symmetric_act(tmp_path, monkeypatch, inventory_review):
+    collection, paths, review, _ = inventory_review
+    monkeypatch.setitem(INVENTORY_EXCEPTIONS, collection, review)
+    first = sync.sync_history(tmp_path, CUTOFF)
+    template = (Path(__file__).parent / "fixtures/first_version.akn").read_text()
+    publication = "1990-08-18"
+    for kind, path in paths.items():
+        edition = "VIGENZA_2025-01-01" if kind == "V" else "ORIGINALE"
+        with ZipFile(path, "a") as archive:
+            archive.writestr(
+                f"{publication}_090G0006_{edition}_V0.xml",
+                template.replace("090G0294", "090G0006"),
+            )
+    fingerprints = {
+        f"{sync._key(collection)}-{kind}": {"etag": "edition-2", "length": path.stat().st_size}
+        for kind, path in paths.items()
+    }
+    monkeypatch.setattr(sync, "_discover", lambda *_: ({collection: paths}, fingerprints))
+    result = sync.sync_history(tmp_path, CUTOFF)
+    exception = result["collections"][collection]["inventory_exception"]
+    assert exception["differences"] == first["collections"][collection][
+        "inventory_exception"
+    ]["differences"]
+    assert "atti/090G0006.md" in git(tmp_path, "ls-tree", "-r", "--name-only", "HEAD")
+    assert result["added"] == 1
+    assert sync.sync_history(tmp_path, CUTOFF)["added"] == 0
+
+
+def test_inventory_review_keeps_current_timeline_coverage(tmp_path, monkeypatch, inventory_review):
+    collection, _, review, _ = inventory_review
+    key = sync._key(collection)
+    monkeypatch.setitem(INVENTORY_EXCEPTIONS, collection, review)
+    first = sync.sync_history(tmp_path, CUTOFF)
+    with sqlite3.connect(tmp_path / "history.sqlite") as db:
+        db.execute(
+            "UPDATE versions SET day='2027-01-01' WHERE archive=? AND code='090G0002'",
+            (key + "-M",),
+        )
+    with pytest.raises(QualityGateError, match="Missing current acts in the timeline"):
+        sync.sync_history(tmp_path, CUTOFF)
+    assert git(tmp_path, "rev-parse", "HEAD") == first["head"]
+
+
+def test_inventory_review_requires_matching_o_and_v_text(tmp_path, monkeypatch, inventory_review):
+    collection, paths, review, _ = inventory_review
+    rewrite(
+        paths["V"],
+        lambda name, raw: raw.replace(b"Testo iniziale", b"Correzione non datata")
+        if "090G0004" in name else raw,
+    )
+    monkeypatch.setitem(INVENTORY_EXCEPTIONS, collection, review)
+    with pytest.raises(QualityGateError, match="090G0004: missing dated versions between O and V"):
+        sync.sync_history(tmp_path, CUTOFF)
+    assert not (tmp_path / "state.json").exists()
 
 
 def rewrite_original(files, code, change):
@@ -444,6 +688,393 @@ def test_snapshot_replays_intermediate_versions_and_rejects_undated_change(tmp_p
         replay()
 
 
+def verified_version(archive, code, urn, publication, day, event, markdown):
+    raw = markdown.encode()
+    return (
+        archive,
+        f"{publication}_{code}_{day}_{event}.xml",
+        code,
+        urn,
+        day,
+        event,
+        publication,
+        hashlib.sha256(raw).hexdigest(),
+        zlib.compress(raw),
+    )
+
+
+def verified_db(rows):
+    db = sqlite3.connect(":memory:")
+    db.execute(
+        "CREATE TABLE versions (archive TEXT, member TEXT, code TEXT, urn TEXT, day TEXT,"
+        " event TEXT, publication TEXT NOT NULL DEFAULT '', markdown_sha256 TEXT, markdown BLOB)"
+    )
+    db.executemany("INSERT INTO versions VALUES (?,?,?,?,?,?,?,?,?)", rows)
+    db.execute("CREATE INDEX by_markdown ON versions(markdown_sha256)")
+    db.execute("CREATE INDEX versions_identity ON versions(urn, code, publication)")
+    return db
+
+
+def test_verified_revisions_judge_wording_not_renderer_markup():
+    from italia_corpus.law_history import _verified_revisions
+
+    urn = "urn:nir:stato:legge:1960-08-07;241"
+    identity = (urn, "060A0001", "1960-08-18")
+    current = "---\nversione_data: 2020-01-01\n---\nPrima parte<br>seconda\n"
+    base = "---\n---\nTesto <sup>base</sup>\n"
+    rows = [
+        verified_version("Codici-M", "060A0001", urn, "1960-08-18", "2020-01-01", "versione", current),
+        verified_version("Codici-M", "060A0001", urn, "1960-08-18", "1970-01-01", "base", base),
+    ]
+    events = [("2020-01-01", "versione", rows[0][7]), ("1970-01-01", "base", rows[1][7])]
+    with verified_db(rows) as db:
+        # The stored versions carry markup an older renderer did not produce.
+        revisions = _verified_revisions(
+            db, events, "atti/060A0001.md", identity,
+            "Testo base", "Prima parte seconda", date(2026, 1, 1),
+        )
+        assert [(r.stamp, r.event) for r in revisions] == [("2020-01-01", "versione")]
+        assert "<br>" in revisions[0].markdown
+        # A single-event act whose two renders drifted apart connects to itself.
+        assert (
+            _verified_revisions(
+                db, [events[0]], "atti/060A0001.md", identity,
+                "Prima parte seconda", "Prima parte<br>seconda", date(2026, 1, 1),
+            )
+            == []
+        )
+        # The same wording is still required: an unknown text stays disconnected.
+        with pytest.raises(QualityGateError, match="cannot connect snapshot to verified history"):
+            _verified_revisions(
+                db, events, "atti/060A0001.md", identity,
+                "Testo introvabile", "Prima parte seconda", date(2026, 1, 1),
+            )
+        # A snapshot whose wording no verified version explains is rejected.
+        with pytest.raises(QualityGateError, match="snapshot differs from verified history"):
+            _verified_revisions(
+                db, events, "atti/060A0001.md", identity,
+                None, "Prima parte terza", date(2026, 1, 1),
+            )
+        # A stored blob that no longer matches its digest is corrupted history.
+        corrupt = (*rows[0][:7], "0" * 64, rows[0][8])
+        with verified_db([corrupt]) as corrupted:
+            with pytest.raises(QualityGateError, match="corrupted verified version"):
+                _verified_revisions(
+                    corrupted, [("2020-01-01", "versione", "0" * 64)], "atti/060A0001.md",
+                    identity, None, "Prima parte seconda", date(2026, 1, 1),
+                )
+        # An event without a stored version is missing evidence.
+        with pytest.raises(QualityGateError, match="missing verified version"):
+            _verified_revisions(
+                db, [("2015-06-01", "versione", "f" * 64)], "atti/060A0001.md",
+                identity, None, "Prima parte seconda", date(2026, 1, 1),
+            )
+
+
+def test_verified_revisions_judge_quote_spacing_not_wording():
+    """The two Normattiva channels space «quoted passages» differently.
+
+    The same wording with different spacing around guillemets and the
+    bracketed citations they contain connects; a changed word or number does
+    not.
+    """
+    from italia_corpus.law_history import _verified_revisions
+
+    urn = "urn:nir:stato:legge:1960-08-07;241"
+    identity = (urn, "060A0001", "1960-08-18")
+    spaced = "le parole: « [decreto 8 novembre 2021, n. 207] » sono sostituite"
+    unspaced = "le parole: «[decreto 8 novembre 2021, n. 207]» sono sostituite"
+    rows = [
+        verified_version(
+            "Codici-M", "060A0001", urn, "1960-08-18", "2020-01-01", "versione",
+            "---\n---\n" + spaced + "\n",
+        )
+    ]
+    events = [("2020-01-01", "versione", rows[0][7])]
+    with verified_db(rows) as db:
+        # The published file keeps the unspaced render: markup only, no revision.
+        assert _verified_revisions(
+            db, events, "atti/060A0001.md", identity,
+            unspaced, spaced, date(2026, 1, 1),
+        ) == []
+        # The mirrored drift connects the same way.
+        assert _verified_revisions(
+            db, events, "atti/060A0001.md", identity,
+            spaced, unspaced, date(2026, 1, 1),
+        ) == []
+        # A different word inside the same quotes is wording, not markup.
+        with pytest.raises(QualityGateError, match="snapshot differs from verified history"):
+            _verified_revisions(
+                db, events, "atti/060A0001.md", identity,
+                None, spaced.replace("sostituite", "abrogate"), date(2026, 1, 1),
+            )
+        # A changed citation number in the previous snapshot is wording too.
+        with pytest.raises(QualityGateError, match="cannot connect snapshot to verified history"):
+            _verified_revisions(
+                db, events, "atti/060A0001.md", identity,
+                unspaced.replace("n. 207", "n. 208"), spaced, date(2026, 1, 1),
+            )
+
+
+def test_verified_revisions_audited_baseline_exception_is_digest_pinned_and_expiring(monkeypatch):
+    from italia_corpus import history_review
+    from italia_corpus.law_history import _verified_revisions
+
+    urn = "urn:nir:stato:decreto.del.presidente.della.repubblica:1988-09-22;447"
+    code = "088G0492"
+    identity = (urn, code, "1988-10-24")
+    before_body = "Testo consolidato parziale pubblicato il 2026-11-11\n"
+    before_sha = hashlib.sha256(before_body.encode()).hexdigest()
+    older = "---\n---\nTesto retroattivo 2026-09-30\n"
+    mid = "---\n---\nTesto vigente 2026-11-19\n"
+    latest = "---\n---\nTesto vigente 2026-12-02\n"
+    rows = [
+        verified_version("Codici-M", code, urn, "1988-10-24", "2026-09-30", "versione", older),
+        verified_version("Codici-M", code, urn, "1988-10-24", "2026-11-19", "versione", mid),
+        verified_version("Codici-M", code, urn, "1988-10-24", "2026-12-02", "versione", latest),
+    ]
+    events = [
+        ("2026-09-30", "versione", rows[0][7]),
+        ("2026-11-19", "versione", rows[1][7]),
+        ("2026-12-02", "versione", rows[2][7]),
+    ]
+    monkeypatch.setitem(
+        history_review.BASELINE_EXCEPTIONS,
+        (urn, code, before_sha),
+        history_review.BaselineException("2026-11-11", date(2099, 1, 1), "audited test"),
+    )
+    with verified_db(rows) as db:
+        # Only verified revisions strictly after the audited baseline date are emitted.
+        revisions = _verified_revisions(
+            db, events, "atti/088G0492.md", identity,
+            before_body, "Testo vigente 2026-12-02\n", date(2026, 12, 14),
+        )
+        assert [(r.stamp, r.event) for r in revisions] == [
+            ("2026-11-19", "versione"),
+            ("2026-12-02", "versione"),
+        ]
+        # When no event occurred after the baseline cutoff, after_body is still verified and [] is returned.
+        assert _verified_revisions(
+            db, [events[0]], "atti/088G0492.md", identity,
+            before_body, "Testo retroattivo 2026-09-30\n", date(2026, 12, 14),
+        ) == []
+        # The new snapshot must still match the newest verified event.
+        with pytest.raises(QualityGateError, match="snapshot differs from verified history"):
+            _verified_revisions(
+                db, events, "atti/088G0492.md", identity,
+                before_body, "Testo non verificato\n", date(2026, 12, 14),
+            )
+        # A 1-byte change in before_body misses the digest pin and fails closed.
+        with pytest.raises(QualityGateError, match="cannot connect snapshot to verified history"):
+            _verified_revisions(
+                db, events, "atti/088G0492.md", identity,
+                before_body + " ", "Testo vigente 2026-12-02\n", date(2026, 12, 14),
+            )
+        # An expired exception fails closed.
+        monkeypatch.setitem(
+            history_review.BASELINE_EXCEPTIONS,
+            (urn, code, before_sha),
+            history_review.BaselineException("2026-11-11", date(2020, 1, 1), "expired"),
+        )
+        with pytest.raises(QualityGateError, match="cannot connect snapshot to verified history"):
+            _verified_revisions(
+                db, events, "atti/088G0492.md", identity,
+                before_body, "Testo vigente 2026-12-02\n", date(2026, 12, 14),
+            )
+
+
+def test_verified_revisions_connects_unversioned_original():
+    from italia_corpus.law_history import _verified_revisions
+
+    urn = "urn:nir:stato:legge:1960-08-07;241"
+    identity = (urn, "060A0001", "1960-08-18")
+    current = "---\nversione_data: 2020-01-01\n---\nPrima parte seconda\n"
+    original = "---\n---\nTesto base\n"
+    rows = [
+        verified_version("Codici-M", "060A0001", urn, "1960-08-18", "2020-01-01", "versione", current),
+        # The 1970 cut keeps the original out of the timeline, but the versions
+        # table still vouches for the text.
+        verified_version("Codici-O", "060A0001", urn, "1960-08-18", "1960-08-18", "pubblicazione", original),
+    ]
+    with verified_db(rows) as db:
+        revisions = _verified_revisions(
+            db, [("2020-01-01", "versione", rows[0][7])], "atti/060A0001.md", identity,
+            "Testo base", "Prima parte seconda", date(2026, 1, 1),
+        )
+    assert [r.stamp for r in revisions] == ["2020-01-01"]
+
+
+def test_verified_revisions_connects_pre1970_baseline_on_new_path():
+    """A pre-1970 baseline act re-rendered on a new path has no timeline event.
+
+    Its snapshot wording must still be one of the verified versions, and an
+    unknown wording stays disconnected.
+    """
+    from italia_corpus.law_history import _verified_revisions
+
+    urn = "urn:nir:stato:legge.costituzionale:1947-02-21;1"
+    identity = (urn, "047U0001", "1947-02-22")
+    baseline = "---\n---\nTesto originale\n"
+    rows = [
+        verified_version(
+            "Codici-O", "047U0001", urn, "1947-02-22", "1947-02-22", "pubblicazione", baseline
+        ),
+    ]
+    with verified_db(rows) as db:
+        # Same wording, newer renderer, brand-new path: no event explains it,
+        # the verified version does. No revision is fabricated.
+        assert _verified_revisions(
+            db, [], "atti/047U0001-a04936fb69e7.md", identity,
+            None, "Testo <br>originale", date(2026, 12, 14),
+        ) == []
+        # Unknown wording on the new path is rejected.
+        with pytest.raises(QualityGateError, match="cannot connect snapshot to verified history"):
+            _verified_revisions(
+                db, [], "atti/047U0001-a04936fb69e7.md", identity,
+                None, "Testo introvabile", date(2026, 12, 14),
+            )
+        # An existing path keeps its verified baseline through a renderer drift.
+        assert _verified_revisions(
+            db, [], "atti/047U0001.md", identity,
+            "Testo originale", "Testo <br>originale", date(2026, 12, 14),
+        ) == []
+        # Changed wording on an eventless act is verified only by a version.
+        with pytest.raises(QualityGateError, match="snapshot differs from verified history"):
+            _verified_revisions(
+                db, [], "atti/047U0001.md", identity,
+                "Testo originale", "Testo modificato", date(2026, 12, 14),
+            )
+        # A baseline wording that no version vouches for stays disconnected.
+        with pytest.raises(QualityGateError, match="cannot connect snapshot to verified history"):
+            _verified_revisions(
+                db, [], "atti/047U0001.md", identity,
+                "Testo introvabile", "Testo introvabile", date(2026, 12, 14),
+            )
+
+
+def test_snapshot_revisions_leans_on_supplemental_channel(tmp_path):
+    """Supplemental imports sit outside the dated history by design.
+
+    The Costituzione arrives as a brand-new path with no timeline event and no
+    verified version; its acquisition gates vouch for it. The same shape from
+    a timeline channel stays rejected.
+    """
+    from italia_corpus.akn import akn_xml_to_markdown
+    from italia_corpus.converter import ConversionReport, discover_candidate
+    from italia_corpus.law_history import snapshot_revisions
+    from italia_corpus.supplemental import NORMATTIVA_COLLECTION
+
+    archives(tmp_path)
+    sync.sync_history(tmp_path, CUTOFF, archives=inputs(tmp_path))
+    baseline, snapshot = tmp_path / "baseline", tmp_path / "snapshot"
+    for root in baseline, snapshot:
+        (root / "atti").mkdir(parents=True)
+    template = (Path(__file__).parent / "fixtures/first_version.akn").read_text()
+
+    def act(code: str, urn: str, day: str) -> str:
+        return (
+            template.replace("090G0294", code)
+            .replace("urn:nir:stato:legge:1990-08-07;241", urn)
+            .replace("1990-08-18", day)
+            .replace("1990-09-02", day)
+            .replace("1990", day[:4])
+        )
+
+    supplemental_xml = act("047U0001", "urn:nir:stato:costituzione", "1947-12-27")
+    timeline_xml = act("095A9999", "urn:nir:stato:legge:1995-06-01;999", "1995-06-08")
+    candidates = [
+        discover_candidate(
+            collection, "V", f"{day}_{code}_V0.xml", xml.encode(), ConversionReport()
+        )
+        for collection, code, urn, day, xml in [
+            (NORMATTIVA_COLLECTION, "047U0001", "urn:nir:stato:costituzione", "1947-12-27", supplemental_xml),
+            ("Codici", "095A9999", "urn:nir:stato:legge:1995-06-01;999", "1995-06-08", timeline_xml),
+        ]
+    ]
+    assert all(candidates)
+    manifest_files = {}
+    for candidate in candidates:
+        _, markdown, _ = akn_xml_to_markdown(
+            candidate.content, {}, candidate.repo_path, "V"
+        )
+        (snapshot / candidate.repo_path).write_text(markdown)
+        manifest_files[candidate.repo_path] = "rendered"
+
+    def replay(active):
+        return snapshot_revisions(
+            active,
+            {},
+            baseline,
+            snapshot,
+            {"coverage_date": "1970-01-01", "files": {"atti/sentinel.md": "old"}},
+            {"coverage_date": str(CUTOFF), "files": manifest_files},
+            lambda *_: pytest.fail("unexpected fetch"),
+            history_root=tmp_path,
+        )
+
+    assert replay(candidates[:1]) == []
+    with pytest.raises(QualityGateError, match="cannot connect snapshot to verified history"):
+        replay(candidates[1:])
+
+
+def test_snapshot_revisions_tolerates_renderer_drift(tmp_path):
+    from italia_corpus.converter import ConversionReport, discover_candidate
+    from italia_corpus.law_history import snapshot_revisions
+
+    archives(tmp_path)
+    files = inputs(tmp_path)
+    sync.sync_history(tmp_path, CUTOFF, archives=files)
+    baseline, snapshot = tmp_path / "baseline", tmp_path / "snapshot"
+    for root in baseline, snapshot:
+        (root / "atti").mkdir(parents=True)
+    first, second = "atti/060A0001.md", "atti/090A0002.md"
+    (baseline / first).write_text(git(tmp_path, "show", "HEAD~3:" + first))
+    candidates = []
+    with ZipFile(files["Codici"]["V"]) as archive:
+        for name in archive.namelist():
+            candidate = discover_candidate(
+                "Codici", "V", name, archive.read(name), ConversionReport()
+            )
+            assert candidate
+            candidates.append(candidate)
+            (snapshot / candidate.repo_path).write_text(
+                git(tmp_path, "show", "HEAD:" + candidate.repo_path)
+            )
+    previous = {"coverage_date": "1970-01-01", "files": {first: "old"}}
+    manifest = {"coverage_date": str(CUTOFF), "files": {first: "new", second: "added"}}
+
+    def replay():
+        return snapshot_revisions(
+            candidates,
+            {},
+            baseline,
+            snapshot,
+            previous,
+            manifest,
+            lambda *_: pytest.fail("unexpected fetch"),
+            history_root=tmp_path,
+        )
+
+    clean = replay()
+    # The same wording re-rendered by a newer renderer: table-cell glue in the
+    # snapshot file, sup tags in the previous snapshot file.
+    (snapshot / first).write_text(
+        (snapshot / first).read_text().replace("Ultimo testo", "Ultimo<br>testo")
+    )
+    (baseline / first).write_text(
+        (baseline / first).read_text().replace("Testo 2", "Testo <sup>2</sup>")
+    )
+    assert [(r.path, r.stamp, r.event) for r in replay()] == [
+        (r.path, r.stamp, r.event) for r in clean
+    ]
+    # Wording that no verified version explains stays rejected.
+    (baseline / first).write_text(
+        (baseline / first).read_text().replace("Testo <sup>2</sup>", "Testo introvabile")
+    )
+    with pytest.raises(QualityGateError, match="cannot connect snapshot to verified history"):
+        replay()
+
+
 def test_overlapping_collections_and_identity_conflict(tmp_path):
     archives(tmp_path)
     files = inputs(tmp_path)
@@ -458,6 +1089,108 @@ def test_overlapping_collections_and_identity_conflict(tmp_path):
     assert git(tmp_path, "rev-parse", "HEAD") == first["head"]
     with pytest.raises(QualityGateError, match="disappeared"):
         sync.sync_history(tmp_path, CUTOFF, archives=inputs(tmp_path))
+
+
+def test_original_only_export_omits_preamble(tmp_path):
+    archives(tmp_path)
+    files = inputs(tmp_path)
+    name = "Atti normativi abrogati (in originale)"
+    original_only = tmp_path / f"{sync._key(name)}-O.zip"
+    original_only.write_bytes(files["Codici"]["O"].read_bytes())
+    files[name] = {"O": original_only}
+    for kind in "MO":
+        rewrite(
+            files["Codici"][kind],
+            lambda member, xml: xml.replace(
+                b"<body>", b"<preamble><p>IL PRESIDENTE DELLA REPUBBLICA</p>"
+                b"<p>Promulga:</p></preamble><body>"
+            ) if "090A0002_ORIGINALE" in member else xml,
+        )
+    result = sync.sync_history(tmp_path, CUTOFF, archives=files)
+    (decision,) = result["overlap_reconciliations"]["090A0002"]["1990-08-18"]
+    assert decision == {"class": "preambolo", "collections": ["Codici", name], "selected": "Codici"}
+    assert "IL PRESIDENTE" in git(tmp_path, "show", "HEAD~1:atti/090A0002.md")
+
+    rewrite(original_only, lambda _, xml: xml.replace(b"Testo iniziale", b"Altro testo"))
+    with pytest.raises(QualityGateError, match="Conflicting collections"):
+        sync.sync_history(tmp_path, CUTOFF, archives=files)
+    assert git(tmp_path, "rev-parse", "HEAD") == result["head"]
+
+
+@pytest.mark.parametrize("changed", ["none", "expired", "digest", "third"])
+def test_overlap_exception_pins_sources_and_checks_every_candidate(tmp_path, monkeypatch, changed):
+    archives(tmp_path)
+    files = inputs(tmp_path)
+    other = tmp_path / f"{sync._key('Leggi')}-M.zip"
+    other.write_bytes(files["Codici"]["M"].read_bytes())
+    rewrite(other, lambda n, xml: xml.replace(b"Ultimo testo", b"Testo divergente")
+            if "090A0002" in n else xml)
+    files["Leggi"] = {"M": other}
+    with sqlite3.connect(tmp_path / "history.sqlite") as db:
+        sync._index(db, files, {}, 1)
+        urn, *left = db.execute(
+            "SELECT urn,archive,source_sha256,body_sha256 FROM versions"
+            " WHERE archive='Codici-M' AND code='090A0002' AND day='2020-01-01'"
+        ).fetchone()
+        right = db.execute(
+            "SELECT archive,source_sha256,body_sha256 FROM versions"
+            " WHERE archive=? AND code='090A0002' AND day='2020-01-01'", (other.stem,),
+        ).fetchone()
+        pin = overlap_digest(((urn, "090A0002", "1990-08-18"), "2020-01-01", tuple(left), right))
+    expiry = date.min if changed == "expired" else date.max
+    monkeypatch.setitem(OVERLAP_EXCEPTIONS, pin, OverlapException(expiry, "Dated source review"))
+    if changed == "digest":
+        rewrite(other, lambda n, xml: xml + b"\n" if "090A0002" in n else xml)
+    elif changed == "third":
+        third = tmp_path / f"{sync._key('Testi Unici')}-M.zip"
+        third.write_bytes(files["Codici"]["M"].read_bytes())
+        rewrite(third, lambda n, xml: xml.replace(b"Ultimo testo", b"Testo terzo")
+                if "090A0002" in n else xml)
+        files["Testi Unici"] = {"M": third}
+    if changed != "none":
+        with pytest.raises(QualityGateError, match="Conflicting collections"):
+            sync.sync_history(tmp_path, CUTOFF, archives=files)
+    else:
+        report = sync.sync_history(tmp_path, CUTOFF, archives=files)
+        (review,) = report["overlap_reconciliations"]["090A0002"]["2020-01-01"]
+        assert review["selected"] == "Codici"
+        assert report["review_expires"] == expiry.isoformat()
+        assert "Ultimo testo" in git(tmp_path, "show", "HEAD:atti/090A0002.md")
+
+
+@pytest.mark.parametrize("reviewed", [False, True])
+def test_overlapping_collections_share_the_exact_reconciled_original(tmp_path, monkeypatch, reviewed):
+    archives(tmp_path)
+    files = inputs(tmp_path)
+    other = tmp_path / (sync._key("Leggi") + "-O.zip")
+    other.write_bytes(files["Codici"]["O"].read_bytes())
+    files["Leggi"] = {"O": other}
+    if reviewed:
+        selected = b"Testo sostituito"
+        rewrite_original(files, "090A0002", lambda xml: xml.replace(b"Testo iniziale", selected))
+        digests = []
+        for path in (files["Codici"]["O"], other):
+            with ZipFile(path) as source:
+                member = next(n for n in source.namelist() if "090A0002" in n)
+                digests.append(hashlib.sha256(source.read(member)).hexdigest())
+        monkeypatch.setitem(
+            REVIEWED_EXCEPTIONS, tuple(digests),
+            {"reason": "Reviewed source pair", "expires": date.max.isoformat()},
+        )
+    else:
+        selected = b"IL PRESIDENTE DELLA REPUBBLICA"
+        rewrite_original(files, "090A0002", lambda xml: xml.replace(
+            b"<body>", b"<body><p>" + selected + b"</p>"
+        ))
+    first = sync.sync_history(tmp_path, CUTOFF, archives=files)
+    assert first["changes"] == 5
+    assert selected.decode() in git(tmp_path, "show", "HEAD~1:atti/090A0002.md")
+
+    # Even an equivalent render of the M original needs the exact source XML.
+    rewrite(other, lambda n, xml: xml + b"\n" if "090A0002" in n else xml)
+    with pytest.raises(QualityGateError, match="Conflicting collections"):
+        sync.sync_history(tmp_path, CUTOFF, archives=files)
+    assert git(tmp_path, "rev-parse", "HEAD") == first["head"]
 
 
 def test_unresolved_current_never_advances_history(tmp_path):
@@ -475,6 +1208,123 @@ def test_unresolved_current_never_advances_history(tmp_path):
     with pytest.raises(QualityGateError, match="Unresolved"):
         sync.sync_history(tmp_path, CUTOFF, archives=files)
     assert git(tmp_path, "rev-parse", "HEAD") == first["head"]
+
+
+@pytest.mark.parametrize(("payload", "message"), [
+    (b"\n" * 51 + b"<!DOCTYPE html>\n<head>\n </body>", "received HTML"),
+    (b"<akomaNtoso><act></akomaNtoso>", "mismatched tag"),
+    (b"<html><body/></html>", "received HTML"),
+    (b"<response/>", "XML root is not Akoma Ntoso"),
+    (b"broken", "syntax error"),
+    (b"<act>\x00</act>", "invalid token"),
+])
+def test_direct_export_errors_include_collection_identity_and_url(tmp_path, monkeypatch,
+                                                                  payload, message):
+    archives(tmp_path)
+    files = inputs(tmp_path)
+    rewrite(files["Codici"]["V"], lambda n, xml: xml.replace(b"Ultimo testo", b"Corrente")
+            if "090A0002" in n else xml)
+    monkeypatch.setattr(pipeline, "_fetch_direct_akn", lambda *_: payload)
+    with sqlite3.connect(tmp_path / "history.sqlite") as db:
+        sync._index(db, files, {}, 1)
+        with pytest.raises(QualityGateError, match=message) as failure:
+            sync._plan(db, files, CUTOFF, tmp_path / "direct", True, {}, {})
+    assert "Codici/090A0002 (urn:nir:stato:legge:1990-08-07;241)" in str(failure.value)
+    assert (
+        "https://www.normattiva.it/do/atto/caricaAKN?"
+        "dataGU=19900818&codiceRedaz=090A0002&dataVigenza=20200201" in str(failure.value)
+    )
+    assert not list((tmp_path / "direct").glob("*.xml"))
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_current_initial_text_is_checked_against_m_and_keeps_publication_facsimile(
+    tmp_path, monkeypatch, changed,
+):
+    archives(tmp_path)
+    files = inputs(tmp_path)
+    for kind in "MV":
+        with ZipFile(files["Codici"][kind]) as archive:
+            other = [(n, archive.read(n)) for n in archive.namelist() if "060A0001" in n]
+        with ZipFile(files["Codici"]["O"]) as archive:
+            original = next(n for n in archive.namelist() if "090A0002" in n)
+            xml = archive.read(original)
+        if kind == "V":
+            current = b"Testo divergente." if changed else b"Testo\n    iniziale."
+            xml = xml.replace(b"Testo iniziale.", current)
+        with ZipFile(files["Codici"][kind], "w") as archive:
+            archive.writestr(original, xml)
+            for name, raw in other:
+                archive.writestr(name, raw)
+    rewrite_original(files, "090A0002", lambda xml: xml.replace(
+        b"<body>", b"<body><p>IL PRESIDENTE DELLA REPUBBLICA</p>"
+    ))
+    monkeypatch.setattr(pipeline, "_fetch_direct_akn", lambda *_: pytest.fail("unneeded query"))
+    if changed:
+        with pytest.raises(QualityGateError, match="Codici/090A0002.*conflicting versions"):
+            sync.sync_history(tmp_path, CUTOFF, archives=files)
+        return
+    result = sync.sync_history(tmp_path, CUTOFF, archives=files)
+    act = result["collections"]["Codici"]["acts"]["090A0002"]
+    assert act["current_match"] is True
+    assert act["original_source"] == "O"
+    assert "IL PRESIDENTE" in git(tmp_path, "show", "HEAD:atti/090A0002.md")
+
+
+@pytest.mark.parametrize(("change", "selected"), [
+    (None, "V"), (None, "M"), ("direct", "V"), ("current", "V"),
+])
+def test_current_review_pins_both_dated_exports_and_archive_members(
+    tmp_path, monkeypatch, change, selected,
+):
+    from italia_corpus import history
+
+    class ReplayClock(datetime):
+        day = date(2026, 12, 13)
+
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.combine(cls.day, time(12), tzinfo=tz)
+
+    monkeypatch.setattr(history, "datetime", ReplayClock)
+    monkeypatch.setattr(sync, "datetime", ReplayClock)
+    archives(tmp_path)
+    files = inputs(tmp_path)
+    with ZipFile(files["Codici"]["M"]) as archive:
+        raw = archive.read(next(n for n in archive.namelist() if "090A0002_VIGENZA_2020-02" in n))
+    with ZipFile(files["Codici"]["V"]) as archive:
+        current = archive.read(next(n for n in archive.namelist() if "090A0002" in n))
+    edited = current.replace(b"Ultimo testo", b"Resa vigente")
+    direct = current.replace(b"Ultimo testo", b"Resa diretta")
+    for day in ("2020-02-01", str(CUTOFF)):
+        text = direct if change != "direct" or day != str(CUTOFF) else current
+        (tmp_path / f"sources/090A0002-{day}.xml").write_bytes(text)
+    rewrite(
+        files["Codici"]["V"],
+        lambda n, xml: (
+            edited.replace(b"vigente", b"inattesa") if change == "current" else edited
+        ) if "090A0002" in n else xml,
+    )
+    key = tuple(hashlib.sha256(xml).hexdigest() for xml in (raw, edited, direct))
+    review = {"reason": "Rubric rendering", "expires": "2026-12-13"}
+    if selected == "M":
+        review["selected"] = selected
+    monkeypatch.setitem(history.CURRENT_EXCEPTIONS, key, review)
+    if change:
+        with pytest.raises(QualityGateError, match="Unresolved"):
+            sync.sync_history(tmp_path, CUTOFF, archives=files)
+    else:
+        result = sync.sync_history(tmp_path, CUTOFF, archives=files)
+        assert result["review_expires"] == review["expires"]
+        resolution = result["collections"]["Codici"]["acts"]["090A0002"]["resolution"]
+        assert resolution["review"] == review
+        assert resolution["selected"] == selected
+        expected = "Ultimo testo" if selected == "M" else "Resa vigente"
+        assert expected in git(tmp_path, "show", "HEAD:atti/090A0002.md")
+        ReplayClock.day = date(2026, 12, 14)
+        with pytest.raises(QualityGateError, match="Unresolved"):
+            sync.sync_history(tmp_path, CUTOFF, archives=files)
+        assert git(tmp_path, "rev-parse", "HEAD") == result["head"]
 
 
 def test_local_runner_starts_before_schedule_without_credentials(tmp_path, monkeypatch):
@@ -837,3 +1687,75 @@ def test_retroactive_baseline_requires_akn_evidence(tmp_path):
     assert _render((path, name, None))[4] == "1919-07-01"
     with pytest.raises(QualityGateError, match="Unverified"):
         _render((path, "bad/" + name, None))
+
+
+def test_publish_history_pushes_in_batches_resumes_and_fails_closed(tmp_path, monkeypatch):
+    from italia_corpus import config, runner
+    from italia_corpus.git_ops import git as run_git
+
+    work = tmp_path / "work"
+    work.mkdir()
+    for args in (
+        ["init", "-b", "history"],
+        ["config", "user.name", "Test"],
+        ["config", "user.email", "test@example.com"],
+    ):
+        run_git(args, str(work))
+    shas = []
+    for idx in range(5):
+        (work / "act.md").write_text(f"v{idx}\n", encoding="utf-8")
+        run_git(["add", "act.md"], str(work))
+        run_git(["commit", "-m", f"commit {idx}"], str(work))
+        shas.append(run_git(["rev-parse", "HEAD"], str(work)).stdout.strip())
+
+    history_root = tmp_path / "history"
+    history_root.mkdir()
+    run_git(["clone", "--bare", str(work), str(history_root / "history.git")], str(tmp_path))
+
+    remote = tmp_path / "remote.git"
+    run_git(["init", "--bare", "-b", "main", str(remote)], str(tmp_path))
+
+    monkeypatch.setattr(runner, "PUBLISH_TARGET", "git")
+    monkeypatch.setattr(config, "GIT_TARGET_URL", str(remote))
+    monkeypatch.setattr(config, "GIT_TARGET_BRANCH", "main")
+    monkeypatch.setattr(runner, "HISTORY_PUSH_BATCH", 2)
+    monkeypatch.setattr(runner.time, "sleep", lambda _: None)
+
+    pushed: list[str] = []
+    real_git = runner.git
+    flaked = {"done": False}
+
+    def spy_git(args, cwd, *pos, **kw):
+        if "push" in args:
+            if not flaked["done"] and len(pushed) == 1:
+                flaked["done"] = True
+                raise RuntimeError("error: RPC failed; curl 92 HTTP/2 stream 5 CANCEL")
+            pushed.append(args[-1])
+        return real_git(args, cwd, *pos, **kw)
+
+    monkeypatch.setattr(runner, "git", spy_git)
+    runner._publish_history(history_root)
+    # Initial push splits commit[0] first, then batches of 2: [0], [2], [4].
+    assert pushed == [
+        f"{shas[0]}:refs/heads/history",
+        f"{shas[2]}:refs/heads/history",
+        f"{shas[4]}:refs/heads/history",
+    ]
+    assert run_git(["rev-parse", "refs/heads/history"], str(remote)).stdout.strip() == shas[-1]
+
+    # Second run is a clean no-op when remote is already at HEAD.
+    pushed.clear()
+    runner._publish_history(history_root)
+    assert pushed == []
+
+    # Diverged remote history fails closed (never force-pushed).
+    diverged = tmp_path / "diverged"
+    run_git(["clone", "-b", "history", str(remote), str(diverged)], str(tmp_path))
+    run_git(["config", "user.name", "Test"], str(diverged))
+    run_git(["config", "user.email", "test@example.com"], str(diverged))
+    (diverged / "act.md").write_text("remote-only\n", encoding="utf-8")
+    run_git(["add", "act.md"], str(diverged))
+    run_git(["commit", "-m", "remote diverged"], str(diverged))
+    run_git(["push", "origin", "history"], str(diverged))
+    with pytest.raises(RuntimeError, match="rejected|non-fast-forward|fetch first"):
+        runner._publish_history(history_root)

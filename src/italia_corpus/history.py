@@ -13,17 +13,20 @@ import time as time_mod
 import xml.etree.ElementTree as ET
 import zlib
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Iterable, Set
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import closing
 from dataclasses import replace
 from datetime import date, datetime, time
 from functools import lru_cache, partial
-from itertools import batched, groupby
+from itertools import batched, chain, groupby
 from pathlib import Path
+from urllib.parse import urlencode
 from zipfile import BadZipFile, ZipFile
 
-from .akn import body_to_markdown, extract_frontmatter, format_frontmatter, parse_akn_xml
+import requests
+
+from .akn import AKN_NS, body_to_markdown, extract_frontmatter, format_frontmatter, parse_akn_xml
 from .config import logger
 from .converter import (
     SnapshotDeadlineReached,
@@ -32,6 +35,8 @@ from .converter import (
     worker_mp_context,
 )
 from .history_review import (
+    CURRENT_EXCEPTIONS,
+    INVENTORY_EXCEPTIONS,
     PENAL_MEMBER_SHA256,
     navigation_headings,
     review_penal,
@@ -402,13 +407,16 @@ def _confirm_latest(
     collection: str,
     identity: ActKey,
     stems: Stems,
+    collection_name: str,
 ) -> tuple[tuple, dict]:
     """Resolve conflicting exports only with the same text on both requested dates."""
+    from .normattiva_pipeline import NORMATTIVA_AKN_URL, _direct_akn_params, _fetch_direct_akn
+
     latest = active[-1]
     day, code, event, multi_digest, _, _ = latest
     expected_urn, editorial_code, publication = identity
     current = db.execute(
-        "SELECT member, body_sha256, rowid, markdown_sha256 FROM versions "
+        "SELECT member, body_sha256, rowid, markdown_sha256, source_sha256 FROM versions "
         "WHERE archive=? AND urn=? AND code=? AND publication=?",
         (collection + "-V", *identity),
     ).fetchone()
@@ -420,18 +428,27 @@ def _confirm_latest(
 
     def direct(query: str) -> tuple[str, str]:
         path = sources / f"{code}-{query}.xml"
-        if path.is_file():
-            raw = path.read_bytes()
-        elif download:
-            import requests
-            from .normattiva_pipeline import _fetch_direct_akn
-
-            with requests.Session() as session:
-                raw = _fetch_direct_akn(session, current[0], query)
-        else:
-            raise QualityGateError(f"Conflicting versions, supply {path} or use --download")
-        root = parse_akn_xml(_source_xml_text(raw))
-        fm = extract_frontmatter(root)
+        url = f"{NORMATTIVA_AKN_URL}?{urlencode(_direct_akn_params(current[0], query))}"
+        cached = path.is_file()
+        origin = f"{path} (cached from {url})" if cached else url
+        context = f"{collection_name}/{code} ({expected_urn}) on {query} from {origin}"
+        try:
+            if cached:
+                raw = path.read_bytes()
+            elif download:
+                with requests.Session() as session:
+                    raw = _fetch_direct_akn(session, current[0], query)
+            else:
+                raise ValueError(f"conflicting versions, supply {path} or use --download")
+            xml = raw.decode("utf-8-sig")
+            if xml.lstrip().lower().startswith(("<!doctype html", "<html")):
+                raise ValueError("received HTML instead of Akoma Ntoso")
+            root = parse_akn_xml(xml)
+            if root.tag != f"{{{AKN_NS}}}akomaNtoso":
+                raise ValueError("XML root is not Akoma Ntoso")
+            fm = extract_frontmatter(root)
+        except (ET.ParseError, OSError, ValueError) as exc:
+            raise QualityGateError(f"Invalid direct export for {context}: {exc}") from exc
         target = f"atti/{code}.md"
         if (
             fm.codice_redazionale != editorial_code
@@ -439,10 +456,10 @@ def _confirm_latest(
             or fm.urn != expected_urn
             or fm.data_pubblicazione != publication
         ):
-            raise QualityGateError(f"Direct export identity mismatch: {path}")
-        body, stats = body_to_markdown(root, RefContext(index, target))
+            raise QualityGateError(f"Direct export identity mismatch for {context}")
+        body, _ = body_to_markdown(root, RefContext(index, target))
         if not body.strip():
-            raise QualityGateError(f"Empty direct export: {path}")
+            raise QualityGateError(f"Empty direct export for {context}")
         if not path.exists():
             temporary = path.with_suffix(".partial")
             temporary.write_bytes(raw)
@@ -450,8 +467,7 @@ def _confirm_latest(
         return body, hashlib.sha256(raw).hexdigest()
 
     if (
-        collection == "Codici"
-        and code == "030U1398"
+        code == "030U1398"
         and day == "2026-10-31"
         and until >= date(2026, 11, 18)
     ):
@@ -475,6 +491,21 @@ def _confirm_latest(
             "selected": "V",
             "direct": evidence,
         }
+    if len(evidence) == 2 and len(set(evidence.values())) == 1:
+        (multi_source,) = db.execute(
+            "SELECT source_sha256 FROM versions WHERE rowid=?", (latest[4],)
+        ).fetchone()
+        reviewed = CURRENT_EXCEPTIONS.get(
+            (multi_source, current[4], next(iter(evidence.values())))
+        )
+        if reviewed and reviewed["expires"] >= datetime.now(ROME).date().isoformat():
+            if reviewed.get("selected") == "M":
+                return latest, {"selected": "M", "direct": evidence, "review": reviewed}
+            return (day, code, event, current[1], current[2], current[3]), {
+                "selected": "V",
+                "direct": evidence,
+                "review": reviewed,
+            }
     if collection == "Codici" and code == "042U0327" and len(digests) == 1:
         blob = db.execute("SELECT markdown FROM versions WHERE rowid=?", (latest[4],)).fetchone()[0]
         previous = zlib.decompress(blob).decode().split("\n---\n", 1)[1][:-1]
@@ -667,6 +698,88 @@ def _original_reconciles(original: str, multi: str) -> str | None:
     return None
 
 
+def _same_initial_text(
+    db: sqlite3.Connection, multi_rowid: int, collection: str, identity: ActKey,
+) -> bool:
+    """Compare two exports of the same initial XML member for rendition only."""
+    row = db.execute(
+        """SELECT m.markdown,v.markdown FROM versions AS m JOIN versions AS v USING(member)
+           WHERE m.rowid=? AND v.archive=? AND (v.urn,v.code,v.publication)=(?,?,?)
+           AND m.event='pubblicazione' AND v.event='pubblicazione'""",
+        (multi_rowid, collection + "-V", *identity),
+    ).fetchone()
+    if row is None:
+        return False
+    # The current export wraps some quoted passages onto indented lines.
+    multi, current = (
+        " ".join(_history_body(blob).split()).replace(" »", "»") for blob in row
+    )
+    return multi == current
+
+
+def _review_inventory(
+    collection: str,
+    base_kind: str,
+    inventories: dict[str, Set[ActKey]],
+    today: date,
+) -> dict | None:
+    """The unexpired audited review of these inventories, if the discrepancy matches.
+
+    The review pins the audited collection formats and the exact missing/extra
+    identity sets by count and digest. A refreshed edition that adds or updates
+    acts symmetrically on every format re-indexes different archive bytes yet
+    keeps the identical symmetric differences, so the review still holds; any
+    other change fails closed.
+    """
+    base = inventories[base_kind]
+    deltas = {
+        kind: {"missing": base - members, "extra": members - base}
+        for kind, members in inventories.items()
+        if members != base
+    }
+    if base and not deltas:
+        return None
+
+    def fingerprint(identities: Set[ActKey]) -> tuple[int, str]:
+        encoded = json.dumps(sorted(identities), ensure_ascii=False, separators=(",", ":"))
+        return len(identities), hashlib.sha256(encoded.encode()).hexdigest()
+
+    differences = {
+        kind: {change: fingerprint(identities) for change, identities in delta.items() if identities}
+        for kind, delta in deltas.items()
+    }
+    exception = INVENTORY_EXCEPTIONS.get(collection)
+    if (
+        not base
+        or exception is None
+        or exception.expires < today
+        or "".join(sorted(inventories)) != exception.formats
+        or differences != exception.differences
+    ):
+        counts = [
+            f"{kind}: {len(delta['missing'])} missing, {len(delta['extra'])} extra"
+            for kind, delta in deltas.items()
+        ]
+        raise QualityGateError(
+            f"Different act inventories across {collection} archives"
+            + (f" ({'; '.join(counts)}) without a matching unexpired review" if counts else "")
+        )
+
+    return {
+        "formats": exception.formats,
+        "differences": {
+            kind: {
+                "missing": len(delta["missing"]),
+                "extra": len(delta["extra"]),
+                **{f"{change}_sha256": digest for change, (_, digest) in differences[kind].items()},
+            }
+            for kind, delta in deltas.items()
+        },
+        "expires": exception.expires.isoformat(),
+        "reason": exception.reason,
+    }
+
+
 def _timeline(
     db: sqlite3.Connection,
     until: date,
@@ -677,6 +790,7 @@ def _timeline(
     formats: str = "MOV",
     continuous: bool = False,
     stems: Stems | None = None,
+    collection_name: str | None = None,
 ) -> tuple[list[tuple], dict]:
     if not START <= until <= datetime.now(ROME).date():
         raise ValueError("Invalid history cutoff")
@@ -696,37 +810,56 @@ def _timeline(
 
     current = inventory("V")
     originals = inventory("O")
-    base = collection + ("-M" if "M" in formats else "-O")
-    acts = set(db.execute(
-        "SELECT DISTINCT urn,code,publication FROM versions WHERE archive=?", (base,)
+    base_kind = "M" if "M" in formats else "O"
+    base = set(db.execute(
+        "SELECT DISTINCT urn,code,publication FROM versions WHERE archive=?",
+        (f"{collection}-{base_kind}",),
     ))
+    today = datetime.now(ROME).date()
+    source_digests = dict(db.execute("SELECT archive,sha256 FROM sources"))
+    inventories: dict[str, Set[ActKey]] = {base_kind: base}
+    inventories.update(
+        (kind, members.keys()) for kind, members in (("O", originals), ("V", current))
+        if kind in formats
+    )
+    review = _review_inventory(collection_name or collection, base_kind, inventories, today)
+    acts = base | originals.keys()
     if stems is None:
         stems = _stems(acts)
-    if (
-        not acts
-        or ("V" in formats and current.keys() != acts)
-        or ("O" in formats and originals.keys() != acts)
-    ):
-        raise QualityGateError(f"Different act inventories across {collection} archives")
     latest_export = db.execute(
         "SELECT max(day) FROM versions WHERE archive=?", (collection + "-V",)
     ).fetchone()[0]
-    compare_current = "V" in formats and until.isoformat() >= latest_export
-    rows = db.execute(
-        """SELECT day, urn, code, publication, event, body_sha256, rowid, markdown_sha256
-                         FROM versions WHERE archive=? ORDER BY urn,code,publication,day,event""",
-        (base,),
+    compare_current = (
+        latest_export is not None and "V" in formats and until.isoformat() >= latest_export
+    )
+
+    def rows(kind: str) -> sqlite3.Cursor:
+        return db.execute(
+            """SELECT day, urn, code, publication, event, body_sha256, rowid, markdown_sha256
+               FROM versions WHERE archive=? ORDER BY urn,code,publication,day,event""",
+            (f"{collection}-{kind}",),
+        )
+
+    original_extras = originals.keys() - base
+    dated = chain(
+        rows(base_kind),
+        (row for row in rows("O") if row[1:4] in original_extras) if original_extras else (),
     )
     events = []
     report: dict = {
         "start": START.isoformat(),
         "until": until.isoformat(),
-        "sources": dict(db.execute("SELECT * FROM sources")),
+        "sources": source_digests,
         "acts": {},
         "future_versions": 0,
         "unchanged_versions": 0,
+        "review_expires": None,
     }
-    for identity, group in groupby(rows, key=lambda row: (row[1], row[2], row[3])):
+    review_expiries: list[str] = []
+    if review:
+        report["inventory_exception"] = review | {"excluded_v_only": sorted(current.keys() - acts)}
+        review_expiries.append(review["expires"])
+    for identity, group in groupby(dated, key=lambda row: row[1:4]):
         code = stems[identity]
         versions = [(v[0], code, *v[4:]) for v in group]
         if versions[0][0] < identity[2]:
@@ -737,9 +870,13 @@ def _timeline(
         report["future_versions"] += len(versions) - len(active)
         if not active:
             continue
-        original_match = "O" not in formats or originals[identity] == versions[0][3]
+        latest_multi = active[-1]
+        original_source = "O" if identity in original_extras else base_kind
+        original_match = True if "O" not in formats else None
+        if identity in originals:
+            original_match = originals[identity] == versions[0][3]
         reconciliation: str | None = None
-        if not original_match:
+        if original_match is False:
             # The fac-simile may re-render the same text, carry an envelope or
             # announce a graphic attachment; anything else is a substantive
             # difference between the renditions, tolerated only by a reviewed,
@@ -755,21 +892,35 @@ def _timeline(
             reconciliation = _original_reconciles(
                 _history_body(original[3]), _history_body(multi[1])
             )
-            if reconciliation is None and reviewed_exception(
-                original[2], multi[0], datetime.now(ROME).date()
-            ) is None:
-                raise QualityGateError(f"Original text mismatch for {code} ({identity[0]})")
             if reconciliation is None:
+                reviewed = reviewed_exception(original[2], multi[0], today)
+                if reviewed is None:
+                    raise QualityGateError(f"Original text mismatch for {code} ({identity[0]})")
+                review_expiries.append(reviewed["expires"])
                 reconciliation = "eccezione_revisionata"
             active[0] = (*active[0][:3], originals[identity], original[0], original[1])
-        match = current[identity] == active[-1][3] if compare_current else None
+            original_source = "O"
+        match = (
+            current[identity] == active[-1][3] if compare_current and identity in current else None
+        )
         resolution: dict = {}
+        if match is False and len(active) == 1 and base_kind == "M":
+            # V is checked against the initial M text. An O fac-simile already
+            # reconciled with M stays at publication in the resulting history.
+            if current[identity] == latest_multi[3]:
+                match = True
+            elif _same_initial_text(db, latest_multi[4], collection, identity):
+                match = True
+                resolution = {"selected": original_source, "difference": "initial rendition"}
         if match is False:
-            if "M" not in formats:
+            if identity not in base or base_kind != "M":
                 raise QualityGateError(f"{code}: missing dated versions between O and V")
             active[-1], resolution = _confirm_latest(
-                db, sources, active, until, download, collection, identity, stems
+                db, sources, active, until, download, collection, identity, stems,
+                collection_name or collection,
             )
+            if review := resolution.get("review"):
+                review_expiries.append(review["expires"])
         baseline = [v for v in active if v[0] <= START.isoformat()]
         previous = None
         for day, _, event, body, rowid, digest in active[max(0, len(baseline) - 1) :]:
@@ -813,7 +964,7 @@ def _timeline(
             "baseline": baseline[-1][0] if baseline else None,
             "last": active[-1][0],
             "original_match": original_match,
-            "original_source": "M" if original_match and "M" in formats else "O",
+            "original_source": original_source,
             "current_match": match,
             "resolution": resolution,
             "final_body_sha256": active[-1][3],
@@ -823,8 +974,11 @@ def _timeline(
         report["acts"][code] = act
     if not events and not continuous:
         raise QualityGateError("No act before the cutoff")
-    if compare_current and set(report["acts"]) != {stems[identity] for identity in current}:
-        raise QualityGateError("Missing current acts in the timeline")
+    if compare_current:
+        expected_current = {stems[identity] for identity in current.keys() & acts}
+        if expected_current - report["acts"].keys():
+            raise QualityGateError("Missing current acts in the timeline")
+    report["review_expires"] = min(review_expiries, default=None)
     return sorted(events), report
 
 

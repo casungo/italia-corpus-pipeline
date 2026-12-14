@@ -27,7 +27,7 @@ from .config import (
     GIT_AUTHOR_EMAIL, GIT_AUTHOR_NAME, GITHUB_USERNAME, GIT_TARGET_BRANCH, GIT_TARGET_TOKEN,
     GIT_TARGET_URL, GIT_TARGET_USERNAME, PUBLISH_TARGET, TARGET_REPO_NAME, WORKER_PROCESSES, logger,
 )
-from .akn import AknFrontmatter
+from .akn import AknFrontmatter, akn_xml_to_markdown
 from .converter import (
     UPSTREAM_TRUNCATION_ERROR, Candidate, ConversionError, ConversionReport,
     SnapshotDeadlineReached, discover_candidate, discover_candidates, render_candidates,
@@ -36,7 +36,7 @@ from .converter import (
 from .filename import collection_subdir_name, safe_repo_name
 from .git_ops import git, push_snapshot, rollback_snapshot, stage_snapshot
 from .github_client import get_or_create_repo
-from .law_history import snapshot_revisions
+from .law_history import _SUPPLEMENTAL_COLLECTIONS, _act_key, snapshot_revisions
 from .normattiva import collection_download_params, fetch_predefined_collections, merge_collections_by_name
 from .snapshot import (
     QualityGateError, build_artifacts, build_legacy_archive, safe_zip_members, validate_report,
@@ -61,6 +61,8 @@ FINGERPRINTS_FILE = "fingerprints.json"
 DISCOVERY_CACHE_VERSION = 5
 MAX_RELEASE_ASSET_BYTES = 2 * 1024 * 1024 * 1024 - 1
 DISCOVERY_WORKERS = WORKER_PROCESSES
+# Transient upstream statuses worth a bounded retry; every other HTTP error fails closed.
+_RETRYABLE_HTTP_STATUS = frozenset({429, 500, 502, 503, 504})
 _DISCOVERY_ARCHIVE: ZipFile | None = None
 _DISCOVERY_ARCHIVE_NAME: str | None = None
 _DISCOVERY_ARCHIVE_ROOT = Path()
@@ -425,21 +427,35 @@ def _collection_fingerprint(collection: dict, session: requests.Session | None =
     """Probe the download endpoint with a one-byte range instead of pulling the package."""
     params = collection_download_params(collection)
     get = session.get if session is not None else requests.get
-    with get(
-        ENDPOINT_URL, params=params, headers=HEADERS | {"Range": "bytes=0-0"},
-        timeout=DOWNLOAD_TIMEOUT, stream=True,
-    ) as response:
-        response.raise_for_status()
-        content_range = (
-            re.fullmatch(r"bytes 0-0/([0-9]+)", response.headers.get("Content-Range", ""))
-            if response.status_code == 206 else None
-        )
-        return {
-            "format": params["formatoRichiesta"],
-            "numero_atti": int(collection.get("numeroAtti") or 0),
-            "etag": response.headers.get("ETag") or response.headers.get("X-ETag") or "",
-            "length": int(content_range[1]) if content_range else 0,
-        }
+    last_error: Exception | None = None
+    for attempt in range(1, DOWNLOAD_MAX_ATTEMPTS + 1):
+        try:
+            with get(
+                ENDPOINT_URL, params=params, headers=HEADERS | {"Range": "bytes=0-0"},
+                timeout=DOWNLOAD_TIMEOUT, stream=True,
+            ) as response:
+                response.raise_for_status()
+                content_range = (
+                    re.fullmatch(r"bytes 0-0/([0-9]+)", response.headers.get("Content-Range", ""))
+                    if response.status_code == 206 else None
+                )
+                return {
+                    "format": params["formatoRichiesta"],
+                    "numero_atti": int(collection.get("numeroAtti") or 0),
+                    "etag": response.headers.get("ETag") or response.headers.get("X-ETag") or "",
+                    "length": int(content_range[1]) if content_range else 0,
+                }
+        except requests.HTTPError as exc:
+            response = exc.response
+            if response is None or response.status_code not in _RETRYABLE_HTTP_STATUS:
+                raise
+            last_error = exc
+        except requests.RequestException as exc:
+            last_error = exc
+        if attempt < DOWNLOAD_MAX_ATTEMPTS:
+            time.sleep(DOWNLOAD_RETRY_SLEEP_SEC * attempt)
+    assert last_error is not None
+    raise last_error
 
 
 def _probe_upstream(
@@ -759,6 +775,15 @@ def _member_id(source: str) -> tuple[str, str]:
     return match.group(1), match.group(2)
 
 
+def _direct_akn_params(source: str, coverage_date: str) -> dict[str, str]:
+    publication_date, editorial_code = _member_id(source)
+    return {
+        "dataGU": publication_date.replace("-", ""),
+        "codiceRedaz": editorial_code,
+        "dataVigenza": coverage_date.replace("-", ""),
+    }
+
+
 def _fetch_direct_akn(session: requests.Session, source: str, coverage_date: str) -> bytes:
     publication_date, editorial_code = _member_id(source)
     detail = session.get(NORMATTIVA_DETAIL_URL, params={
@@ -769,11 +794,10 @@ def _fetch_direct_akn(session: requests.Session, source: str, coverage_date: str
         "atto.articolo.sottoArticolo1": "0",
     }, timeout=DOWNLOAD_TIMEOUT)
     detail.raise_for_status()
-    response = session.get(NORMATTIVA_AKN_URL, params={
-        "dataGU": publication_date.replace("-", ""),
-        "codiceRedaz": editorial_code,
-        "dataVigenza": coverage_date.replace("-", ""),
-    }, headers={"Referer": detail.url}, timeout=DOWNLOAD_TIMEOUT)
+    response = session.get(
+        NORMATTIVA_AKN_URL, params=_direct_akn_params(source, coverage_date),
+        headers={"Referer": detail.url}, timeout=DOWNLOAD_TIMEOUT,
+    )
     response.raise_for_status()
     return response.content
 
@@ -1014,6 +1038,247 @@ def _carry_previous_collection(
     report.increment(collection, "converted", carried_acts)
     report.increment(collection, "articles", carried_articles)
     return carried
+
+
+def _direct_export_candidates(sources: Path, edition: str, member: str) -> Iterator[Path]:
+    """Where a dated direct export can live: current edition first, older cache behind.
+
+    Live runs write each edition's exports below sources/<edition>/, Codici at
+    the edition root and every other collection in its key subdirectory; offline
+    runs skip the edition directory, and a collection whose cached plan was
+    reused keeps its exports in the edition that fetched them. The SHA-256 in
+    versions.source_sha256, not the layout, decides which file is the source.
+    """
+    if not sources.is_dir():
+        return
+    current = sources / edition
+    if current.is_dir():
+        yield current / member
+        yield from sorted(sub / member for sub in current.iterdir() if sub.is_dir())
+    yield sources / member
+    for prior in sorted(sub for sub in sources.iterdir() if sub.is_dir() and sub.name != edition):
+        yield prior / member
+        yield from sorted(sub / member for sub in prior.iterdir() if sub.is_dir())
+
+
+def _verified_source_xml(
+    history_root: Path, history_report: dict, archive: str, member: str, path: str, day: str,
+    source_sha256: str,
+) -> str:
+    """Raw XML of a verified version: a collection archive member or a dated direct export."""
+    from .converter import _source_xml_text
+
+    if archive in {"direct", "Codici-M+586"}:
+        edition = hashlib.sha256(
+            json.dumps(history_report["sources"], sort_keys=True).encode()
+        ).hexdigest()
+        for candidate in _direct_export_candidates(history_root / "sources", edition, member):
+            if not candidate.is_file():
+                continue
+            raw = candidate.read_bytes()
+            if hashlib.sha256(raw).hexdigest() != source_sha256:
+                continue
+            # Direct exports are stored as fetched and decoded with utf-8-sig
+            # by history.py; _source_xml_text would treat a BOM as base64.
+            return raw.decode("utf-8-sig")
+        raise QualityGateError(f"{path}: missing verified source {archive}/{member} on {day}")
+    fingerprint = history_report["fingerprints"].get(archive)
+    if fingerprint is None:
+        raise QualityGateError(f"{path}: unfingerprinted verified archive {archive} on {day}")
+    token = hashlib.sha256(json.dumps(fingerprint, sort_keys=True).encode()).hexdigest()
+    archive_file = history_root / "archives" / token / f"{archive}.zip"
+    if not archive_file.is_file():
+        raise QualityGateError(f"{path}: missing verified archive {archive_file} on {day}")
+    try:
+        with ZipFile(archive_file) as zip_file:
+            raw = zip_file.read(member)
+    except (BadZipFile, KeyError) as exc:
+        raise QualityGateError(
+            f"{path}: unreadable verified archive member {archive}/{member} on {day}"
+        ) from exc
+    if hashlib.sha256(raw).hexdigest() == source_sha256:
+        return _source_xml_text(raw)
+    # A member indexed from a recovered truncated export carries the SHA-256 of
+    # the recovered bytes: only the recovery file can back its verified text.
+    recovered = history_root / "recovery" / (
+        f"{hashlib.sha256(f'{archive}:{member}'.encode()).hexdigest()}.xml"
+    )
+    if recovered.is_file():
+        cached = recovered.read_bytes()
+        if hashlib.sha256(cached).hexdigest() == source_sha256:
+            return _source_xml_text(cached)
+    return _source_xml_text(raw)
+
+
+def reconcile_verified_history(
+    canonical: list[Candidate],
+    snapshot: Path,
+    report: ConversionReport,
+    urn_index: dict[str, str],
+    history_root: Path,
+    history_report: dict,
+    previous: dict | None,
+    render_cache_path: Path | None,
+) -> None:
+    """Publish the verified history text for acts the VIGENZA export leaves stale.
+
+    The verified history is authoritative: its newest event per act survived
+    live dated direct exports and reviewed overlaps. The canonical candidate
+    renders the VIGENZA member, which can carry older wording when Normattiva's
+    V export lags the multiversion one or another collection won the overlap
+    (atti/088G0492.md was the first such failure). Diverging acts are
+    re-rendered from the verified source XML with the full snapshot urn_index,
+    so link resolution, report counts and the render cache stay exact and the
+    verified-history gate compares equal wording. A missing, corrupted or
+    unreproducible verified record fails closed.
+    """
+    if previous is None or not previous.get("coverage_date") or not previous.get("files"):
+        return
+    import sqlite3
+    import zlib
+    from contextlib import closing
+
+    from .converter import _RenderOutcome, _apply_outcome, _extract_external_keys, _save_render_cache
+    from .history import event_time
+    from .law_history import same_wording
+
+    state_file = history_root / "state.json"
+    if not (history_root / "history.sqlite").is_file() or not state_file.is_file():
+        raise QualityGateError(f"verified history incomplete in {history_root}")
+    groups: dict[tuple[str, str, str], list[Candidate]] = {}
+    for candidate in canonical:
+        if (
+            candidate.metadata.fonte != "Normattiva"
+            or candidate.collection in _SUPPLEMENTAL_COLLECTIONS
+        ):
+            continue
+        groups.setdefault(_act_key(candidate), []).append(candidate)
+    if not groups:
+        return
+    coverage = str(previous["coverage_date"])
+    newest: dict[tuple[str, str, str], tuple[str, str, str]] = {}
+    state = json.loads(state_file.read_text(encoding="utf-8"))
+    publications = state.get("publications", {})
+    for key, record in state["events"].items():
+        stem, day, event = key.split("/", 2)
+        identity = (record[0], stem.split("-", 1)[0], publications.get(stem, ""))
+        if identity not in groups:
+            continue
+        current = newest.get(identity)
+        # Same stable order the verified-history gate uses: first of the newest.
+        if current is None or event_time(day) > event_time(current[0]):
+            newest[identity] = (day, event, record[2])
+    del state
+    reconciled: list[_RenderOutcome] = []
+    with closing(sqlite3.connect(history_root / "history.sqlite")) as db:
+        db.execute("CREATE INDEX IF NOT EXISTS by_markdown ON versions(markdown_sha256)")
+        db.execute(
+            "CREATE INDEX IF NOT EXISTS versions_identity ON versions(urn, code, publication)"
+        )
+        for identity, candidates in groups.items():
+            verified_event = newest.get(identity)
+            if verified_event is None:
+                continue
+            day, event, md_sha = verified_event
+            for candidate in candidates:
+                path = candidate.repo_path
+                if (
+                    day[:10] < coverage
+                    and previous["files"].get(path) == report.hashes.get(path)
+                ):
+                    continue
+                target = snapshot / path
+                if not target.is_file():
+                    continue
+                row = db.execute(
+                    "SELECT archive, member, markdown, source_sha256 FROM versions "
+                    "WHERE markdown_sha256=? AND urn=? AND code=? "
+                    "AND (publication=? OR archive IN ('direct','Codici-M+586'))",
+                    (md_sha, *identity),
+                ).fetchone()
+                if row is None:
+                    raise QualityGateError(f"{path}: missing verified version on {day}")
+                archive, member, blob, source_sha256 = row
+                verified = zlib.decompress(blob).decode()
+                if hashlib.sha256(verified.encode()).hexdigest() != md_sha:
+                    raise QualityGateError(f"{path}: corrupted verified version on {day}")
+                after = target.read_text(encoding="utf-8")
+                if same_wording(after, verified):
+                    continue
+                if path not in report.document_links or path not in report.document_articles:
+                    raise QualityGateError(f"{path}: rendered document lacks report stats")
+                xml = _verified_source_xml(
+                    history_root, history_report, archive, member, path, day, source_sha256
+                )
+                fm, rendered, stats = akn_xml_to_markdown(
+                    xml, urn_index, path, "O" if archive.endswith("-O") else "V"
+                )
+                if (
+                    fm.urn != candidate.metadata.urn
+                    or fm.codice_redazionale != candidate.metadata.codice_redazionale
+                ):
+                    raise QualityGateError(
+                        f"{path}: verified source identity differs from discovery on {day}"
+                    )
+                if not rendered.partition("---\n")[2].strip("-\n "):
+                    raise QualityGateError(f"{path}: empty verified render on {day}")
+                if not same_wording(rendered, verified):
+                    raise QualityGateError(
+                        f"{path}: verified source does not reproduce the verified text on {day}"
+                    )
+                old_internal, old_external, old_unresolved = report.document_links.pop(path)
+                old_articles = report.document_articles.pop(path)
+                report.internal_links -= old_internal
+                report.external_links -= old_external
+                report.unresolved_links -= old_unresolved
+                report.articles -= old_articles
+                counts = report.collections[candidate.collection]
+                counts["converted"] -= 1
+                counts["articles"] -= old_articles
+                report.converted -= 1
+                report.urns -= 1
+                report.editorial_codes -= 1
+                encoded = rendered.encode("utf-8")
+                target.write_bytes(encoded)
+                # unsupported_tags keep the union: per-path tag provenance is not tracked.
+                outcome = _RenderOutcome(
+                    repo_path=path,
+                    collection=candidate.collection,
+                    source=str(candidate.xml_path),
+                    converted=True,
+                    articles=stats.articles,
+                    internal_links=stats.internal_links,
+                    external_links=stats.external_links,
+                    unresolved_links=stats.unresolved_links,
+                    unsupported_tags=tuple(stats.unsupported_tags or ()),
+                    sha256=hashlib.sha256(encoded).hexdigest(),
+                    has_urn=bool(fm.urn),
+                    has_editorial_code=bool(fm.codice_redazionale),
+                    urn=fm.urn or "",
+                    codice_redazionale=fm.codice_redazionale or "",
+                    source_format=candidate.source_format,
+                    # The cache entry must keep matching the discovered V member while
+                    # reproducing the verified text the snapshot now publishes.
+                    xml_sha256=candidate.xml_sha256,
+                    external_keys=_extract_external_keys(rendered, stats.external_links),
+                )
+                _apply_outcome(report, outcome)
+                reconciled.append(outcome)
+                logger.warning(
+                    "RECONCILED %s: published the verified history text (%s on %s from %s)",
+                    path, event, day, archive,
+                )
+    if reconciled and render_cache_path is not None:
+        _save_render_cache(
+            render_cache_path,
+            urn_index,
+            {candidate.repo_path for candidate in canonical if candidate.repo_path in report.hashes},
+            reconciled,
+        )
+    if reconciled:
+        logger.info(
+            "Reconciled %d canonical acts with the verified history", len(reconciled)
+        )
 
 
 def publish_normattiva_snapshot(
@@ -1441,7 +1706,7 @@ def publish_normattiva_snapshot(
             fallbacks.extend(path_fallbacks)
         check_deadline("render")
         try:
-            render_candidates(
+            urn_index = render_candidates(
                 canonical,
                 snapshot,
                 report,
@@ -1458,6 +1723,14 @@ def publish_normattiva_snapshot(
                 total_collections=len(collections),
                 saved_checkpoints=saved_checkpoints,
             ) from None
+        if history_report is not None:
+            # Il testo pubblicato deve coincidere con la storia verificata: il membro
+            # VIGENZA puo' restare indietro rispetto alla versione autorevole.
+            reconcile_verified_history(
+                canonical, snapshot, report, urn_index, cache_root / "history",
+                history_report, previous,
+                None if smoke_test else cache_root / "render-cache.sqlite",
+            )
         if previous is not None:
             canonical, document_fallbacks = _preserve_regressed_documents(
                 source_dir, snapshot, canonical, report, carried_index,

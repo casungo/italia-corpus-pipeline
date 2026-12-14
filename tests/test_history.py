@@ -217,3 +217,105 @@ def test_reviewed_versions_do_not_backdate_judgment(tmp_path: Path) -> None:
             "nota editoriale",
             digest(annotated("C")),
         )
+
+
+def test_reviewed_penal_rows_are_shared_across_collections(tmp_path: Path) -> None:
+    """The same audited member replays stably in every collection that carries it.
+
+    Regi decreti holds the exact Penal Code members already reviewed for Codici.
+    The second replay must adopt the written rows unchanged (stable row ids and
+    digests), so plans of both collections compare equal with zero conflict.
+    """
+    import hashlib
+    import zlib
+    from italia_corpus.history_review import PENAL_MEMBER_SHA256, before_note_404, review_penal
+
+    def digest(value):
+        return hashlib.sha256(value.encode()).hexdigest()
+
+    baseline = '<a id="art-586" data-akn-name="article"></a>\nfatto prevenuto come'
+    corrected = baseline.replace("prevenuto", "preveduto")
+    note = (
+        "\n------------\n\nAGGIORNAMENTO (404)\n\nSuccessivamente la Corte Costituzionale "
+        "con sentenza n. 196 (in G.U. 1ª s.s. 18/11/2026, n. 46) ha dichiarato...\n"
+    )
+
+    def annotated(text):
+        return corrected + "\n" + text + "\n (404) (355)\n" + note
+
+    september = before_note_404(annotated("A"))
+    current = before_note_404(annotated("C"))
+    replies = {
+        "1970-01-01": corrected,
+        "2026-10-22": annotated("A"),
+        "2026-10-23": annotated("B"),
+        "2026-10-30": annotated("B"),
+        "2026-10-31": annotated("C"),
+        "2026-11-17": annotated("C"),
+        "2026-11-18": annotated("C"),
+        "2026-12-12": annotated("C"),
+    }
+
+    def direct(day):
+        return replies[day], digest(replies[day])
+
+    collections = ("Codici", "Other")
+    with sqlite3.connect(tmp_path / "events.sqlite") as db:
+        db.execute(
+            "CREATE TABLE versions (archive,member,code,urn,day,event,articles,"
+            "source_sha256,body_sha256,markdown_sha256,markdown,"
+            "publication TEXT NOT NULL DEFAULT '',"
+            "PRIMARY KEY (archive,member),"
+            "UNIQUE (archive,urn,code,publication,day,event))"
+        )
+        first = None
+        for collection in collections:
+            active = []
+            for day in ("1969-12-11", "2026-09-30", "2026-10-23", "2026-10-31"):
+                body = baseline if day.startswith("1969") else september
+                md = "---\nurn: test\n---\n" + body + "\n"
+                member = "REGIO DECRETO_test/day" + day + ".xml"
+                row = db.execute(
+                    "INSERT INTO versions(archive,member,code,urn,day,event,articles,"
+                    "source_sha256,body_sha256,markdown_sha256,markdown) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                    (
+                        f"{collection}-M",
+                        member,
+                        "030U1398",
+                        "test",
+                        day,
+                        "versione",
+                        1,
+                        PENAL_MEMBER_SHA256,
+                        digest(body),
+                        digest(md),
+                        zlib.compress(md.encode()),
+                    ),
+                )
+                active.append((day, "030U1398", "versione", digest(body), row.lastrowid, digest(md)))
+            review_penal(db, active, direct, digest(current), "2026-12-12")
+            db.commit()
+            if collection == "Codici":
+                first = list(active)
+
+        # The second replay adopts the canonical reviewed rows: every event the
+        # review rewrote (the corrected baseline and the dated direct exports)
+        # keeps the exact row id and digests of the first collection's plan.
+        assert first is not None and len(first) == len(active)
+        for before, after in zip(first, active):
+            if after[0] == "2026-09-30":
+                # Versions outside the audited window keep each collection's
+                # own archive row: the bodies coincide, so they merge as equal.
+                assert after[3] == before[3]
+                continue
+            assert after[4] == before[4], (before, after)
+            assert after[3] == before[3]
+            assert after[5] == before[5]
+        # Reviewed rows exist exactly once each, with stable publication defaults.
+        rows = db.execute(
+            "SELECT archive,member,publication FROM versions "
+            "WHERE archive IN ('Codici-M+586','direct') ORDER BY rowid"
+        ).fetchall()
+        assert len(rows) == 4
+        assert all(publication == "" for _, _, publication in rows)

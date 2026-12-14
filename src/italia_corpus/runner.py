@@ -185,6 +185,55 @@ def _hf_publish_token() -> str:
     return token
 
 
+HISTORY_PUSH_BATCH = 500
+HISTORY_PUSH_ATTEMPTS = 3
+
+
+def _history_push_targets(commits: list[str], *, initial: bool) -> list[str]:
+    if not commits:
+        return []
+    targets: list[str] = []
+    if initial and len(commits) > HISTORY_PUSH_BATCH:
+        targets.append(commits[0])
+        rest = commits[1:]
+    else:
+        rest = commits
+    targets.extend(rest[HISTORY_PUSH_BATCH - 1 :: HISTORY_PUSH_BATCH])
+    if not targets or targets[-1] != commits[-1]:
+        targets.append(commits[-1])
+    return targets
+
+
+def _push_history_ref(
+    cwd: str, target: str, refspec: str, *, github: bool,
+) -> None:
+    last_error: RuntimeError | None = None
+    for attempt in range(1, HISTORY_PUSH_ATTEMPTS + 1):
+        try:
+            git(
+                ["-c", "http.version=HTTP/1.1", "push", target, refspec],
+                cwd,
+                github_auth=github,
+                auth_token=GIT_TARGET_TOKEN,
+                auth_username=GIT_TARGET_USERNAME,
+            )
+            return
+        except RuntimeError as exc:
+            message = str(exc)
+            if "non-fast-forward" in message or "fetch first" in message or "[rejected]" in message:
+                raise
+            last_error = exc
+            if attempt < HISTORY_PUSH_ATTEMPTS:
+                delay = 5 * attempt
+                logger.warning(
+                    "History push failed (%s), retrying in %ds (%d/%d)",
+                    refspec, delay, attempt, HISTORY_PUSH_ATTEMPTS,
+                )
+                time.sleep(delay)
+    assert last_error is not None
+    raise last_error
+
+
 def _publish_history(root: Path) -> None:
     from .config import GIT_TARGET_BRANCH, GIT_TARGET_URL, TARGET_REPO_NAME
 
@@ -195,8 +244,41 @@ def _publish_history(root: Path) -> None:
         raise QualityGateError("History requires a separate snapshot branch")
     cwd = str(root / "history.git")
     git(["fsck", "--strict"], cwd)
-    git(["push", target, "refs/heads/history:refs/heads/history"], cwd,
-        github_auth=github, auth_token=GIT_TARGET_TOKEN, auth_username=GIT_TARGET_USERNAME)
+    remote = git(
+        ["-c", "http.version=HTTP/1.1", "ls-remote", target, "refs/heads/history"],
+        cwd,
+        github_auth=github,
+        auth_token=GIT_TARGET_TOKEN,
+        auth_username=GIT_TARGET_USERNAME,
+    ).stdout.strip()
+    remote_head = remote.split()[0] if remote else ""
+    if remote_head:
+        ancestor = git(
+            ["merge-base", "--is-ancestor", remote_head, "refs/heads/history"],
+            cwd,
+            check=False,
+        )
+        if ancestor.returncode != 0:
+            _push_history_ref(cwd, target, "refs/heads/history:refs/heads/history", github=github)
+            return
+        rev_range = f"{remote_head}..refs/heads/history"
+    else:
+        rev_range = "refs/heads/history"
+    commits = git(["rev-list", "--reverse", rev_range], cwd).stdout.splitlines()
+    if not commits:
+        logger.info("Normattiva history branch is already up to date on remote")
+        return
+    targets = _history_push_targets(commits, initial=not remote_head)
+    total = len(targets)
+    for index, commit in enumerate(targets, 1):
+        refspec = (
+            "refs/heads/history:refs/heads/history"
+            if total == 1
+            else f"{commit}:refs/heads/history"
+        )
+        if total > 1:
+            logger.info("Pushing Normattiva history batch %d/%d (%s)", index, total, commit[:12])
+        _push_history_ref(cwd, target, refspec, github=github)
 
 
 def run_normattiva_snapshot(

@@ -21,6 +21,8 @@ from .config import logger
 NORMATTIVA = "https://www.normattiva.it"
 GAZZETTA_PDF = "https://www.gazzettaufficiale.it/eli/gu/2018/02/20/42/so/8/sg/pdf"
 NTC_AMENDMENT_URL = "https://www.gazzettaufficiale.it/eli/id/2023/03/22/23A01847/sg"
+NORMATTIVA_COLLECTION = "Fonti supplementari Normattiva"
+GAZZETTA_COLLECTION = "Fonti supplementari Gazzetta"
 
 SOURCES = (
     {"code": "047U0001", "date": "1947-12-27", "publication_date": "1947-12-27", "number": "Costituzione", "min_articles": "139", "type": "COSTITUZIONE", "title": "Costituzione della Repubblica italiana", "urn": "urn:nir:stato:costituzione"},
@@ -249,7 +251,7 @@ def fetch_missing_sources(
                 temporary.unlink(missing_ok=True)
     output = []
     if any(vigente.iterdir()):
-        output.append(("Fonti supplementari Normattiva", "V", vigente))
+        output.append((NORMATTIVA_COLLECTION, "V", vigente))
     if any(originale.iterdir()):
-        output.append(("Fonti supplementari Gazzetta", "O", originale))
+        output.append((GAZZETTA_COLLECTION, "O", originale))
     return output
