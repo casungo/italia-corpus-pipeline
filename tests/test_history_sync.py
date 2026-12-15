@@ -1818,3 +1818,87 @@ def test_prune_history_cache_removes_stale_editions_and_preserves_direct_xml(tmp
         assert removed_arch2 == 0
         assert removed_src2 == 0
         assert other_old.is_dir()
+
+
+def test_wording_identical_reexport_reconciles_without_rewriting_history(tmp_path):
+    """Normattiva may reflow preamble paragraphs when regenerating an act's ZIP."""
+    archives(tmp_path)
+    files = inputs(tmp_path)
+    split_preamble = (
+        b"<preamble><p>Sulla proposta dei Ministri;</p>"
+        b'<formula name="formulaFinalePreambolo"><p>Emana il seguente decreto:</p></formula>'
+        b"</preamble><body>"
+    )
+    merged_preamble = (
+        b'<preamble><formula name="formulaFinalePreambolo">'
+        b"<p>Sulla proposta dei Ministri; Emana il seguente decreto:</p>"
+        b"</formula></preamble><body>"
+    )
+    reworded_preamble = merged_preamble.replace(b"seguente", b"presente")
+
+    for kind in ("M", "V"):
+        rewrite(
+            files["Codici"][kind],
+            lambda name, xml: xml.replace(b"<body>", split_preamble)
+            if "060A0001" in name and ("2020-" in name or "2025-" in name)
+            else xml,
+        )
+
+    first = sync.sync_history(tmp_path, CUTOFF, archives=files)
+    key = "060A0001/2020-01-01/versione"
+    state_before = json.loads((tmp_path / "state.json").read_text())
+    old_record = state_before["events"][key]
+
+    for kind in ("M", "V"):
+        rewrite(
+            files["Codici"][kind],
+            lambda name, xml: xml.replace(split_preamble, merged_preamble)
+            if "060A0001" in name and ("2020-" in name or "2025-" in name)
+            else xml,
+        )
+
+    reconciled = sync.sync_history(tmp_path, CUTOFF, archives=files)
+    assert reconciled["added"] == 0
+    assert reconciled["head"] == first["head"]
+    assert git(tmp_path, "rev-parse", "HEAD") == first["head"]
+    assert key in reconciled["verified_rendition_reconciliations"]
+    assert reconciled["verified_rendition_reconciliations"][key]["previous_body_sha256"] == (
+        old_record[1]
+    )
+
+    state_after = json.loads((tmp_path / "state.json").read_text())
+    new_record = state_after["events"][key]
+    assert new_record[0] == old_record[0]
+    assert new_record[1] != old_record[1]
+    assert new_record[2] != old_record[2]
+    # The updated digest must resolve in history.sqlite for downstream snapshot reconciliation.
+    with sqlite3.connect(tmp_path / "history.sqlite") as db:
+        live = db.execute(
+            "SELECT body_sha256 FROM versions WHERE markdown_sha256=?", (new_record[2],)
+        ).fetchone()
+    assert live == (new_record[1],)
+
+    # A follow-up run with no further upstream changes succeeds cleanly, and a
+    # subsequent re-indexed edition with the same text needs no reconciliation.
+    steady = sync.sync_history(tmp_path, CUTOFF, archives=files)
+    assert steady["added"] == 0
+    assert steady["head"] == first["head"]
+    with ZipFile(files["Codici"]["M"], "a") as archive:
+        archive.comment = b"refreshed edition with same XML members"
+    refreshed = sync.sync_history(tmp_path, CUTOFF, archives=files)
+    assert refreshed["added"] == 0
+    assert refreshed["head"] == first["head"]
+    assert "verified_rendition_reconciliations" not in refreshed
+
+    # Any substantive wording change against the immutable Git commit still fails closed.
+    for kind in ("M", "V"):
+        rewrite(
+            files["Codici"][kind],
+            lambda name, xml: xml.replace(merged_preamble, reworded_preamble)
+            if "060A0001" in name and ("2020-" in name or "2025-" in name)
+            else xml,
+        )
+    with pytest.raises(QualityGateError, match=f"Previously verified text changed: {key}"):
+        sync.sync_history(tmp_path, CUTOFF, archives=files)
+    assert git(tmp_path, "rev-parse", "HEAD") == first["head"]
+

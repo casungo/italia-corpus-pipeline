@@ -38,7 +38,7 @@ from .history import (
     event_time,
 )
 from .history_review import CATALOG_EXCEPTIONS, OVERLAP_EXCEPTIONS, OverlapSource, overlap_digest
-from .law_history import ROME, _body
+from .law_history import ROME, _body, same_wording
 from .normattiva import collection_download_params, fetch_predefined_collections
 from .normattiva_pipeline import _collection_fingerprint, _download
 from .snapshot import QualityGateError, sha256_file
@@ -515,6 +515,37 @@ def _plan(
     ), report
 
 
+def _committed_markdown(
+    cwd: str,
+    parent: str,
+    code: str,
+    day: str,
+    event: str,
+    commits_by_ts: dict[str, list[str]],
+) -> str | None:
+    """Return the committed Markdown for one verified event from the immutable Git history."""
+    if not parent:
+        return None
+    if not commits_by_ts:
+        for line in git(["log", "--format=%H %ct", parent], cwd).stdout.splitlines():
+            commit, _, stamp = line.partition(" ")
+            if commit and stamp:
+                commits_by_ts.setdefault(stamp, []).append(commit)
+    candidates = commits_by_ts.get(str(int(event_time(day).timestamp())), ())
+    if not candidates:
+        return None
+    marker = f"{event} {code}"
+    matched = [
+        commit
+        for commit in candidates
+        if marker in git(["show", "-s", "--format=%B", commit], cwd).stdout.splitlines()
+    ]
+    if len(matched) != 1:
+        return None
+    shown = git(["show", f"{matched[0]}:atti/{code}.md"], cwd, check=False)
+    return shown.stdout if shown.returncode == 0 else None
+
+
 def _advance(
     db: sqlite3.Connection, root: Path, events: list[tuple], report: dict, dry_run: bool
 ) -> dict:
@@ -535,17 +566,38 @@ def _advance(
     new = []
     last = {}
     publications = {}
+    commits_by_ts: dict[str, list[str]] = {}
+    reconciled_verified: dict[str, dict[str, str]] = {}
     for day, code, event, rowid, digest, urn, publication in events:
         publications[code] = publication
         key = f"{code}/{day}/{event}"
         (body,) = db.execute("SELECT body_sha256 FROM versions WHERE rowid=?", (rowid,)).fetchone()
         if key in accepted:
             if (
-                accepted[key][:2] != [urn, body]
+                accepted[key][0] != urn
                 or previous.get("publications", {}).get(code, publication) != publication
             ):
                 raise QualityGateError(f"Previously verified text changed: {key}")
-            digest = accepted[key][2]
+            if accepted[key][1] != body:
+                committed = _committed_markdown(cwd, parent, code, day, event, commits_by_ts)
+                (blob,) = db.execute(
+                    "SELECT markdown FROM versions WHERE rowid=?", (rowid,)
+                ).fetchone()
+                raw = zlib.decompress(blob)
+                if hashlib.sha256(raw).hexdigest() != digest:
+                    raise QualityGateError(f"Invalid cached Markdown: row {rowid}")
+                if committed is None or not same_wording(committed, raw.decode()):
+                    raise QualityGateError(f"Previously verified text changed: {key}")
+                reconciled_verified[key] = {
+                    "previous_body_sha256": accepted[key][1],
+                    "body_sha256": body,
+                }
+                logger.info(
+                    "Reconciled wording-identical re-export for %s (%s -> %s)",
+                    key, accepted[key][1][:12], body[:12],
+                )
+            else:
+                digest = accepted[key][2]
         else:
             if code in previous.get("last", {}) and event_time(day) <= event_time(
                 previous["last"][code]
@@ -565,6 +617,8 @@ def _advance(
         head=parent,
         commits=previous.get("commits", 0),
     )
+    if reconciled_verified:
+        report["verified_rendition_reconciliations"] = reconciled_verified
     if dry_run:
         return report
     if new:
@@ -604,8 +658,8 @@ def _advance(
         git(["update-ref", REF, head, parent or "0" * 40], cwd)
         pending.replace(state)
         git(["update-ref", "-d", CANDIDATE, head], cwd)
-    elif previous.get("publications") != publications:
-        _save(state, {**previous, "publications": publications})
+    elif previous.get("publications") != publications or accepted != records:
+        _save(state, {**previous, "events": records, "publications": publications})
     report["identity_version"] = 2
     _save(root / "report.json", report)
     return report
