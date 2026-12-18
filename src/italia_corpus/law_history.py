@@ -64,19 +64,21 @@ def _body(markdown: str) -> str:
 def _plain(body: str) -> str:
     """Content-only text, stable across renderer versions.
 
-    Takes the ``_body`` form. Renderer evolution legitimately reformats the
-    same legal text (table cells gained ``<br>`` glue and ``\\|`` escaping,
-    ``<sup>``/``<sub>`` became tags, whitespace runs move, and the two
-    Normattiva channels space ``«quoted passages»`` and their ``[linked]``
-    citations differently). Comparisons between a stored verified version and
-    a file rendered at another time must judge the wording, not the markup:
-    every word, number and punctuation mark still compares equal-or-not, so a
-    reworded act keeps failing.
+    Takes the ``_body`` form. Renderer evolution and Normattiva re-exports
+    legitimately reformat whitespace and markup around the same legal text
+    (table cells gained ``<br>`` glue and ``\\|`` escaping, ``<sup>``/``<sub>``
+    became tags, whitespace runs move, and Normattiva channels vary spacing
+    around ``«quoted passages»``, ``[linked]`` citations, parentheses, and
+    punctuation such as ``)).I`` vs ``)). I``). Comparisons between a stored
+    verified version and a file rendered at another time must judge the
+    wording, not the markup or punctuation spacing: every word, number, word
+    boundary, and punctuation mark still compares equal-or-not, so a reworded
+    act keeps failing.
     """
     body = re.sub(r"</?su[bp]>", "", body)
     body = body.replace("<br>", " ").replace("\\|", "|")
     body = re.sub(r"\s+", " ", body).strip()
-    return re.sub(r"\s*([«»\[\]])\s*", r"\1", body)
+    return re.sub(r"\s*([«»\[\]().,;:!?])\s*", r"\1", body)
 
 
 def _act_key(candidate: Candidate) -> tuple[str, str, str]:

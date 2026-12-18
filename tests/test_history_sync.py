@@ -1940,3 +1940,59 @@ def test_097g0273_december_2026_direct_export_review_is_pinned():
     assert "097G0273" in review["reason"]
 
 
+def test_verified_history_reconciles_punctuation_spacing_reexport(tmp_path):
+    """Normattiva re-exports that fix spacing next to punctuation (e.g. ')).I' -> ')). I') reconcile."""
+    archives(tmp_path)
+    files = inputs(tmp_path)
+    tight = (
+        b'<preamble><p>Testo <ins eId="ins_1">((modificato))</ins>.I sistemi devono.</p>'
+        b"</preamble><body>"
+    )
+    spaced = (
+        b'<preamble><p>Testo <ins eId="ins_1">((modificato))</ins>. I sistemi devono.</p>'
+        b"</preamble><body>"
+    )
+    altered_punct = (
+        b'<preamble><p>Testo <ins eId="ins_1">((modificato))</ins>; I sistemi devono.</p>'
+        b"</preamble><body>"
+    )
+
+    for kind in ("M", "V"):
+        rewrite(
+            files["Codici"][kind],
+            lambda name, xml: xml.replace(b"<body>", tight)
+            if "060A0001" in name and ("2020-" in name or "2025-" in name)
+            else xml,
+        )
+
+    first = sync.sync_history(tmp_path, CUTOFF, archives=files)
+    key = "060A0001/2020-01-01/versione"
+
+    for kind in ("M", "V"):
+        rewrite(
+            files["Codici"][kind],
+            lambda name, xml: xml.replace(tight, spaced)
+            if "060A0001" in name and ("2020-" in name or "2025-" in name)
+            else xml,
+        )
+
+    reconciled = sync.sync_history(tmp_path, CUTOFF, archives=files)
+    assert reconciled["added"] == 0
+    assert reconciled["head"] == first["head"]
+    assert git(tmp_path, "rev-parse", "HEAD") == first["head"]
+    assert key in reconciled["verified_rendition_reconciliations"]
+
+    for kind in ("M", "V"):
+        rewrite(
+            files["Codici"][kind],
+            lambda name, xml: xml.replace(spaced, altered_punct)
+            if "060A0001" in name and ("2020-" in name or "2025-" in name)
+            else xml,
+        )
+
+    with pytest.raises(QualityGateError, match=f"Previously verified text changed: {key}"):
+        sync.sync_history(tmp_path, CUTOFF, archives=files)
+    assert git(tmp_path, "rev-parse", "HEAD") == first["head"]
+
+
+

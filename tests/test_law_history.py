@@ -239,3 +239,44 @@ def test_dated_import_groups_changes_without_touching_head_or_index(tmp_path):
     assert git(["log", "-1", "--format=%s", f"{head}~1"], cwd).stdout == (
         "atti: 2026-03-10 · 2 atti\n"
     )
+
+
+def test_same_wording_normalizes_punctuation_spacing_and_rejects_substantive_diffs() -> None:
+    from italia_corpus.law_history import same_wording
+
+    def doc(body: str) -> str:
+        return f"---\ntitolo: Test\n---\n\n{body}\n"
+
+    # Space added after closing parenthesis + period (e.g. 14G00064 </ins>.I -> </ins>. I).
+    assert same_wording(
+        doc("((Gli avanzi di gestione)).I sistemi devono dimostrare."),
+        doc("((Gli avanzi di gestione)). I sistemi devono dimostrare."),
+    )
+    # Spacing around other punctuation and delimiters is also wording-equivalent.
+    assert same_wording(
+        doc("Art.10,comma 1; ( lettera a ) : testo!"),
+        doc("Art. 10, comma 1; (lettera a): testo!"),
+    )
+    # Substantive changes still fail closed: word changes, missing/changed punctuation,
+    # and word-boundary changes without intervening punctuation.
+    assert not same_wording(
+        doc("I sistemi devono dimostrare."),
+        doc("I sistemi possono dimostrare."),
+    )
+    assert not same_wording(
+        doc("Art. 10, comma 1."),
+        doc("Art. 10; comma 1."),
+    )
+    assert not same_wording(
+        doc("Art. 10."),
+        doc("Art. 10"),
+    )
+    assert not same_wording(
+        doc("Entro 10 000 euro."),
+        doc("Entro 10000 euro."),
+    )
+    assert not same_wording(
+        doc("di cui al comma 1"),
+        doc("dicui al comma 1"),
+    )
+
