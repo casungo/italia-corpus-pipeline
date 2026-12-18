@@ -299,6 +299,17 @@ CURRENT_EXCEPTIONS = {
                   "nella resa archiviata; il testo coincide.",
     },
     (
+        "9585bfcfc2f1f8745d73fb9a0972421a556ad4418e7181d23854ca9849adbd29",
+        "e0c46702307eb19fb0931a34991f43ebcd4890607ceb1dcc7b839487e5179f42",
+        "db7663b6a178bea91bcc8e1ae42d93ceb6a0ad12c0d10e9e1ff5d858fc13d39b",
+    ): {
+        "expires": "2027-03-13", "selected": "M",
+        "reason": "097G0273: dal 17 dicembre 2026 l'esportazione diretta reinserisce "
+                  "'del 75 per cento' all'art. 8 c. 1 e riscrive gli aggiornamenti 4-6 "
+                  "(con refuso 'che he'), restando identica alle due date interrogate; "
+                  "la resa M resta integra e conserva l'art. 4 c. 3 lett. a)-d) assenti in V.",
+    },
+    (
         "f2401c73f72498833ca4275652c1a7610b697272e53f40df3730164ca35e3995",
         "17ee99b11b3c9d4e3dcb2c9352e4f3d1af0a36d9a225311b9fc6f789d3c41b32",
         "b6810707570466720d15d6da3ae03fc83bd78fef85ba9a2b911f3a6e34e73eeb",

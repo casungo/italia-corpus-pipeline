@@ -1902,3 +1902,41 @@ def test_wording_identical_reexport_reconciles_without_rewriting_history(tmp_pat
         sync.sync_history(tmp_path, CUTOFF, archives=files)
     assert git(tmp_path, "rev-parse", "HEAD") == first["head"]
 
+
+def test_unresolved_direct_export_logs_source_digests_and_fails_closed(tmp_path, caplog):
+    archives(tmp_path)
+    files = inputs(tmp_path)
+    with ZipFile(files["Codici"]["M"]) as archive:
+        multi = archive.read(next(n for n in archive.namelist() if "090A0002_VIGENZA_2020-02" in n))
+    with ZipFile(files["Codici"]["V"]) as archive:
+        current = archive.read(next(n for n in archive.namelist() if "090A0002" in n))
+    edited = current.replace(b"Ultimo testo", b"Resa vigente")
+    direct = current.replace(b"Ultimo testo", b"Resa diretta non revisionata")
+    for day in ("2020-02-01", str(CUTOFF)):
+        (tmp_path / f"sources/090A0002-{day}.xml").write_bytes(direct)
+    rewrite(files["Codici"]["V"], lambda n, xml: edited if "090A0002" in n else xml)
+
+    with caplog.at_level("WARNING", logger="italia_corpus"):
+        with pytest.raises(QualityGateError, match="Unresolved Normattiva history"):
+            sync.sync_history(tmp_path, CUTOFF, archives=files)
+
+    expected = (
+        f"M={hashlib.sha256(multi).hexdigest()} "
+        f"V={hashlib.sha256(edited).hexdigest()} "
+        f"direct={[hashlib.sha256(direct).hexdigest()]}"
+    )
+    assert any(expected in record.getMessage() for record in caplog.records)
+
+
+def test_097g0273_december_2026_direct_export_review_is_pinned():
+    from italia_corpus.history_review import CURRENT_EXCEPTIONS
+
+    m_sha = "9585bfcfc2f1f8745d73fb9a0972421a556ad4418e7181d23854ca9849adbd29"
+    v_sha = "e0c46702307eb19fb0931a34991f43ebcd4890607ceb1dcc7b839487e5179f42"
+    direct_sha = "db7663b6a178bea91bcc8e1ae42d93ceb6a0ad12c0d10e9e1ff5d858fc13d39b"
+    review = CURRENT_EXCEPTIONS[(m_sha, v_sha, direct_sha)]
+    assert review["selected"] == "M"
+    assert review["expires"] >= "2027-03-13"
+    assert "097G0273" in review["reason"]
+
+

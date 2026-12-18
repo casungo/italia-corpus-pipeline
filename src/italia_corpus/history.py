@@ -491,10 +491,10 @@ def _confirm_latest(
             "selected": "V",
             "direct": evidence,
         }
+    (multi_source,) = db.execute(
+        "SELECT source_sha256 FROM versions WHERE rowid=?", (latest[4],)
+    ).fetchone()
     if len(evidence) == 2 and len(set(evidence.values())) == 1:
-        (multi_source,) = db.execute(
-            "SELECT source_sha256 FROM versions WHERE rowid=?", (latest[4],)
-        ).fetchone()
         reviewed = CURRENT_EXCEPTIONS.get(
             (multi_source, current[4], next(iter(evidence.values())))
         )
@@ -511,7 +511,13 @@ def _confirm_latest(
         previous = zlib.decompress(blob).decode().split("\n---\n", 1)[1][:-1]
         if navigation_headings(previous) == navigation_headings(body):
             return latest, {"selected": "M", "direct": evidence, "difference": "rubric separators"}
-    logger.warning("Unresolved direct export for %s, retaining the archival text", code)
+    logger.warning(
+        "Unresolved direct export for %s, retaining the archival text (M=%s V=%s direct=%s)",
+        code,
+        multi_source,
+        current[4],
+        sorted(set(evidence.values())),
+    )
     return latest, {"selected": "M", "unresolved": True, "direct": evidence}
 
 
