@@ -2,6 +2,7 @@
 
 import json
 import os
+import socket
 import stat
 import time
 from pathlib import Path
@@ -9,6 +10,10 @@ from tempfile import NamedTemporaryFile
 
 DEFAULT_HEARTBEAT_FILE = "/data/.heartbeat"
 MAX_HEARTBEAT_AGE = 3 * 86400
+
+
+def current_instance_id() -> str:
+    return os.getenv("RUNNER_INSTANCE_ID", "").strip() or socket.gethostname()
 
 
 def heartbeat_path() -> Path:
@@ -19,19 +24,52 @@ def state_path(heartbeat: Path) -> Path:
     return Path(os.getenv("RUNNER_STATE_FILE") or heartbeat.with_name(".runner-state.json"))
 
 
-def read_failures(path: Path) -> int:
+def _read_state(path: Path) -> dict[str, object] | None:
     try:
         state = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
-        return 0
-    count = state.get("consecutive_failures") if isinstance(state, dict) else None
+        return None
+    if not isinstance(state, dict):
+        raise ValueError("Invalid consecutive_failures in runner state")
+    count = state.get("consecutive_failures")
     if type(count) is not int or count < 0:
         raise ValueError("Invalid consecutive_failures in runner state")
+    return state
+
+
+def read_failures(path: Path) -> int:
+    state = _read_state(path)
+    if state is None:
+        return 0
+    count = state["consecutive_failures"]
+    assert isinstance(count, int)
     return count
 
 
 def write_failures(path: Path, count: int) -> None:
-    write_runner_state(path, {"consecutive_failures": count})
+    write_runner_state(
+        path,
+        {
+            "consecutive_failures": count,
+            "instance_id": current_instance_id(),
+        },
+    )
+
+
+def reset_stale_failures(path: Path) -> int:
+    """Clear persisted failures recorded by a previous container instance."""
+    state = _read_state(path)
+    if state is None:
+        return 0
+    count = state["consecutive_failures"]
+    assert isinstance(count, int)
+    if count <= 0:
+        return 0
+    saved_instance = state.get("instance_id")
+    if isinstance(saved_instance, str) and saved_instance == current_instance_id():
+        return 0
+    write_failures(path, 0)
+    return count
 
 
 def write_runner_state(path: Path, state: dict[str, object]) -> None:

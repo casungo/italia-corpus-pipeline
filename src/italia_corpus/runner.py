@@ -30,7 +30,8 @@ from .gazzetta_archive import DEFAULT_TEXT_WORKERS, MAX_TEXT_WORKERS
 from .git_ops import git
 from .github_client import github_client, primary_token, verify_github_session
 from .healthcheck import (
-    heartbeat_path, read_failures, state_path, write_failures, write_runner_state,
+    heartbeat_path, read_failures, reset_stale_failures, state_path, write_failures,
+    write_runner_state,
 )
 from .hf_publish import INVALID_STAGE_EXIT_CODE, hf_token
 from .normattiva_pipeline import (
@@ -645,8 +646,11 @@ def run_normattiva_loop(root_path: str, download_cache: Path) -> None:
         _parse_hhmm("NORMATTIVA_STOP_AT", stop_at)
     last_full_run = Path(os.getenv("LAST_FULL_RUN_FILE", DEFAULT_LAST_FULL_RUN_FILE))
     heartbeat = heartbeat_path()
+    state = state_path(heartbeat)
     Path(root_path).mkdir(parents=True, exist_ok=True)
     download_cache.mkdir(parents=True, exist_ok=True)
+    had_prior_failures = _has_prior_failures(heartbeat)
+    _clear_stale_failures(state)
 
     def wait(seconds: int) -> None:
         deadline = time.monotonic() + seconds
@@ -667,7 +671,7 @@ def run_normattiva_loop(root_path: str, download_cache: Path) -> None:
 
     history = _truthy_env("NORMATTIVA_HISTORY")
     if run_at:
-        if _has_prior_failures(heartbeat) and _in_run_window(run_at, stop_at, days):
+        if had_prior_failures and _in_run_window(run_at, stop_at, days):
             logger.info(
                 "Retrying immediately after prior failure inside active %s-%s window.",
                 run_at,
@@ -768,6 +772,20 @@ def _has_prior_failures(heartbeat: Path) -> bool:
         return read_failures(state_path(heartbeat)) > 0
     except (OSError, ValueError):
         return True
+
+
+def _clear_stale_failures(state: Path) -> int:
+    try:
+        cleared = reset_stale_failures(state)
+    except (OSError, ValueError) as exc:
+        logger.warning("Cannot inspect runner state %s: %s", state, exc)
+        return 0
+    if cleared:
+        logger.info(
+            "Cleared %d stale consecutive failure(s) from previous container instance.",
+            cleared,
+        )
+    return cleared
 
 
 def _in_run_window(
@@ -1120,6 +1138,7 @@ def run_gazzetta_archive_loop(
     heartbeat = heartbeat_path()
     state = state_path(heartbeat)
     destination.mkdir(parents=True, exist_ok=True)
+    _clear_stale_failures(state)
 
     def wait(seconds: int) -> None:
         deadline = time.monotonic() + seconds
@@ -1292,6 +1311,7 @@ def run_eurlex_archive_loop(
     heartbeat = heartbeat_path()
     state = state_path(heartbeat)
     destination.mkdir(parents=True, exist_ok=True)
+    _clear_stale_failures(state)
 
     def wait(seconds: int) -> None:
         deadline = time.monotonic() + seconds

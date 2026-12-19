@@ -52,3 +52,34 @@ def test_invalid_state_is_unhealthy(heartbeat, state):
     heartbeat.touch()
     healthcheck.state_path(heartbeat).write_text(state)
     assert not healthcheck.is_healthy()
+
+
+def test_reset_stale_failures_clears_previous_or_legacy_instance_only(heartbeat, monkeypatch):
+    state = healthcheck.state_path(heartbeat)
+    heartbeat.touch()
+    monkeypatch.setenv("RUNNER_INSTANCE_ID", "container-b")
+
+    # Legacy state without instance_id is treated as belonging to a previous container.
+    state.write_text('{"consecutive_failures": 7}', encoding="utf-8")
+    assert healthcheck.reset_stale_failures(state) == 7
+    assert healthcheck.read_failures(state) == 0
+    assert healthcheck.is_healthy()
+
+    # Failures from a different container instance are cleared on startup.
+    monkeypatch.setenv("RUNNER_INSTANCE_ID", "container-a")
+    healthcheck.write_failures(state, 3)
+    monkeypatch.setenv("RUNNER_INSTANCE_ID", "container-b")
+    assert healthcheck.reset_stale_failures(state) == 3
+    assert healthcheck.read_failures(state) == 0
+    assert healthcheck.is_healthy()
+
+    # Failures from the same container instance must remain until a run succeeds.
+    healthcheck.write_failures(state, 2)
+    assert healthcheck.reset_stale_failures(state) == 0
+    assert healthcheck.read_failures(state) == 2
+    assert not healthcheck.is_healthy()
+
+    # Corrupt state still fails closed instead of being silently overwritten.
+    state.write_text("{", encoding="utf-8")
+    with pytest.raises(ValueError):
+        healthcheck.reset_stale_failures(state)

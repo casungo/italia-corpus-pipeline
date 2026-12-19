@@ -1085,3 +1085,49 @@ def test_normattiva_loop_retries_immediately_inside_active_window_after_failure(
     assert calls == []
     assert sleeps == [3600]
 
+
+def test_normattiva_loop_clears_stale_failures_from_previous_container_but_still_retries(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from datetime import datetime as real_datetime
+
+    _configure_git_target(monkeypatch, tmp_path)
+    monkeypatch.setenv("NORMATTIVA_HISTORY", "1")
+    monkeypatch.setenv("RUN_AT", "20:00")
+    monkeypatch.setenv("NORMATTIVA_STOP_AT", "08:00")
+    cache = tmp_path / "cache"
+    (cache / "history").mkdir(parents=True)
+    (cache / "history" / "state.json").write_text("{}")
+
+    heartbeat = healthcheck.heartbeat_path()
+    state = healthcheck.state_path(heartbeat)
+    wall = real_datetime(2026, 12, 19, 4, 15, 0).timestamp()
+    monkeypatch.setattr(runner.time, "time", lambda: wall)
+    monkeypatch.setattr(runner.time, "monotonic", lambda: 1000.0)
+
+    # New container starts with failures persisted by an older container instance:
+    # must still retry immediately, and be healthy while the recovery snapshot runs.
+    monkeypatch.setenv("RUNNER_INSTANCE_ID", "old-container")
+    healthcheck.write_failures(state, 7)
+    monkeypatch.setenv("RUNNER_INSTANCE_ID", "new-container")
+    during_run: list[tuple[int, bool]] = []
+
+    def _record_health(_root, _cache, *, deadline_monotonic=None):
+        during_run.append((healthcheck.read_failures(state), healthcheck.is_healthy()))
+
+    monkeypatch.setattr(runner, "run_normattiva_snapshot", _record_health)
+    _interrupt_on_sleep(monkeypatch)
+    with pytest.raises(KeyboardInterrupt):
+        runner.run_normattiva_loop(str(tmp_path / "work"), cache)
+    assert during_run == [(0, True)]
+
+    # Same container restarting with its own failures must stay unhealthy until success.
+    healthcheck.write_failures(state, 2)
+    during_run.clear()
+    _interrupt_on_sleep(monkeypatch)
+    with pytest.raises(KeyboardInterrupt):
+        runner.run_normattiva_loop(str(tmp_path / "work"), cache)
+    assert during_run == [(2, False)]
+    assert healthcheck.read_failures(state) == 0
+    assert healthcheck.is_healthy()
+
