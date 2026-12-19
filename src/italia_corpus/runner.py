@@ -666,12 +666,23 @@ def run_normattiva_loop(root_path: str, download_cache: Path) -> None:
         wait(delay)
 
     history = _truthy_env("NORMATTIVA_HISTORY")
-    if run_at and (
-        not history
-        or (download_cache / "history/state.json").exists()
-        or (stop_at and time.monotonic() >= (_deadline_monotonic(stop_at, "NORMATTIVA_STOP_AT", run_at=run_at) or 0.0))
-    ):
-        wait_for_next_check()
+    if run_at:
+        if _has_prior_failures(heartbeat) and _in_run_window(run_at, stop_at, days):
+            logger.info(
+                "Retrying immediately after prior failure inside active %s-%s window.",
+                run_at,
+                stop_at,
+            )
+        elif (
+            not history
+            or (download_cache / "history/state.json").exists()
+            or (
+                stop_at
+                and time.monotonic()
+                >= (_deadline_monotonic(stop_at, "NORMATTIVA_STOP_AT", run_at=run_at) or 0.0)
+            )
+        ):
+            wait_for_next_check()
     while True:
         _touch_heartbeat(heartbeat)
         deadline = _deadline_monotonic(stop_at, "NORMATTIVA_STOP_AT", run_at=run_at)
@@ -750,6 +761,35 @@ def _parse_hhmm(name: str, value: str) -> tuple[int, int]:
     if hour > 23 or minute > 59:
         raise SystemExit(f"{name} must be HH:MM (24h), got {value!r}")
     return hour, minute
+
+
+def _has_prior_failures(heartbeat: Path) -> bool:
+    try:
+        return read_failures(state_path(heartbeat)) > 0
+    except (OSError, ValueError):
+        return True
+
+
+def _in_run_window(
+    run_at: str,
+    stop_at: str,
+    days: set[int] | None = None,
+    now: float | None = None,
+) -> bool:
+    """Return True when local wall-clock time is inside the active [run_at, stop_at) window."""
+    if not run_at or not stop_at:
+        return False
+    run_hm = _parse_hhmm("RUN_AT", run_at)
+    stop_hm = _parse_hhmm("NORMATTIVA_STOP_AT", stop_at)
+    current = datetime.fromtimestamp(time.time() if now is None else now)
+    cur_hm = (current.hour, current.minute)
+    if stop_hm <= run_hm:
+        if cur_hm >= run_hm:
+            return days is None or current.weekday() in days
+        if cur_hm < stop_hm:
+            return days is None or (current - timedelta(days=1)).weekday() in days
+        return False
+    return run_hm <= cur_hm < stop_hm and (days is None or current.weekday() in days)
 
 
 def _deadline_monotonic(stop_at: str, name: str, *, run_at: str = "") -> float | None:

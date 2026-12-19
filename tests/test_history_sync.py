@@ -1995,4 +1995,86 @@ def test_verified_history_reconciles_punctuation_spacing_reexport(tmp_path):
     assert git(tmp_path, "rev-parse", "HEAD") == first["head"]
 
 
+def test_discover_probes_omitted_verified_archive_and_fails_closed_when_unreachable(
+    monkeypatch, tmp_path
+):
+    import requests
+
+    (tmp_path / "report.json").write_text(
+        json.dumps(
+            {
+                "collections": {"DL decaduti": {"formats": "MOV", "acts": {}}},
+                "sources": {
+                    f"{sync._key('DL decaduti')}-M": "m-sha",
+                    f"{sync._key('DL decaduti')}-O": "o-sha",
+                    f"{sync._key('DL decaduti')}-V": "v-sha",
+                },
+                "fingerprints": {
+                    f"{sync._key('DL decaduti')}-V": {
+                        "format": "V",
+                        "numero_atti": 1700,
+                        "etag": "old-v",
+                        "length": 123,
+                    }
+                },
+            }
+        )
+    )
+    catalog = [
+        {"nomeCollezione": "DL decaduti", "formatoCollezione": "M", "numeroAtti": 1735},
+        {"nomeCollezione": "DL decaduti", "formatoCollezione": "O", "numeroAtti": 1735},
+    ]
+    monkeypatch.setattr(sync, "fetch_predefined_collections", lambda: catalog)
+
+    def fake_download(params, target, _dest, **_kwargs):
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"x" * 10)
+
+    monkeypatch.setattr(sync, "_download", fake_download)
+
+    # Case 1: direct probe succeeds with reliable ETag + length -> recovered with live numeroAtti.
+    def probe_ok(row, _session):
+        kind = row["formatoCollezione"]
+        return {
+            "format": kind,
+            "numero_atti": int(row["numeroAtti"]),
+            "etag": f"etag-{kind}",
+            "length": 10,
+        }
+
+    monkeypatch.setattr(sync, "_collection_fingerprint", probe_ok)
+    paths, inventory = sync._discover(tmp_path, set())
+    v_key = f"{sync._key('DL decaduti')}-V"
+    assert set(paths["DL decaduti"]) == {"M", "O", "V"}
+    assert inventory[v_key] == {
+        "format": "V",
+        "numero_atti": 1735,
+        "etag": "etag-V",
+        "length": 10,
+    }
+
+    # Case 2: direct probe fails (404 / network error) -> stays absent so missing-archive gate fails.
+    def probe_missing(row, _session):
+        if row["formatoCollezione"] == "V":
+            raise requests.HTTPError("404 Not Found")
+        return probe_ok(row, _session)
+
+    monkeypatch.setattr(sync, "_collection_fingerprint", probe_missing)
+    paths, inventory = sync._discover(tmp_path, set())
+    assert set(paths["DL decaduti"]) == {"M", "O"}
+    assert v_key not in inventory
+
+    # Case 3: direct probe returns unreliable fingerprint (no ETag/length) -> stays absent.
+    def probe_unreliable(row, _session):
+        if row["formatoCollezione"] == "V":
+            return {"format": "V", "numero_atti": 1735, "etag": "", "length": 0}
+        return probe_ok(row, _session)
+
+    monkeypatch.setattr(sync, "_collection_fingerprint", probe_unreliable)
+    paths, inventory = sync._discover(tmp_path, set())
+    assert set(paths["DL decaduti"]) == {"M", "O"}
+    assert v_key not in inventory
+
+
+
 

@@ -66,6 +66,81 @@ def _key(name: str) -> str:
     return "Codici" if name == "Codici" else hashlib.sha256(name.encode()).hexdigest()
 
 
+def _probe_omitted_verified_archives(
+    root: Path,
+    selected: set[str],
+    inventory: dict,
+    names: dict[str, str],
+    session: requests.Session,
+    *,
+    deadline_monotonic: float | None = None,
+) -> None:
+    """Probe previously verified archives omitted from the live catalog listing."""
+    saved = root / "report.json"
+    if not saved.exists():
+        return
+    try:
+        previous = json.loads(saved.read_text())
+    except (OSError, ValueError):
+        return
+    if not isinstance(previous, dict):
+        return
+    prev_sources = previous.get("sources")
+    prev_collections = previous.get("collections")
+    prev_fingerprints = previous.get("fingerprints") or {}
+    if not isinstance(prev_sources, dict) or not isinstance(prev_collections, dict):
+        return
+    prev_names = {_key(cname): cname for cname in prev_collections}
+    for archive in sorted(prev_sources.keys() - inventory.keys()):
+        if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+            raise SnapshotDeadlineReached("history_discover")
+        key, sep, kind = archive.rpartition("-")
+        cname = prev_names.get(key)
+        if not sep or not cname or kind not in {"O", "M", "V"}:
+            continue
+        if selected and cname not in selected:
+            continue
+        sibling_counts = [
+            int(fp.get("numero_atti") or 0)
+            for sibling_kind in ("M", "O", "V")
+            if (fp := inventory.get(f"{key}-{sibling_kind}"))
+        ]
+        prev_count = int((prev_fingerprints.get(archive) or {}).get("numero_atti") or 0)
+        numero_atti = max(sibling_counts) if sibling_counts else prev_count
+        synthetic = {
+            "nomeCollezione": cname,
+            "formatoCollezione": kind,
+            "numeroAtti": numero_atti,
+        }
+        try:
+            fingerprint = _collection_fingerprint(synthetic, session)
+        except requests.RequestException as exc:
+            logger.warning(
+                "Normattiva catalog omitted %s-%s and direct probe failed (%s)",
+                cname,
+                kind,
+                type(exc).__name__,
+            )
+            continue
+        if not (fingerprint.get("etag") and fingerprint.get("length")):
+            logger.warning(
+                "Normattiva catalog omitted %s-%s and direct probe returned no reliable fingerprint",
+                cname,
+                kind,
+            )
+            continue
+        logger.warning(
+            "Normattiva catalog omitted previously verified %s-%s; direct probe succeeded "
+            "(length=%d, etag=%s)",
+            cname,
+            kind,
+            fingerprint["length"],
+            fingerprint["etag"],
+        )
+        names[cname] = key
+        inventory[archive] = fingerprint
+
+
 def _discover(
     root: Path,
     selected: set[str],
@@ -89,6 +164,9 @@ def _discover(
             if archive in inventory and inventory[archive] != fingerprint:
                 raise QualityGateError(f"Conflicting catalog entries for {name}-{kind}")
             inventory[archive] = fingerprint
+        _probe_omitted_verified_archives(
+            root, selected, inventory, names, session, deadline_monotonic=deadline_monotonic
+        )
     if not inventory or selected - names.keys():
         raise QualityGateError(f"Missing Normattiva collections: {sorted(selected - names.keys())}")
     by_key = {key: name for name, key in names.items()}

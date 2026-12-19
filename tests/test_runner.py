@@ -1021,3 +1021,67 @@ def test_deadline_monotonic_handles_overnight_windows(monkeypatch: pytest.Monkey
     deadline = runner._deadline_monotonic("18:00", "NORMATTIVA_STOP_AT", run_at="09:00")
     assert deadline is not None
     assert round(deadline - 1000.0) == -5 * 60
+
+
+def test_in_run_window_handles_overnight_and_daytime_schedules() -> None:
+    from datetime import datetime as real_datetime
+
+    # Overnight 20:00 -> 08:00
+    assert runner._in_run_window("20:00", "08:00", None, real_datetime(2026, 12, 18, 20, 0).timestamp())
+    assert runner._in_run_window("20:00", "08:00", None, real_datetime(2026, 12, 19, 3, 58).timestamp())
+    assert not runner._in_run_window("20:00", "08:00", None, real_datetime(2026, 12, 19, 8, 0).timestamp())
+    assert not runner._in_run_window("20:00", "08:00", None, real_datetime(2026, 12, 19, 14, 0).timestamp())
+    # Overnight with weekday filter (Friday=4): Saturday 03:58 belongs to Friday's window.
+    assert runner._in_run_window("20:00", "08:00", {4}, real_datetime(2026, 12, 19, 3, 58).timestamp())
+    assert not runner._in_run_window("20:00", "08:00", {5}, real_datetime(2026, 12, 19, 3, 58).timestamp())
+    # Same-day 09:00 -> 18:00
+    assert not runner._in_run_window("09:00", "18:00", None, real_datetime(2026, 12, 19, 8, 59).timestamp())
+    assert runner._in_run_window("09:00", "18:00", None, real_datetime(2026, 12, 19, 10, 0).timestamp())
+    assert not runner._in_run_window("09:00", "18:00", None, real_datetime(2026, 12, 19, 18, 0).timestamp())
+
+
+def test_normattiva_loop_retries_immediately_inside_active_window_after_failure(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from datetime import datetime as real_datetime
+
+    _configure_git_target(monkeypatch, tmp_path)
+    monkeypatch.setenv("NORMATTIVA_HISTORY", "1")
+    monkeypatch.setenv("RUN_AT", "20:00")
+    monkeypatch.setenv("NORMATTIVA_STOP_AT", "08:00")
+    cache = tmp_path / "cache"
+    (cache / "history").mkdir(parents=True)
+    (cache / "history" / "state.json").write_text("{}")
+
+    heartbeat = healthcheck.heartbeat_path()
+    state = healthcheck.state_path(heartbeat)
+    healthcheck.write_failures(state, 7)
+
+    # Inside 20:00-08:00 window at 03:58: must retry immediately without sleeping first.
+    wall = [real_datetime(2026, 12, 19, 3, 58, 0).timestamp()]
+    monkeypatch.setattr(runner.time, "time", lambda: wall[0])
+    monkeypatch.setattr(runner.time, "monotonic", lambda: 1000.0)
+    calls: list[str] = []
+    monkeypatch.setattr(
+        runner,
+        "run_normattiva_snapshot",
+        lambda root, _cache, *, deadline_monotonic=None: calls.append(root),
+    )
+    sleeps = _interrupt_on_sleep(monkeypatch)
+    with pytest.raises(KeyboardInterrupt):
+        runner.run_normattiva_loop(str(tmp_path / "work"), cache)
+    assert calls == [str(tmp_path / "work")]
+    assert len(sleeps) == 1
+    assert healthcheck.read_failures(state) == 0
+    assert healthcheck.is_healthy()
+
+    # Outside window at 14:00: even with prior failures, must wait for 20:00.
+    healthcheck.write_failures(state, 3)
+    wall[0] = real_datetime(2026, 12, 19, 14, 0, 0).timestamp()
+    calls.clear()
+    sleeps = _interrupt_on_sleep(monkeypatch)
+    with pytest.raises(KeyboardInterrupt):
+        runner.run_normattiva_loop(str(tmp_path / "work"), cache)
+    assert calls == []
+    assert sleeps == [3600]
+
