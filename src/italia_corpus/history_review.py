@@ -424,6 +424,9 @@ CURRENT_EXCEPTIONS = {
 # blindly to a refreshed archive or to another regulation with a similar title.
 PENAL_MEMBER_SHA256 = "148ea8588fa905fc256ca81c44bf1938e684b576c1b0478608a1ed1241b132c8"
 
+# Direct exports whose only role is an editorial annotation of the reviewed text.
+_PENAL_EDITORIAL_NOTES = frozenset({"2026-11-18", "2026-12-10"})
+
 # Reviewed exceptions to the O/M original-text reconciliation gate, keyed by
 # the (source_sha256, source_sha256) pair of the two renditions: the fac-simile
 # archive O first, the initial multivigente version M second. Each entry is a
@@ -580,6 +583,23 @@ def before_note_404(body: str) -> str:
     return text.replace(marker, "\n (355)\n")
 
 
+def before_note_405(body: str) -> str:
+    # Gazzetta Ufficiale, 1a serie speciale 49, 9 December 2026, judgment 209.
+    # The 10 December 2026 consolidation appends this note and renames the
+    # marker of the provision it annotates.
+    marker = " (374) ((405))"
+    text, count = re.subn(
+        r"\n-{12,}\n\nAGGIORNAMENTO \(405\)\n\nLa Corte Costituzionale, "
+        r"con sentenza 19 ottobre - 3 dicembre 2026, n\. 209 "
+        r"\(in G\.U\. 1ª s\.s\. 9/12/2026, n\. 49\), ha dichiarato[^\n]+\n",
+        "",
+        body,
+    )
+    if count != 1 or body.count(marker) != 1:
+        raise QualityGateError("Unexpected layout of judgment 209/2026")
+    return text.replace(marker, " ((374))")
+
+
 def _article_586(body: str) -> str:
     marker = '<a id="art-586" data-akn-name="article"></a>'
     if body.count(marker) != 1:
@@ -616,13 +636,19 @@ def review_penal(
     first = before_note_404(read(october[0]))
     last = before_note_404(read(october[1]))
     annotated = read("2026-11-18")
+    current_export = read(until)
+    if annotated != current_export:
+        # A consolidation after the annotated note is acceptable only when the
+        # 10 December 2026 export appends exactly editorial note 405 to the
+        # article text verified on 18 November.
+        if read("2026-12-10") != current_export or before_note_405(current_export) != annotated:
+            raise QualityGateError("Conflicting dated exports for the Penal Code")
     if (
         active[-3][3] != _digest(september)
         or first != before_note_404(read("2026-10-30"))
         or _digest(last) != current_digest
         or last != before_note_404(annotated)
         or last != before_note_404(read("2026-11-17"))
-        or annotated != read(until)
     ):
         raise QualityGateError("Conflicting dated exports for the Penal Code")
 
@@ -649,7 +675,7 @@ def review_penal(
         if source_day:
             member = f"{code}-{source_day}.xml"
             sha = evidence[member]
-        if source_day == "2026-11-18":
+        if source_day in _PENAL_EDITORIAL_NOTES:
             day, event = source_day, "nota editoriale"
         md = (header + "\n---\n" + text + "\n").encode()
         digest = hashlib.sha256(md).hexdigest()
@@ -701,13 +727,17 @@ def review_penal(
     active[-2] = reviewed(active[-2], first, october[0])
     active[-1] = reviewed(active[-1], last, october[1])
     active.append(reviewed(active[-1], annotated, "2026-11-18"))
-    return {
+    resolution = {
         "selected": "direct",
         "direct": evidence,
         "article_586_versions": changes,
         "restored_versions": list(october),
         "note_404_publication": "2026-11-18",
     }
+    if current_export != annotated:
+        active.append(reviewed(active[-1], current_export, "2026-12-10"))
+        resolution["note_405_publication"] = "2026-12-10"
+    return resolution
 
 
 # Audited against the exact dated Normattiva export on 13 December 2026.

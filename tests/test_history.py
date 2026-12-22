@@ -217,6 +217,108 @@ def test_reviewed_versions_do_not_backdate_judgment(tmp_path: Path) -> None:
             "nota editoriale",
             digest(annotated("C")),
         )
+        assert "note_405_publication" not in evidence
+
+
+def test_penal_note_405_event_is_dated_to_the_consolidation(tmp_path: Path) -> None:
+    """A later consolidation is accepted only as the editorial note 405 append.
+
+    The as-of export of any day after 10 December 2026 carries both editorial
+    notes; stripping note 405 must reproduce the text verified on 18 November,
+    and the new event keeps the consolidation day, not the query day.
+    """
+    import hashlib
+    import zlib
+    from italia_corpus.history_review import before_note_404, before_note_405, review_penal
+
+    def digest(value):
+        return hashlib.sha256(value.encode()).hexdigest()
+
+    baseline = '<a id="art-586" data-akn-name="article"></a>\nfatto prevenuto come'
+    corrected = baseline.replace("prevenuto", "preveduto")
+    note_404 = (
+        "\n------------\n\nAGGIORNAMENTO (404)\n\nSuccessivamente la Corte Costituzionale "
+        "con sentenza n. 196 (in G.U. 1ª s.s. 18/11/2026, n. 46) ha dichiarato...\n"
+    )
+    note_405 = (
+        "\n------------\n\nAGGIORNAMENTO (405)\n\nLa Corte Costituzionale, "
+        "con sentenza 19 ottobre - 3 dicembre 2026, n. 209 (in G.U. 1ª s.s. 9/12/2026, n. 49), "
+        "ha dichiarato...\n"
+    )
+
+    def annotated(text):
+        return corrected + "\n" + text + "\n ((374))\n \n (404) (355)\n" + note_404
+
+    def annotated_405(text):
+        return corrected + "\n" + text + "\n (374) ((405))\n \n (404) (355)\n" + note_404 + note_405
+
+    assert before_note_405(annotated_405("C")) == annotated("C")
+    september = before_note_404(annotated("A"))
+    current = before_note_404(annotated("C"))
+    replies = {
+        "1970-01-01": corrected,
+        "2026-10-22": annotated("A"),
+        "2026-10-23": annotated("B"),
+        "2026-10-30": annotated("B"),
+        "2026-10-31": annotated("C"),
+        "2026-11-17": annotated("C"),
+        "2026-11-18": annotated("C"),
+        "2026-12-10": annotated_405("C"),
+        "2026-12-22": annotated_405("C"),
+        "2026-12-23": annotated_405("C"),
+    }
+
+    def direct(day):
+        return replies[day], digest(replies[day])
+
+    with sqlite3.connect(tmp_path / "events.sqlite") as db:
+        db.execute(
+            "CREATE TABLE versions (archive,member,code,urn,day,event,articles,source_sha256,"
+            "body_sha256,markdown_sha256,markdown,PRIMARY KEY (archive,member))"
+        )
+        active = []
+        for day in ("1969-12-11", "2026-09-30", "2026-10-23", "2026-10-31"):
+            body = baseline if day.startswith("1969") else september
+            md = "---\nurn: test\n---\n" + body + "\n"
+            row = db.execute(
+                "INSERT INTO versions VALUES ('Codici-M',?,'030U1398','test',?,'versione',1,'hash',?,?,?)",
+                (day + ".xml", day, digest(body), digest(md), zlib.compress(md.encode())),
+            )
+            active.append((day, "030U1398", "versione", digest(body), row.lastrowid, digest(md)))
+        evidence = review_penal(db, active, direct, digest(current), "2026-12-22")
+        assert evidence["note_405_publication"] == "2026-12-10"
+        assert active[-1][:4] == (
+            "2026-12-10",
+            "030U1398",
+            "nota editoriale",
+            digest(annotated_405("C")),
+        )
+        assert active[-2][:4] == ("2026-11-18", "030U1398", "nota editoriale", digest(annotated("C")))
+        row_405 = active[-1][4]
+        # A later cycle rebuilds the plan from the archive rows and replays the
+        # same canonical reviewed rows with stable row ids.
+        fresh = []
+        for day in ("1969-12-11", "2026-09-30", "2026-10-23", "2026-10-31"):
+            rowid, body_sha, md_sha = db.execute(
+                "SELECT rowid,body_sha256,markdown_sha256 FROM versions "
+                "WHERE archive='Codici-M' AND member=?",
+                (day + ".xml",),
+            ).fetchone()
+            fresh.append((day, "030U1398", "versione", body_sha, rowid, md_sha))
+        review_penal(db, fresh, direct, digest(current), "2026-12-23")
+        assert fresh[-1][4] == row_405
+        db.commit()
+        stored = db.execute(
+            "SELECT COUNT(*) FROM versions WHERE archive='direct'"
+        ).fetchone()[0]
+        assert stored == 4
+        # Any other drift between the as-of export and the audited consolidation fails.
+        replies["2026-12-23"] = annotated_405("D")
+        with pytest.raises(QualityGateError):
+            review_penal(db, active, direct, digest(current), "2026-12-23")
+        replies["2026-12-10"] = annotated("C")
+        with pytest.raises(QualityGateError):
+            review_penal(db, active, direct, digest(current), "2026-12-23")
 
 
 def test_reviewed_penal_rows_are_shared_across_collections(tmp_path: Path) -> None:
