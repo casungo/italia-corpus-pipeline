@@ -182,6 +182,18 @@ INVENTORY_EXCEPTIONS = {
         "M omette 043U0381. O e V contengono lo stesso XML originale. Regi decreti e "
         "Atti normativi abrogati usano lo stesso codice per un atto con URN di regio decreto.",
     ),
+    "Atti di recepimento direttive UE": InventoryException(
+        "MOV",
+        {
+            "O": {"missing": (1, "d45985dba140addffbb6212d0bc0aff9ce74ca69286a49f6b5c80ea48369c22d")},
+            "V": {"missing": (1, "d45985dba140addffbb6212d0bc0aff9ce74ca69286a49f6b5c80ea48369c22d")},
+        },
+        _ARCHIVE_REVIEW_EXPIRY,
+        "M include il D.Lgs. 229/2026 (26G00247, direttiva UE 2024/2881 sulla qualità "
+        "dell'aria), pubblicato il 14 dicembre 2026 e in vigore dal 29 dicembre: le "
+        "edizioni O e V del 17 dicembre 2026 non lo contengono ancora. La cronologia "
+        "dell'atto proviene dall'archivio M.",
+    ),
 }
 
 # M, V, and the direct export on both requested dates. The XML of 20G00067
