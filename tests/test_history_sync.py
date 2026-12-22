@@ -1902,6 +1902,52 @@ def test_wording_identical_reexport_reconciles_without_rewriting_history(tmp_pat
         sync.sync_history(tmp_path, CUTOFF, archives=files)
     assert git(tmp_path, "rev-parse", "HEAD") == first["head"]
 
+    # An individually audited wording change is adopted once, with both wording
+    # digests pinned: the committed text and the new rendition must match exactly.
+    from italia_corpus.history_review import REVIEWED_RENDITIONS, RenditionReview, wording_sha256
+    from italia_corpus.history_sync import _committed_markdown
+
+    parent = git(tmp_path, "rev-parse", "--verify", "--quiet", sync.REF)
+    committed = _committed_markdown(
+        str(tmp_path / "history.git"), parent, "060A0001", "2020-01-01", "versione", {}
+    )
+    assert committed
+    with sqlite3.connect(tmp_path / "history.sqlite") as db:
+        rows = db.execute(
+            "SELECT body_sha256, markdown FROM versions "
+            "WHERE code='060A0001' AND day='2020-01-01' AND event='versione'"
+        ).fetchall()
+    new_body, new_blob = next((b, m) for b, m in rows if b != old_record[1])
+    new_wording = wording_sha256(zlib.decompress(new_blob).decode())
+
+    # A review pinned to a different previous wording does not adopt anything.
+    REVIEWED_RENDITIONS[key] = RenditionReview(
+        previous_wording_sha256="0" * 64,
+        wording_sha256=new_wording,
+        expires=date(2027, 3, 13),
+        reason="stale review",
+    )
+    with pytest.raises(QualityGateError, match=f"Previously verified text changed: {key}"):
+        sync.sync_history(tmp_path, CUTOFF, archives=files)
+    REVIEWED_RENDITIONS.clear()
+
+    REVIEWED_RENDITIONS[key] = RenditionReview(
+        previous_wording_sha256=wording_sha256(committed),
+        wording_sha256=new_wording,
+        expires=date(2027, 3, 13),
+        reason="Re-export with audited wording replacement",
+    )
+    try:
+        adopted = sync.sync_history(tmp_path, CUTOFF, archives=files)
+        assert adopted["added"] == 0
+        assert adopted["verified_rendition_reconciliations"][key]["reviewed_rendition"] == (
+            "Re-export with audited wording replacement"
+        )
+        adopted_record = json.loads((tmp_path / "state.json").read_text())["events"][key]
+        assert adopted_record[1] == new_body
+    finally:
+        REVIEWED_RENDITIONS.clear()
+
 
 def test_unresolved_direct_export_logs_source_digests_and_fails_closed(tmp_path, caplog):
     archives(tmp_path)

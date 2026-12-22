@@ -196,6 +196,32 @@ INVENTORY_EXCEPTIONS = {
     ),
 }
 
+
+@dataclass(frozen=True)
+class RenditionReview:
+    """Audited wording change of one verified dated text.
+
+    The two digests pin the normalized plain wording on both sides of the
+    transition, independent of link destinations and anchor attributes. A
+    re-export whose wording digest differs from the audited one still fails
+    closed; so does any drift of the committed text the review started from.
+    """
+
+    previous_wording_sha256: str
+    wording_sha256: str
+    expires: date
+    reason: str
+
+
+def wording_sha256(markdown: str) -> str:
+    """Digest of the normalized legal wording, stable across link drift."""
+    from .law_history import _body, _plain
+
+    return hashlib.sha256(_plain(_body(markdown)).encode()).hexdigest()
+
+
+REVIEWED_RENDITIONS: dict[str, RenditionReview] = {}
+
 # M, V, and the direct export on both requested dates. The XML of 20G00067
 # folds the rubrics of articles 6 and 18 onto different lines in M and V.
 # Direct exports put the rubrics of articles 6, 12, 18 and 20 in <heading>

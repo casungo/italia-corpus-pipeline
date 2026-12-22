@@ -37,7 +37,14 @@ from .history import (
     _write_commits,
     event_time,
 )
-from .history_review import CATALOG_EXCEPTIONS, OVERLAP_EXCEPTIONS, OverlapSource, overlap_digest
+from .history_review import (
+    CATALOG_EXCEPTIONS,
+    OVERLAP_EXCEPTIONS,
+    REVIEWED_RENDITIONS,
+    OverlapSource,
+    overlap_digest,
+    wording_sha256,
+)
 from .law_history import ROME, _body, same_wording
 from .normattiva import collection_download_params, fetch_predefined_collections
 from .normattiva_pipeline import _collection_fingerprint, _download
@@ -665,15 +672,33 @@ def _advance(
                 if hashlib.sha256(raw).hexdigest() != digest:
                     raise QualityGateError(f"Invalid cached Markdown: row {rowid}")
                 if committed is None or not same_wording(committed, raw.decode()):
-                    raise QualityGateError(f"Previously verified text changed: {key}")
-                reconciled_verified[key] = {
-                    "previous_body_sha256": accepted[key][1],
-                    "body_sha256": body,
-                }
-                logger.info(
-                    "Reconciled wording-identical re-export for %s (%s -> %s)",
-                    key, accepted[key][1][:12], body[:12],
-                )
+                    review = REVIEWED_RENDITIONS.get(key)
+                    if (
+                        committed is None
+                        or review is None
+                        or review.expires < datetime.now(ROME).date()
+                        or wording_sha256(committed) != review.previous_wording_sha256
+                        or wording_sha256(raw.decode()) != review.wording_sha256
+                    ):
+                        raise QualityGateError(f"Previously verified text changed: {key}")
+                    reconciled_verified[key] = {
+                        "previous_body_sha256": accepted[key][1],
+                        "body_sha256": body,
+                        "reviewed_rendition": review.reason,
+                    }
+                    logger.warning(
+                        "Adopted reviewed wording change for %s (%s -> %s)",
+                        key, accepted[key][1][:12], body[:12],
+                    )
+                else:
+                    reconciled_verified[key] = {
+                        "previous_body_sha256": accepted[key][1],
+                        "body_sha256": body,
+                    }
+                    logger.info(
+                        "Reconciled wording-identical re-export for %s (%s -> %s)",
+                        key, accepted[key][1][:12], body[:12],
+                    )
             else:
                 digest = accepted[key][2]
         else:
