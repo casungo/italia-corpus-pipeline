@@ -683,13 +683,29 @@ def _advance(
                         raise QualityGateError(f"Previously verified text changed: {key}")
                     reconciled_verified[key] = {
                         "previous_body_sha256": accepted[key][1],
-                        "body_sha256": body,
+                        "body_sha256": accepted[key][1] if review.mode == "pin" else body,
                         "reviewed_rendition": review.reason,
                     }
-                    logger.warning(
-                        "Adopted reviewed wording change for %s (%s -> %s)",
-                        key, accepted[key][1][:12], body[:12],
-                    )
+                    if review.mode == "pin":
+                        # The re-indexed edition rendered a regressed re-export:
+                        # restore the verified rendition into the cached row so
+                        # the snapshot keeps publishing the verified text.
+                        body = accepted[key][1]
+                        digest = hashlib.sha256(committed.encode()).hexdigest()
+                        db.execute(
+                            "UPDATE versions SET markdown=?, body_sha256=?, markdown_sha256=? "
+                            "WHERE rowid=?",
+                            (zlib.compress(committed.encode(), 1), body, digest, rowid),
+                        )
+                        db.commit()
+                        logger.warning(
+                            "Pinned verified text for %s against the regressed re-export", key,
+                        )
+                    else:
+                        logger.warning(
+                            "Adopted reviewed wording change for %s (%s -> %s)",
+                            key, accepted[key][1][:12], body[:12],
+                        )
                 else:
                     reconciled_verified[key] = {
                         "previous_body_sha256": accepted[key][1],

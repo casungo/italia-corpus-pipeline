@@ -1820,6 +1820,66 @@ def test_prune_history_cache_removes_stale_editions_and_preserves_direct_xml(tmp
         assert other_old.is_dir()
 
 
+def test_pinned_review_restores_verified_text_against_regressed_reexport(tmp_path):
+    """A regressed re-export keeps publishing the verified text, re-pinned each cycle."""
+    archives(tmp_path)
+    files = inputs(tmp_path)
+    first = sync.sync_history(tmp_path, CUTOFF, archives=files)
+    key = "060A0001/2020-01-01/versione"
+    old_record = json.loads((tmp_path / "state.json").read_text())["events"][key]
+
+    for kind in ("M", "V"):
+        rewrite(
+            files["Codici"][kind],
+            lambda name, xml: xml.replace(b"Ultimo testo", b"Ultimo testo revocato")
+            if "060A0001" in name and "2020-01-01" in name
+            else xml,
+        )
+
+    from italia_corpus.akn import body_to_markdown, parse_akn_xml
+    from italia_corpus.history_review import REVIEWED_RENDITIONS, RenditionReview, wording_sha256
+    from italia_corpus.history_sync import _committed_markdown
+    from italia_corpus.refs import RefContext
+
+    parent = git(tmp_path, "rev-parse", "--verify", "--quiet", sync.REF)
+    committed = _committed_markdown(
+        str(tmp_path / "history.git"), parent, "060A0001", "2020-01-01", "versione", {}
+    )
+    assert committed
+    with ZipFile(files["Codici"]["M"]) as archive:
+        member = [n for n in archive.namelist() if "060A0001" in n and "2020-01-01" in n][0]
+        drifted, _ = body_to_markdown(
+            parse_akn_xml(archive.read(member).decode()),
+            RefContext({}, "atti/060A0001.md"),
+            historical=True,
+        )
+    REVIEWED_RENDITIONS[key] = RenditionReview(
+        previous_wording_sha256=wording_sha256(committed),
+        wording_sha256=wording_sha256("---\n---\n" + drifted),
+        expires=date(2027, 3, 13),
+        reason="Re-export regredito; l'export diretto coincide con il testo verificato.",
+        mode="pin",
+    )
+    try:
+        pinned = sync.sync_history(tmp_path, CUTOFF, archives=files)
+        # The undrifted 2020-02-01 rendition becomes a distinct version event.
+        assert pinned["added"] == 1
+        assert pinned["verified_rendition_reconciliations"][key]["body_sha256"] == old_record[1]
+        state_pinned = json.loads((tmp_path / "state.json").read_text())["events"][key]
+        assert state_pinned[1] == old_record[1]
+        with sqlite3.connect(tmp_path / "history.sqlite") as db:
+            live = db.execute(
+                "SELECT markdown FROM versions WHERE body_sha256=? AND code='060A0001'",
+                (old_record[1],),
+            ).fetchall()
+        assert committed.encode() in [zlib.decompress(m) for (m,) in live]
+        # A steady re-run re-pins the same row without changes.
+        steady = sync.sync_history(tmp_path, CUTOFF, archives=files)
+        assert steady["added"] == 0 and steady["head"] != first["head"]
+    finally:
+        REVIEWED_RENDITIONS.clear()
+
+
 def test_wording_identical_reexport_reconciles_without_rewriting_history(tmp_path):
     """Normattiva may reflow preamble paragraphs when regenerating an act's ZIP."""
     archives(tmp_path)

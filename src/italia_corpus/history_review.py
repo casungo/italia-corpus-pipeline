@@ -205,12 +205,18 @@ class RenditionReview:
     transition, independent of link destinations and anchor attributes. A
     re-export whose wording digest differs from the audited one still fails
     closed; so does any drift of the committed text the review started from.
+
+    ``mode`` decides the outcome once both digests match: ``adopt`` publishes
+    the re-export's wording (upstream corrected the dated text); ``pin``
+    restores the committed verified wording into the cached row because the
+    re-export regressed against the direct export of the same day.
     """
 
     previous_wording_sha256: str
     wording_sha256: str
     expires: date
     reason: str
+    mode: str = "adopt"
 
 
 def wording_sha256(markdown: str) -> str:
@@ -220,7 +226,56 @@ def wording_sha256(markdown: str) -> str:
     return hashlib.sha256(_plain(_body(markdown)).encode()).hexdigest()
 
 
-REVIEWED_RENDITIONS: dict[str, RenditionReview] = {}
+REVIEWED_RENDITIONS: dict[str, RenditionReview] = {
+    # Normattiva regenerated thirteen archive editions on 22 December 2026 with
+    # a changed export engine. Each entry pins the normalized wording on both
+    # sides of one verified event, arbitrated against the direct export of the
+    # same day: adopt when the direct export confirms the re-export, pin the
+    # verified text when the re-export regressed.
+    "17G00103/2024-07-14/versione": RenditionReview(
+        "06b2e43d01b72cf51e27b6f8dfafabb629598da8965a20e59a362255b123f2b1",
+        "9df148dea7bf3898dcad056a8641731d92235404356bc444694aa546ebb7703c",
+        _ARCHIVE_REVIEW_EXPIRY,
+        "Re-export del 22 dicembre 2026: rimossa la nota di aggiornamento spuria ripetuta "
+        "e ripristinato il testo degli articoli inseriti; l'export diretto as-of 2024-07-14 "
+        "coincide con la nuova resa.",
+        mode="adopt",
+    ),
+    "002G0139/2026-10-31/versione": RenditionReview(
+        "637e025f01b0ea8e0ac448ebb5e1c3940660eb4158318a079c49ddbe57707478",
+        "45a82340af05afc939bccc86a7d8b4e7921096400f2bfbd216bb964341e01f83",
+        _ARCHIVE_REVIEW_EXPIRY,
+        "Re-export del 22 dicembre 2026 regredito: mostra il comma non abrogato mentre "
+        "l'export diretto as-of 2026-10-31 mostra l'avviso di abrogazione (D.Lgs. 186/2026) "
+        "coincidente con il testo verificato.",
+        mode="pin",
+    ),
+    "090G0363/2026-10-31/versione": RenditionReview(
+        "c31686ddc0bc2411e975c02985be9ab5ab6557bc74104336007dba49c5e58d4d",
+        "731d24314ef3589596757ae837a5240fccca152fc6253fcd9b03953ef375cb69",
+        _ARCHIVE_REVIEW_EXPIRY,
+        "Re-export del 22 dicembre 2026 con annotazioni aggiuntive; l'export diretto "
+        "as-of 2026-10-31 coincide con il testo verificato.",
+        mode="pin",
+    ),
+    "22G00133/2026-11-06/versione": RenditionReview(
+        "0614cd5e01c44b3c855463b258908804ef8c49cb843257cf6fec11e1bfcb7c81",
+        "8d343f4ab740f0db2178685098b4a305610a0bda8e74c7e90ec3c52ff1e9ff1e",
+        _ARCHIVE_REVIEW_EXPIRY,
+        "Re-export del 22 dicembre 2026 con 4.545 caratteri in meno; l'export diretto "
+        "as-of 2026-11-06 coincide con il testo verificato.",
+        mode="pin",
+    ),
+    "074U0689/1975-03-29/versione": RenditionReview(
+        "75ebc74bd6b010eb283bab21512ce6502f5a48e471a0dcb2c109887fafdd5e32",
+        "6470dd1e12816bba4383f186165d35b99fd587aa73e9d81d0355a0a0e7eb727c",
+        _ARCHIVE_REVIEW_EXPIRY,
+        "L'export diretto as-of 1975-03-29 aggiunge «1973.» dopo «31 dicembre» rispetto "
+        "al testo verificato; il re-export diverge ulteriormente. Si conserva il testo "
+        "verificato fino a una resa diretta stabile.",
+        mode="pin",
+    ),
+}
 
 # M, V, and the direct export on both requested dates. The XML of 20G00067
 # folds the rubrics of articles 6 and 18 onto different lines in M and V.
