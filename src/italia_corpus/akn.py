@@ -14,7 +14,7 @@ AKN_NS = "http://docs.oasis-open.org/legaldocml/ns/akn/3.0"
 ELI_NS = "http://data.europa.eu/eli/ontology#"
 NS = {"akn": AKN_NS, "eli": ELI_NS}
 _DOCUMENT_TAGS = {f"{{{AKN_NS}}}act", f"{{{AKN_NS}}}doc"}
-_ATTACHED_ARTICLE = re.compile(r"^(?P<title>.+)-art\.\s*(?P<number>.+)$", re.IGNORECASE)
+_ATTACHED_ARTICLE = re.compile(r"^(?P<title>.+)-(?P<gap>\s*)art\.\s*(?P<number>.+)$", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -62,22 +62,57 @@ def _local(tag: str) -> str:
     return local
 
 
-def attached_article(el: ET.Element) -> tuple[str, str] | None:
+def attached_article(
+    el: ET.Element, *, historical: bool = False,
+) -> tuple[str, str, bool] | None:
     """Return the anchor and label for Normattiva's one-doc-per-article layout."""
     if _local(el.tag) != "doc":
         return None
-    match = _ATTACHED_ARTICLE.match(el.get("name", ""))
-    if not match or el.find(f".//{{{AKN_NS}}}article") is not None:
+    name = el.get("name", "")
+    match = _ATTACHED_ARTICLE.match(name)
+    if match:
+        title, number = match.group("title", "number")
+        derived = bool(match["gap"])
+    elif name.endswith("-") and name.startswith("Allegato "):
+        # A truncated attachment name is usable only with an explicit, standalone
+        # article heading in its opening paragraph, never an inline citation.
+        first = el.find("akn:mainBody/akn:paragraph/akn:content/akn:p", NS)
+        if first is None:
+            return None
+        headings = re.findall(r"(?im)^[ \t]*Art\.[ \t]+(\d+)\.?[ \t]*$", first.text or "")
+        if len(headings) != 1:
+            return None
+        title, number, derived = name[:-1], headings[0], True
+    else:
         return None
-    title, number = match.group("title", "number")
+    if (historical and derived) or el.find(f".//{{{AKN_NS}}}article") is not None:
+        return None
+    if derived and number.isdecimal():
+        # A copied doc name sometimes repeats the preceding article's number.
+        paragraph = el.find("akn:mainBody/akn:paragraph/akn:content/akn:p", NS)
+        if paragraph is not None:
+            heading = re.match(
+                r"\s*Art(?:icolo|\.)[ \t]+(\d+)\.?[ \t]*(?:\n|$)", paragraph.text or "", re.I,
+            )
+            if heading:
+                number = heading[1]
     anchor = f"art-{_slug(number)}"
     if not title.casefold().startswith("codice "):
         anchor = f"{_slug(title)}-{anchor}"
-    return anchor, f"Art. {number}"
+    return anchor, f"Art. {number}", derived
+
+
+def _editorial_note(el: ET.Element) -> bool:
+    # Some original exports encode the editorial notes as a spurious article.
+    match = re.fullmatch(r"art_note-all'art\.-(\d+)", el.get("eId", ""))
+    return bool(match and el.findtext(_NUM_TAG) == f"Art. note-all'art.-{match[1]}.")
 
 
 def count_akn_articles(root: ET.Element) -> int:
-    return sum(_local(el.tag) == "article" or attached_article(el) is not None for el in root.iter())
+    return sum(
+        (_local(el.tag) == "article" and not _editorial_note(el)) or attached_article(el) is not None
+        for el in root.iter()
+    )
 
 
 def _text(el: ET.Element | None) -> str | None:
@@ -96,7 +131,29 @@ def _event_date(meta: ET.Element | None, event_type: str) -> str | None:
     return event.get("date") if event is not None else None
 
 
-def extract_frontmatter(root: ET.Element, source_format: str = "V") -> AknFrontmatter:
+def _repeal_notice(document: ET.Element) -> bool:
+    """Only explicit whole-act notices replacing every article establish repeal."""
+    body = document.find("akn:body", NS)
+    if body is None:
+        return False
+    notice = ""
+    for article in body.iter(f"{{{AKN_NS}}}article"):
+        paragraphs = article.findall("akn:paragraph", NS)
+        if len(paragraphs) != 1:
+            return False
+        text = _text(paragraphs[0])
+        if not text or not text.startswith("((") or (notice and notice != text):
+            return False
+        notice = text
+    return bool(re.fullmatch(
+        r"\(\((?:PROVVEDIMENTO ABROGATO DAL(?:LA)? [^()]+|"
+        r"[^()]+ HA CONFERMATO L'ABROGAZIONE DEL PRESENTE PROVVEDIMENTO)\)\)", notice,
+    ))
+
+
+def extract_frontmatter(
+    root: ET.Element, source_format: str = "V", *, historical: bool = False,
+) -> AknFrontmatter:
     document = root
     if root.tag == f"{{{AKN_NS}}}akomaNtoso":
         document = next(
@@ -132,7 +189,7 @@ def extract_frontmatter(root: ET.Element, source_format: str = "V") -> AknFrontm
     elif entrata and reference_date and entrata > reference_date:
         stato = "futuro"
     elif source_format.upper() == "V":
-        stato = "vigente"
+        stato = "abrogato" if not historical and _repeal_notice(document) else "vigente"
     else:
         stato = "ignoto"
     fonte = {"V": "vigente", "O": "originale", "M": "multivigente"}.get(
@@ -263,10 +320,12 @@ def _validity(el: ET.Element, intervals: dict[str, tuple[str | None, str | None]
 
 
 def _anchor_tag(anchor: str, valid_from: str | None, valid_to: str | None,
-                element_name: str) -> str:
+                element_name: str, *, derived: bool = False) -> str:
     attributes = [f'id="{anchor}"']
     if element_name == "article":
         attributes.append('data-akn-name="article"')
+    if derived:
+        attributes.append('data-derived="true"')
     if valid_from:
         attributes.append(f'data-valid-from="{valid_from}"')
     if valid_to:
@@ -337,7 +396,8 @@ def _render_table(el: ET.Element, lines: list[str], ctx: RefContext, stats: Rend
 
 def _render_block(el: ET.Element, lines: list[str], ctx: RefContext, stats: RenderStats,
                   level: int = 2, ancestors: tuple[str, ...] = (),
-                  intervals: dict[str, tuple[str | None, str | None]] | None = None) -> None:
+                  intervals: dict[str, tuple[str | None, str | None]] | None = None,
+                  *, used_anchors: set[str] | None = None) -> None:
     tag = _LOCAL_CACHE.get(el.tag)
     if tag is None:
         tag = _local(el.tag)
@@ -349,6 +409,8 @@ def _render_block(el: ET.Element, lines: list[str], ctx: RefContext, stats: Rend
             lines.extend([text, ""])
         return
     if tag in _HEADINGS:
+        if tag == "article" and used_anchors is not None and _editorial_note(el):
+            tag = "note"
         anchor = _anchor(el, ancestors)
         valid_from, valid_to = _validity(el, intervals or {})
         num = _text(el.find(_NUM_TAG))
@@ -366,15 +428,25 @@ def _render_block(el: ET.Element, lines: list[str], ctx: RefContext, stats: Rend
         for child in el:
             ctag = _LOCAL_CACHE.get(child.tag) or _local(child.tag)
             if ctag != "num" and ctag != "heading":
-                _render_block(child, lines, ctx, stats, next_level, next_ancestors, intervals)
+                _render_block(child, lines, ctx, stats, next_level, next_ancestors, intervals, used_anchors=used_anchors)
         return
     if tag == "table":
         _render_table(el, lines, ctx, stats)
         return
     if tag == "doc":
-        if attached := attached_article(el):
-            anchor, title = attached
-            lines.extend([_anchor_tag(anchor, None, None, "article"), f"{'#' * min(level, 6)} {title}", ""])
+        if attached := attached_article(el, historical=used_anchors is None):
+            anchor, title, derived = attached
+            if derived and used_anchors is not None:
+                base = anchor
+                occurrence = 1
+                while anchor in used_anchors:
+                    occurrence += 1
+                    anchor = f"{base}-{occurrence}"
+                used_anchors.add(anchor)
+            lines.extend([
+                _anchor_tag(anchor, None, None, "article", derived=derived),
+                f"{'#' * min(level, 6)} {title}", "",
+            ])
             stats.articles += 1
             stats.article_intervals.append(
                 {"anchor": anchor, "valid_from": None, "valid_to": None}
@@ -388,21 +460,35 @@ def _render_block(el: ET.Element, lines: list[str], ctx: RefContext, stats: Rend
         stats.unsupported_tags.add(tag)
     if len(el):
         for child in el:
-            _render_block(child, lines, ctx, stats, level, ancestors, intervals)
+            _render_block(child, lines, ctx, stats, level, ancestors, intervals, used_anchors=used_anchors)
     else:
         text = (el.text or "").strip()
         if text:
             lines.extend([text, ""])
 
 
-def body_to_markdown(root: ET.Element, ctx: RefContext) -> tuple[str, RenderStats]:
+def body_to_markdown(
+    root: ET.Element, ctx: RefContext, *, historical: bool = False,
+) -> tuple[str, RenderStats]:
+    """Keep the original heading layout for immutable history blobs and their digests."""
     lines: list[str] = []
     stats = RenderStats()
     document = next((child for child in root if _local(child.tag) in {"act", "doc"}), root)
     intervals = _temporal_intervals(root, document)
+    used_anchors = None
+    if not historical:
+        # Keep published fragment IDs even if a new attachment precedes them.
+        used_anchors = {
+            match[0] for doc in document.iter(f"{{{AKN_NS}}}doc")
+            if (match := attached_article(doc, historical=True))
+        }
+        used_anchors.update(
+            _slug(eid) for article in document.iter(f"{{{AKN_NS}}}article")
+            if (eid := article.get("eId") or article.get("id"))
+        )
     for child in document:
         if _local(child.tag) not in {"meta", "preface"}:
-            _render_block(child, lines, ctx, stats, intervals=intervals)
+            _render_block(child, lines, ctx, stats, intervals=intervals, used_anchors=used_anchors)
     while lines and not lines[-1].strip():
         lines.pop()
     return "\n".join(lines), stats

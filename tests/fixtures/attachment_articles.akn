@@ -1,0 +1,19 @@
+<akomaNtoso xmlns="http://docs.oasis-open.org/legaldocml/ns/akn/3.0">
+  <act>
+    <body>
+      <article eId="art_1"><num>Art. 1.</num><paragraph><content><p>Testo.</p></content></paragraph></article>
+      <article eId="art_note-all'art.-1"><num>Art. note-all'art.-1.</num><paragraph><content><p>Avvertenza.</p></content></paragraph></article>
+    </body>
+    <attachments>
+      <attachment><doc name="Statuto - art. 29"><mainBody><paragraph><content><p>Art. 29.
+Prima disposizione.</p></content></paragraph></mainBody></doc></attachment>
+      <attachment><doc name="Statuto- art. 29"><mainBody><paragraph><content><p>Art. 33.
+Seconda disposizione.</p></content></paragraph></mainBody></doc></attachment>
+      <attachment><doc name="Allegato 2 Statuto-"><mainBody><paragraph><content><p>ALLEGATO 2
+Statuto
+Art. 1
+Terza disposizione.</p></content></paragraph></mainBody></doc></attachment>
+      <attachment><doc name="Allegato 3-"><mainBody><paragraph><content><p>Vedi Art. 2.</p></content></paragraph></mainBody></doc></attachment>
+    </attachments>
+  </act>
+</akomaNtoso>

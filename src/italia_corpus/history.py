@@ -220,7 +220,7 @@ def _render(
             recovered = _recover_truncated_xml(path.stem, name, version or publication, recovery_dir)
         raw = recovered
         root = parse_akn_xml(_source_xml_text(raw))
-    fm = extract_frontmatter(root, "V" if version else "O")
+    fm = extract_frontmatter(root, "V" if version else "O", historical=True)
     published = _publication(fm.data_pubblicazione)
     if version and version < publication:
         # Only the pre-1970 baseline can contain retroactive dates. Require
@@ -248,7 +248,7 @@ def _render(
         target = f"atti/{code}.md"
         index = {fm.urn: target}
         _add_date_number_aliases(index)
-    body, stats = body_to_markdown(root, RefContext(index, target))
+    body, stats = body_to_markdown(root, RefContext(index, target), historical=True)
     if not body.strip():
         raise QualityGateError(f"Empty historical text: {name}")
     # M names date the entire text, including attachments. The expression date
@@ -457,7 +457,7 @@ def _confirm_latest(
             or fm.data_pubblicazione != publication
         ):
             raise QualityGateError(f"Direct export identity mismatch for {context}")
-        body, _ = body_to_markdown(root, RefContext(index, target))
+        body, _ = body_to_markdown(root, RefContext(index, target), historical=True)
         if not body.strip():
             raise QualityGateError(f"Empty direct export for {context}")
         if not path.exists():

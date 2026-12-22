@@ -16,6 +16,17 @@ rimangono nulli; un identificativo XML irrisolto non diventa una data. Il parser
 `FRBRExpression` e la variante storica `FRBRexpression`. L'evento `generation` non viene
 equiparato automaticamente all'entrata in vigore.
 
+Il conteggio degli articoli comprende gli allegati strutturati. Le intestazioni ricostruite
+dal nome o dal testo dell'allegato portano `data-derived="true"`. Il confronto con lo storico
+esclude queste intestazioni e verifica comunque il testo originale. Le note editoriali
+restano leggibili e sono escluse dal conteggio. Se una versione precedente contava una nota
+come articolo, il controllo verifica che tutti gli altri identificativi siano presenti in ordine.
+
+Per le esportazioni V, in assenza di una data di abrogazione esplicita, il parser riconosce
+anche l'avviso di abrogazione dell'intero provvedimento quando sostituisce con lo stesso testo
+tutti gli articoli del corpo principale. In questo caso `stato_atto` vale `abrogato` e la data
+di abrogazione resta sconosciuta.
+
 Le ricerche con `--vigente-al` richiedono un inizio di validità noto. `retrieve` permette
 esplicitamente `--include-unknown-dates`, mantenendo `temporal_known=false` sui risultati.
 I vecchi database privi di `articles_fts` vanno ricostruiti per la ricerca storica della CLI.

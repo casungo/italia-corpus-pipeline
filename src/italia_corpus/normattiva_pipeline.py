@@ -27,7 +27,7 @@ from .config import (
     GIT_AUTHOR_EMAIL, GIT_AUTHOR_NAME, GITHUB_USERNAME, GIT_TARGET_BRANCH, GIT_TARGET_TOKEN,
     GIT_TARGET_URL, GIT_TARGET_USERNAME, PUBLISH_TARGET, TARGET_REPO_NAME, WORKER_PROCESSES, logger,
 )
-from .akn import AknFrontmatter, akn_xml_to_markdown
+from .akn import AknFrontmatter, RenderStats, _anchor_tag, akn_xml_to_markdown
 from .converter import (
     UPSTREAM_TRUNCATION_ERROR, Candidate, ConversionError, ConversionReport,
     SnapshotDeadlineReached, discover_candidate, discover_candidates, render_candidates,
@@ -58,7 +58,7 @@ _MEMBER_ID = re.compile(r"^(\d{4}-\d{2}-\d{2})_([0-9A-Z]+)_")
 SMOKE_XML_PER_COLLECTION = 1_000
 CACHE_INVENTORY = "inventory.json"
 FINGERPRINTS_FILE = "fingerprints.json"
-DISCOVERY_CACHE_VERSION = 5
+DISCOVERY_CACHE_VERSION = 6
 MAX_RELEASE_ASSET_BYTES = 2 * 1024 * 1024 * 1024 - 1
 DISCOVERY_WORKERS = WORKER_PROCESSES
 # Transient upstream statuses worth a bounded retry; every other HTTP error fails closed.
@@ -1051,6 +1051,25 @@ def _carry_document(
     return articles, internal, external
 
 
+def _only_editorial_notes_removed(old: Path, new: Path, prior: int, current: int) -> bool:
+    """Discount a legacy pseudo-article only when every real article survives in order."""
+    from .dataset import ARTICLE
+
+    before = old.read_text(encoding="utf-8")
+    anchors = [m[1] for m in ARTICLE.finditer(before)]
+    if not current or len(anchors) != prior:
+        return False
+    notes = re.findall(
+        r"""<a id="(art-note-all-art-(\d+))" data-akn-name="article"></a>\n"""
+        r"""#{2,6} Art\. note-all'art\.-\2\.\n""", before,
+    )
+    if not notes or len(notes) != prior - current:
+        return False
+    excluded = {anchor for anchor, _ in notes}
+    after = [m[1] for m in ARTICLE.finditer(new.read_text(encoding="utf-8"))]
+    return len(after) == current and after == [a for a in anchors if a not in excluded]
+
+
 def _preserve_regressed_documents(
     source_dir: Path, snapshot: Path, candidates: list[Candidate], report: ConversionReport,
     carried_index: dict[str, str], *, rendered: bool, previous: dict | None = None,
@@ -1079,8 +1098,12 @@ def _preserve_regressed_documents(
         reason = ""
         if path != old_path:
             reason = "published path changed"
-        elif rendered and isinstance(old_articles, int) and report.document_articles[path] < old_articles:
-            reason = "article coverage decreased"
+        elif rendered and isinstance(old_articles, int):
+            current = report.document_articles[path]
+            if current < old_articles and not _only_editorial_notes_removed(
+                source_dir / old_path, snapshot / path, old_articles, current,
+            ):
+                reason = "article coverage decreased"
         if not reason:
             fresh.append(candidate)
             continue
@@ -1243,6 +1266,38 @@ def _verified_source_xml(
     return _source_xml_text(raw)
 
 
+def _restore_agreement_headings(structured: str, verified: str, stats: RenderStats) -> str:
+    """The original export can flatten an entire agreement into one paragraph."""
+    from .dataset import ARTICLE
+
+    original = [m[1] for m in ARTICLE.finditer(verified)]
+    anchors = [m[1] for m in ARTICLE.finditer(structured)]
+    if not original or anchors[:len(original)] != original or len(original) != stats.articles:
+        return verified
+    extra = anchors[len(original):]
+    if not extra or extra != [f"accordo-art-{n}" for n in range(1, len(extra) + 1)]:
+        return verified
+    titles = list(re.finditer(r"(?im)^[ \t]*ACCORDO[ \t]*$", verified))
+    if len(titles) != 1 or titles[0].start() < verified.rfind('data-akn-name="article"'):
+        return verified
+    start = titles[0].end()
+    matches = list(re.finditer(r"(?im)^[ \t]*Articolo[ \t]+(\d+)[ \t]*$", verified[start:]))
+    if [f"accordo-art-{m[1]}" for m in matches] != extra:
+        return verified
+
+    parts = []
+    pos = 0
+    for anchor, match in zip(extra, matches, strict=True):
+        offset = start + match.start()
+        parts.append(verified[pos:offset])
+        tag = _anchor_tag(anchor, None, None, "article", derived=True)
+        parts.append(f"{tag}\n## Art. {match[1]}\n\n")
+        stats.articles += 1
+        stats.article_intervals.append({"anchor": anchor, "valid_from": None, "valid_to": None})
+        pos = offset
+    return "".join(parts) + verified[pos:]
+
+
 def reconcile_verified_history(
     canonical: list[Candidate],
     snapshot: Path,
@@ -1355,6 +1410,8 @@ def reconcile_verified_history(
                     )
                 if not rendered.partition("---\n")[2].strip("-\n "):
                     raise QualityGateError(f"{path}: empty verified render on {day}")
+                if stats.articles < report.document_articles[path]:
+                    rendered = _restore_agreement_headings(after, rendered, stats)
                 if not same_wording(rendered, verified):
                     raise QualityGateError(
                         f"{path}: verified source does not reproduce the verified text on {day}"
@@ -1398,7 +1455,7 @@ def reconcile_verified_history(
                 _apply_outcome(report, outcome)
                 reconciled.append(outcome)
                 logger.warning(
-                    "RECONCILED %s: published the verified history text (%s on %s from %s)",
+                    "RECONCILED %s: rendered the verified history text (%s on %s from %s)",
                     path, event, day, archive,
                 )
     if reconciled and render_cache_path is not None:

@@ -20,7 +20,7 @@ from .config import WORKER_PROCESSES
 from .frontmatter import parse_frontmatter, read_frontmatter
 
 ARTICLE = re.compile(
-    r'<a id="([^"]+)" data-akn-name="article"(?: data-valid-from="([^"]+)")?'
+    r'<a id="([^"]+)" data-akn-name="article"(?: data-derived="true")?(?: data-valid-from="([^"]+)")?'
     r'(?: data-valid-to="([^"]+)")?></a>\n(?=#+ )'
 )
 EMPTY_ANCHOR = re.compile(r'<a\b[^>]*></a>')

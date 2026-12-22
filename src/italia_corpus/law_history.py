@@ -14,7 +14,7 @@ from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from .akn import NS, _iso_date, akn_xml_to_markdown, parse_akn_xml
+from .akn import NS, _iso_date, _slug, akn_xml_to_markdown, parse_akn_xml
 from .config import logger
 from .converter import Candidate, ConversionReport, discover_candidate
 from .frontmatter import parse_frontmatter
@@ -58,6 +58,20 @@ def _publication(value: str | None) -> datetime | None:
 def _body(markdown: str) -> str:
     # Frontmatter, anchor attributes and link destinations can change on a re-render.
     body = markdown.partition("\n---\n")[2]
+    # Only the renderer-added label is synthetic. The original XML paragraph
+    # (including its own article number) must still match the verified wording.
+    if 'data-derived="true"' in body:
+        def derived_label(match: re.Match[str]) -> str:
+            anchor, number = match.groups()
+            suffix = f"art-{_slug(number)}"
+            if re.search(rf"(?:^|-){suffix}(?:-\d+)?$", anchor):
+                return ""
+            return match[0]
+
+        body = re.sub(
+            r'<a id="([^"]+)" data-akn-name="article" data-derived="true"></a>\n'
+            r'#{2,6} Art\. ([A-Za-z0-9./ -]+)\n\n', derived_label, body,
+        )
     return re.sub(r"\]\([^)]+\)", "]", re.sub(r"<a [^>]+></a>", "", body)).strip()
 
 
