@@ -52,7 +52,7 @@ from .snapshot import QualityGateError, sha256_file
 
 REF = "refs/heads/history"
 CANDIDATE = "refs/italia-corpus/candidate"
-PLAN_VERSION = 2
+PLAN_VERSION = 3
 _HEADING_ANCHOR = re.compile(r'^<a id="([^"]+)"[^\n]*></a>$', re.M)
 _PROMULGATING_AUTHORITY = re.compile(r"\s*(?:IL|LA) (?:PRESIDENTE|MINISTR[OA])\b", re.I)
 _ENACTING_FORMULA = re.compile(

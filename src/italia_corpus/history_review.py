@@ -275,6 +275,15 @@ REVIEWED_RENDITIONS: dict[str, RenditionReview] = {
         "verificato fino a una resa diretta stabile.",
         mode="pin",
     ),
+    "005G0244/2026-04-25/versione": RenditionReview(
+        "2c126a42233f85eddf854b72d910ae1612f914e68d33652e53db735301ff420f",
+        "3cf3a48f95a1159a7c415b33f6222457653047afe694f1208a5013d6f637f4e8",
+        _ARCHIVE_REVIEW_EXPIRY,
+        "Re-export del 23 dicembre 2026 privo del preambolo di emanazione (1.022 caratteri); "
+        "il testo normativo dal Titolo I coincide integralmente e la vigente V conserva il "
+        "preambolo. Si conserva il testo verificato.",
+        mode="pin",
+    ),
 }
 
 # M, V, and the direct export on both requested dates. The XML of 20G00067
@@ -721,29 +730,61 @@ def review_penal(
         return text
 
     october = ("2026-10-23", "2026-10-31")
-    if [v[0] for v in active[-3:]] != ["2026-09-30", *october] or len(
-        {v[3] for v in active[-3:]}
-    ) != 1:
+    idx = next((i for i, v in enumerate(active) if v[0] == "2026-09-30"), None)
+    if idx is None or idx + 3 > len(active):
         raise QualityGateError("Unexpected sequence of Penal Code versions")
+    days_tail = [v[0] for v in active[idx : idx + 4]]
+    legacy_tail = (
+        idx + 3 == len(active)
+        and days_tail == ["2026-09-30", *october]
+        and len({v[3] for v in active[idx:]}) == 1
+    )
+    refreshed_window = (
+        len(days_tail) == 4
+        and days_tail == ["2026-09-30", *october, "2026-12-10"]
+        and active[idx][3] == active[idx + 1][3]
+    )
+    if not legacy_tail and not refreshed_window:
+        raise QualityGateError("Unexpected sequence of Penal Code versions")
+
     september = before_note_404(read("2026-10-22"))
     first = before_note_404(read(october[0]))
     last = before_note_404(read(october[1]))
     annotated = read("2026-11-18")
-    current_export = read(until)
-    if annotated != current_export:
-        # A consolidation after the annotated note is acceptable only when the
-        # 10 December 2026 export appends exactly editorial note 405 to the
-        # article text verified on 18 November.
-        if read("2026-12-10") != current_export or before_note_405(current_export) != annotated:
-            raise QualityGateError("Conflicting dated exports for the Penal Code")
     if (
-        active[-3][3] != _digest(september)
+        active[idx][3] != _digest(september)
         or first != before_note_404(read("2026-10-30"))
-        or _digest(last) != current_digest
         or last != before_note_404(annotated)
         or last != before_note_404(read("2026-11-17"))
     ):
         raise QualityGateError("Conflicting dated exports for the Penal Code")
+
+    consolidated_405: str | None = None
+    if legacy_tail:
+        current_export = read(until)
+        if annotated != current_export:
+            # A consolidation after the annotated note is acceptable only when the
+            # 10 December 2026 export appends exactly editorial note 405 to the
+            # article text verified on 18 November.
+            if read("2026-12-10") != current_export or before_note_405(current_export) != annotated:
+                raise QualityGateError("Conflicting dated exports for the Penal Code")
+            consolidated_405 = current_export
+        if _digest(last) != current_digest:
+            raise QualityGateError("Conflicting dated exports for the Penal Code")
+    else:
+        consolidated_405 = read("2026-12-10")
+        if (
+            before_note_405(consolidated_405) != annotated
+            or active[idx + 2][3] != _digest(annotated)
+            or active[idx + 3][3] != _digest(consolidated_405)
+        ):
+            raise QualityGateError("Conflicting dated exports for the Penal Code")
+        if idx + 4 == len(active):
+            if read(until) != consolidated_405 or current_digest not in {
+                _digest(last),
+                _digest(consolidated_405),
+            }:
+                raise QualityGateError("Conflicting dated exports for the Penal Code")
 
     # The 1970 export differs from the baseline in precisely one word. Carry
     # that reading forward only while the whole article is byte-identical.
@@ -817,9 +858,20 @@ def review_penal(
             raise QualityGateError(f"Unexpected article 586 on {version[0]}")
         active[i] = reviewed(version, text.replace(old, new))
         changes += 1
-    active[-2] = reviewed(active[-2], first, october[0])
-    active[-1] = reviewed(active[-1], last, october[1])
-    active.append(reviewed(active[-1], annotated, "2026-11-18"))
+    if legacy_tail:
+        active[idx + 1] = reviewed(active[idx + 1], first, october[0])
+        active[idx + 2] = reviewed(active[idx + 2], last, october[1])
+        active.append(reviewed(active[idx + 2], annotated, "2026-11-18"))
+        if consolidated_405 is not None:
+            active.append(reviewed(active[-1], consolidated_405, "2026-12-10"))
+    else:
+        assert consolidated_405 is not None
+        active[idx + 1 : idx + 4] = [
+            reviewed(active[idx + 1], first, october[0]),
+            reviewed(active[idx + 2], last, october[1]),
+            reviewed(active[idx + 2], annotated, "2026-11-18"),
+            reviewed(active[idx + 3], consolidated_405, "2026-12-10"),
+        ]
     resolution = {
         "selected": "direct",
         "direct": evidence,
@@ -827,8 +879,7 @@ def review_penal(
         "restored_versions": list(october),
         "note_404_publication": "2026-11-18",
     }
-    if current_export != annotated:
-        active.append(reviewed(active[-1], current_export, "2026-12-10"))
+    if consolidated_405 is not None:
         resolution["note_405_publication"] = "2026-12-10"
     return resolution
 

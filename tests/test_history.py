@@ -421,3 +421,128 @@ def test_reviewed_penal_rows_are_shared_across_collections(tmp_path: Path) -> No
         ).fetchall()
         assert len(rows) == 4
         assert all(publication == "" for _, _, publication in rows)
+
+
+def test_penal_review_refreshed_archive_with_2026_12_10_consolidation(tmp_path: Path) -> None:
+    """Refreshed archives carrying 2026-10-31 (note 404) and 2026-12-10 (note 405)
+    still restore Art. 586, 2026-10-23, 2026-10-31, and both editorial notes,
+    and preserve any subsequent version after 2026-12-10."""
+    import hashlib
+    import zlib
+    from italia_corpus.history import _has_audited_penal_window
+    from italia_corpus.history_review import (
+        PENAL_MEMBER_SHA256,
+        before_note_404,
+        before_note_405,
+        review_penal,
+    )
+
+    def digest(value: str) -> str:
+        return hashlib.sha256(value.encode()).hexdigest()
+
+    baseline = '<a id="art-586" data-akn-name="article"></a>\nfatto prevenuto come'
+    corrected = baseline.replace("prevenuto", "preveduto")
+    note_404 = (
+        "\n------------\n\nAGGIORNAMENTO (404)\n\nSuccessivamente la Corte Costituzionale "
+        "con sentenza n. 196 (in G.U. 1ª s.s. 18/11/2026, n. 46) ha dichiarato...\n"
+    )
+    note_405 = (
+        "\n------------\n\nAGGIORNAMENTO (405)\n\nLa Corte Costituzionale, "
+        "con sentenza 19 ottobre - 3 dicembre 2026, n. 209 (in G.U. 1ª s.s. 9/12/2026, n. 49), "
+        "ha dichiarato...\n"
+    )
+
+    def annotated(text: str) -> str:
+        return corrected + "\n" + text + "\n ((374))\n \n (404) (355)\n" + note_404
+
+    def annotated_405(text: str) -> str:
+        return (
+            corrected
+            + "\n"
+            + text
+            + "\n (374) ((405))\n \n (404) (355)\n"
+            + note_404
+            + note_405
+        )
+
+    september = before_note_404(annotated("A"))
+    last_clean = before_note_404(annotated("C"))
+    nov_18 = annotated("C")
+    dec_10 = annotated_405("C")
+    assert before_note_405(dec_10) == nov_18
+    future_body = annotated_405("D")
+    replies = {
+        "1970-01-01": corrected,
+        "2026-10-22": annotated("A"),
+        "2026-10-23": annotated("B"),
+        "2026-10-30": annotated("B"),
+        "2026-10-31": annotated("C"),
+        "2026-11-17": annotated("C"),
+        "2026-11-18": nov_18,
+        "2026-12-10": dec_10,
+        "2026-12-23": dec_10,
+    }
+
+    def direct(day: str) -> tuple[str, str]:
+        return replies[day], digest(replies[day])
+
+    with sqlite3.connect(tmp_path / "events.sqlite") as db:
+        db.execute(
+            "CREATE TABLE versions (archive,member,code,urn,day,event,articles,source_sha256,"
+            "body_sha256,markdown_sha256,markdown,PRIMARY KEY (archive,member))"
+        )
+
+        def build_active(archive: str, extra_future: bool = False) -> list[tuple]:
+            entries = [
+                ("1969-12-11", baseline, "hash-base"),
+                ("2026-09-30", september, PENAL_MEMBER_SHA256),
+                ("2026-10-23", september, PENAL_MEMBER_SHA256),
+                ("2026-10-31", nov_18, "hash-402"),
+                ("2026-12-10", dec_10, "hash-403"),
+            ]
+            if extra_future:
+                entries.append(("2027-01-15", future_body, "hash-404"))
+            result = []
+            for day, body, sha in entries:
+                md = "---\nurn: test\n---\n" + body + "\n"
+                row = db.execute(
+                    "INSERT INTO versions VALUES (?,?, '030U1398','test',?,'versione',1,?,?,?,?)",
+                    (archive, day + ".xml", day, sha, digest(body), digest(md), zlib.compress(md.encode())),
+                )
+                result.append((day, "030U1398", "versione", digest(body), row.lastrowid, digest(md)))
+            return result
+
+        # Codici-style: stale V (before_note_404) against refreshed M.
+        codici_active = build_active("Codici-M")
+        assert _has_audited_penal_window(db, codici_active)
+        evidence = review_penal(db, codici_active, direct, digest(last_clean), "2026-12-23")
+        assert evidence["note_405_publication"] == "2026-12-10"
+        assert [(v[0], v[2], v[3]) for v in codici_active] == [
+            ("1969-12-11", "versione", digest(corrected)),
+            ("2026-09-30", "versione", digest(september)),
+            ("2026-10-23", "versione", digest(before_note_404(annotated("B")))),
+            ("2026-10-31", "versione", digest(last_clean)),
+            ("2026-11-18", "nota editoriale", digest(nov_18)),
+            ("2026-12-10", "nota editoriale", digest(dec_10)),
+        ]
+
+        # Regi decreti-style: refreshed V (matching dec_10) against refreshed M.
+        regi_active = build_active("Regi-M")
+        assert _has_audited_penal_window(db, regi_active)
+        review_penal(db, regi_active, direct, digest(dec_10), "2026-12-23")
+        assert [v[4] for v in regi_active if v[0] != "2026-09-30"] == [
+            v[4] for v in codici_active if v[0] != "2026-09-30"
+        ]
+
+        # Unknown current_digest fails closed.
+        bad_active = build_active("Bad-M")
+        with pytest.raises(QualityGateError):
+            review_penal(db, bad_active, direct, digest("unexpected"), "2026-12-23")
+
+        # Future version after 2026-12-10 stays untouched at active[-1].
+        future_active = build_active("Future-M", extra_future=True)
+        assert _has_audited_penal_window(db, future_active)
+        review_penal(db, future_active, direct, digest(future_body), "2027-01-15")
+        assert future_active[-1][:4] == ("2027-01-15", "030U1398", "versione", digest(future_body))
+        assert future_active[-2][:4] == ("2026-12-10", "030U1398", "nota editoriale", digest(dec_10))
+        assert future_active[0][3] == digest(corrected)

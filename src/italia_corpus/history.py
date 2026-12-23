@@ -13,7 +13,7 @@ import time as time_mod
 import xml.etree.ElementTree as ET
 import zlib
 from collections import Counter
-from collections.abc import Iterable, Set
+from collections.abc import Callable, Iterable, Set
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import closing
 from dataclasses import replace
@@ -398,28 +398,20 @@ def _index_members(
     db.commit()
 
 
-def _confirm_latest(
-    db: sqlite3.Connection,
+def _direct_exporter(
     sources: Path,
-    active: list[tuple],
-    until: date,
     download: bool,
     collection: str,
     identity: ActKey,
     stems: Stems,
     collection_name: str,
-) -> tuple[tuple, dict]:
-    """Resolve conflicting exports only with the same text on both requested dates."""
+    code: str,
+    current_member: str,
+) -> Callable[[str], tuple[str, str]]:
+    """Build a validated direct-AKN loader for one historical act."""
     from .normattiva_pipeline import NORMATTIVA_AKN_URL, _direct_akn_params, _fetch_direct_akn
 
-    latest = active[-1]
-    day, code, event, multi_digest, _, _ = latest
     expected_urn, editorial_code, publication = identity
-    current = db.execute(
-        "SELECT member, body_sha256, rowid, markdown_sha256, source_sha256 FROM versions "
-        "WHERE archive=? AND urn=? AND code=? AND publication=?",
-        (collection + "-V", *identity),
-    ).fetchone()
     if collection == "Codici":
         index = _identities_urn_index(stems)
     else:
@@ -428,7 +420,7 @@ def _confirm_latest(
 
     def direct(query: str) -> tuple[str, str]:
         path = sources / f"{code}-{query}.xml"
-        url = f"{NORMATTIVA_AKN_URL}?{urlencode(_direct_akn_params(current[0], query))}"
+        url = f"{NORMATTIVA_AKN_URL}?{urlencode(_direct_akn_params(current_member, query))}"
         cached = path.is_file()
         origin = f"{path} (cached from {url})" if cached else url
         context = f"{collection_name}/{code} ({expected_urn}) on {query} from {origin}"
@@ -437,7 +429,7 @@ def _confirm_latest(
                 raw = path.read_bytes()
             elif download:
                 with requests.Session() as session:
-                    raw = _fetch_direct_akn(session, current[0], query)
+                    raw = _fetch_direct_akn(session, current_member, query)
             else:
                 raise ValueError(f"conflicting versions, supply {path} or use --download")
             xml = raw.decode("utf-8-sig")
@@ -466,17 +458,48 @@ def _confirm_latest(
             temporary.replace(path)
         return body, hashlib.sha256(raw).hexdigest()
 
-    if (
-        code == "030U1398"
-        and day == "2026-10-31"
-        and until >= date(2026, 11, 18)
+    return direct
+
+
+def _has_audited_penal_window(db: sqlite3.Connection, active: list[tuple]) -> bool:
+    """True when active holds the audited Penal Code Oct 2026 duplicate member."""
+    idx = next((i for i, v in enumerate(active) if v[0] == "2026-09-30"), None)
+    if idx is None or idx + 3 > len(active):
+        return False
+    days = [v[0] for v in active[idx : idx + 4]]
+    if not (
+        (idx + 3 == len(active) and days == ["2026-09-30", "2026-10-23", "2026-10-31"])
+        or days == ["2026-09-30", "2026-10-23", "2026-10-31", "2026-12-10"]
     ):
-        source_hash = db.execute(
-            "SELECT source_sha256 FROM versions WHERE rowid=?", (latest[4],)
-        ).fetchone()[0]
-        if source_hash == PENAL_MEMBER_SHA256:
-            resolution = review_penal(db, active, direct, current[1], until.isoformat())
-            return active[-1], resolution
+        return False
+    (source_hash,) = db.execute(
+        "SELECT source_sha256 FROM versions WHERE rowid=?", (active[idx + 1][4],)
+    ).fetchone()
+    return source_hash == PENAL_MEMBER_SHA256
+
+
+def _confirm_latest(
+    db: sqlite3.Connection,
+    sources: Path,
+    active: list[tuple],
+    until: date,
+    download: bool,
+    collection: str,
+    identity: ActKey,
+    stems: Stems,
+    collection_name: str,
+) -> tuple[tuple, dict]:
+    """Resolve conflicting exports only with the same text on both requested dates."""
+    latest = active[-1]
+    day, code, event, multi_digest, _, _ = latest
+    current = db.execute(
+        "SELECT member, body_sha256, rowid, markdown_sha256, source_sha256 FROM versions "
+        "WHERE archive=? AND urn=? AND code=? AND publication=?",
+        (collection + "-V", *identity),
+    ).fetchone()
+    direct = _direct_exporter(
+        sources, download, collection, identity, stems, collection_name, code, current[0]
+    )
 
     evidence = {}
     digests = set()
@@ -910,7 +933,32 @@ def _timeline(
             current[identity] == active[-1][3] if compare_current and identity in current else None
         )
         resolution: dict = {}
-        if match is False and len(active) == 1 and base_kind == "M":
+        penal_resolved_tail = False
+        if (
+            base_kind == "M"
+            and code == "030U1398"
+            and until >= date(2026, 11, 18)
+            and _has_audited_penal_window(db, active)
+        ):
+            current_row = db.execute(
+                "SELECT member, body_sha256 FROM versions "
+                "WHERE archive=? AND urn=? AND code=? AND publication=?",
+                (collection + "-V", *identity),
+            ).fetchone()
+            if current_row is not None:
+                direct = _direct_exporter(
+                    sources,
+                    download,
+                    collection,
+                    identity,
+                    stems,
+                    collection_name or collection,
+                    code,
+                    current_row[0],
+                )
+                resolution = review_penal(db, active, direct, current_row[1], until.isoformat())
+                penal_resolved_tail = active[-1][0] <= "2026-12-10"
+        if not penal_resolved_tail and match is False and len(active) == 1 and base_kind == "M":
             # V is checked against the initial M text. An O fac-simile already
             # reconciled with M stays at publication in the resulting history.
             if current[identity] == latest_multi[3]:
@@ -918,7 +966,7 @@ def _timeline(
             elif _same_initial_text(db, latest_multi[4], collection, identity):
                 match = True
                 resolution = {"selected": original_source, "difference": "initial rendition"}
-        if match is False:
+        if not penal_resolved_tail and match is False:
             if identity not in base or base_kind != "M":
                 raise QualityGateError(f"{code}: missing dated versions between O and V")
             active[-1], resolution = _confirm_latest(
