@@ -19,7 +19,7 @@ from pathlib import Path, PurePosixPath
 from zipfile import BadZipFile, ZipFile, ZipInfo
 
 import requests
-from github import Github
+from github import Github, GithubException
 
 from .alerts import send_alert
 from .config import (
@@ -63,6 +63,9 @@ MAX_RELEASE_ASSET_BYTES = 2 * 1024 * 1024 * 1024 - 1
 DISCOVERY_WORKERS = WORKER_PROCESSES
 # Transient upstream statuses worth a bounded retry; every other HTTP error fails closed.
 _RETRYABLE_HTTP_STATUS = frozenset({429, 500, 502, 503, 504})
+_RELEASE_UPLOAD_RETRY_STATUS = _RETRYABLE_HTTP_STATUS | {408}
+_RELEASE_UPLOAD_MAX_ATTEMPTS = 3
+_RELEASE_UPLOAD_RETRY_SLEEP_SEC = 10.0
 _DISCOVERY_ARCHIVE: ZipFile | None = None
 _DISCOVERY_ARCHIVE_NAME: str | None = None
 _DISCOVERY_ARCHIVE_ROOT = Path()
@@ -858,11 +861,35 @@ def _recover_truncated_member(
     return None
 
 
+def _upload_release_asset(release, artifact: Path) -> None:
+    for attempt in range(1, _RELEASE_UPLOAD_MAX_ATTEMPTS + 1):
+        try:
+            if attempt > 1:
+                for asset in release.get_assets():
+                    if asset.name == artifact.name:
+                        asset.delete_asset()
+            release.upload_asset(str(artifact), label=artifact.name)
+            return
+        except (GithubException, requests.RequestException, OSError) as exc:
+            retryable = (
+                not isinstance(exc, GithubException)
+                or exc.status in _RELEASE_UPLOAD_RETRY_STATUS
+            )
+            if not retryable or attempt >= _RELEASE_UPLOAD_MAX_ATTEMPTS:
+                raise
+            delay = _RELEASE_UPLOAD_RETRY_SLEEP_SEC * attempt
+            logger.warning(
+                "Release asset upload failed for %s (attempt %d/%d): %s; retrying in %.0fs",
+                artifact.name, attempt, _RELEASE_UPLOAD_MAX_ATTEMPTS, exc, delay,
+            )
+            time.sleep(delay)
+
+
 def _stage_release(repo, tag: str, artifacts: list[Path]):
     release = repo.create_git_release(tag=tag, name=tag, message="Italia Corpus · Validated Normattiva snapshot", draft=True)
     try:
         for artifact in artifacts:
-            release.upload_asset(str(artifact), label=artifact.name)
+            _upload_release_asset(release, artifact)
         return release
     except Exception:
         release.delete_release()

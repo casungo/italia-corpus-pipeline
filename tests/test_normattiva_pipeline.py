@@ -2459,6 +2459,91 @@ def test_github_artifacts_follow_staging_and_rollback_follows_push(
         assert events == [*expected, "delete"]
 
 
+def test_stage_release_retries_transient_upload_and_cleans_partial_asset(tmp_path: Path, monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    artifact = tmp_path / "corpus.sqlite.part001"
+    artifact.write_bytes(b"data")
+    other = tmp_path / "manifest.json"
+    other.write_bytes(b"{}")
+
+    events: list[str] = []
+    sleeps: list[float] = []
+    attempts = 0
+    partial_assets = [
+        SimpleNamespace(name=artifact.name, delete_asset=lambda: events.append("delete-partial")),
+        SimpleNamespace(name=other.name, delete_asset=lambda: events.append("delete-other")),
+    ]
+
+    def upload_asset(path: str, label: str = ""):
+        nonlocal attempts
+        if Path(path).name == artifact.name:
+            attempts += 1
+            events.append(f"upload-part-{attempts}")
+            if attempts == 1:
+                raise pipeline.GithubException(408, {"message": "Upload body timed out due to inactivity"}, None)
+        else:
+            events.append(f"upload-{Path(path).name}")
+
+    release = SimpleNamespace(
+        upload_asset=upload_asset,
+        get_assets=lambda: list(partial_assets),
+        delete_release=lambda: events.append("delete-release"),
+    )
+    repo = SimpleNamespace(create_git_release=lambda **kwargs: release)
+    monkeypatch.setattr(pipeline.time, "sleep", sleeps.append)
+
+    staged = pipeline._stage_release(repo, "snapshot-2026-12-23", [artifact, other])
+
+    assert staged is release
+    assert events == ["upload-part-1", "delete-partial", "upload-part-2", "upload-manifest.json"]
+    assert sleeps == [pipeline._RELEASE_UPLOAD_RETRY_SLEEP_SEC]
+
+
+def test_stage_release_fails_closed_on_non_retryable_or_exhausted_upload(tmp_path: Path, monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    artifact = tmp_path / "corpus.sqlite.part001"
+    artifact.write_bytes(b"data")
+    sleeps: list[float] = []
+    monkeypatch.setattr(pipeline.time, "sleep", sleeps.append)
+
+    events: list[str] = []
+    def fail_403(path: str, label: str = ""):
+        events.append("upload-403")
+        raise pipeline.GithubException(403, {"message": "forbidden"}, None)
+
+    release_403 = SimpleNamespace(
+        upload_asset=fail_403,
+        get_assets=lambda: [],
+        delete_release=lambda: events.append("delete-release"),
+    )
+    repo_403 = SimpleNamespace(create_git_release=lambda **kwargs: release_403)
+    with pytest.raises(pipeline.GithubException):
+        pipeline._stage_release(repo_403, "snapshot-2026-12-23", [artifact])
+    assert events == ["upload-403", "delete-release"]
+    assert sleeps == []
+
+    events.clear()
+    def fail_502(path: str, label: str = ""):
+        events.append("upload-502")
+        raise pipeline.GithubException(502, {"message": "bad gateway"}, None)
+
+    release_502 = SimpleNamespace(
+        upload_asset=fail_502,
+        get_assets=lambda: [],
+        delete_release=lambda: events.append("delete-release"),
+    )
+    repo_502 = SimpleNamespace(create_git_release=lambda **kwargs: release_502)
+    with pytest.raises(pipeline.GithubException):
+        pipeline._stage_release(repo_502, "snapshot-2026-12-23", [artifact])
+    assert events == ["upload-502"] * pipeline._RELEASE_UPLOAD_MAX_ATTEMPTS + ["delete-release"]
+    assert sleeps == [
+        pipeline._RELEASE_UPLOAD_RETRY_SLEEP_SEC * attempt
+        for attempt in range(1, pipeline._RELEASE_UPLOAD_MAX_ATTEMPTS)
+    ]
+
+
 def test_stage_snapshot_copies_only_added_and_modified_acts(tmp_path: Path, monkeypatch) -> None:
     clone = tmp_path / "clone"
     snapshot = tmp_path / "snapshot"
