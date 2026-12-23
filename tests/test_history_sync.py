@@ -2182,5 +2182,93 @@ def test_discover_probes_omitted_verified_archive_and_fails_closed_when_unreacha
     assert v_key not in inventory
 
 
+def test_confirm_latest_resolves_wording_equivalent_direct_export(tmp_path):
+    """Direct export differing from M only in whitespace/punctuation spacing resolves to M."""
+    archives(tmp_path)
+    files = inputs(tmp_path)
+    with ZipFile(files["Codici"]["M"]) as archive:
+        multi = archive.read(
+            next(n for n in archive.namelist() if "090A0002_VIGENZA_2020-02" in n)
+        )
+    with ZipFile(files["Codici"]["V"]) as archive:
+        current = archive.read(next(n for n in archive.namelist() if "090A0002" in n))
+    stale_v = current.replace(b"Ultimo testo", b"Testo precedente")
+    spaced_direct = multi.replace(b"Ultimo testo", b"Ultimo   testo")
+    for day in ("2020-02-01", str(CUTOFF)):
+        (tmp_path / f"sources/090A0002-{day}.xml").write_bytes(spaced_direct)
+    rewrite(files["Codici"]["V"], lambda n, xml: stale_v if "090A0002" in n else xml)
+
+    result = sync.sync_history(tmp_path, CUTOFF, archives=files)
+    resolution = result["collections"]["Codici"]["acts"]["090A0002"]["resolution"]
+    assert resolution["selected"] == "M"
+    assert resolution["difference"] == "wording rendition"
+    assert "Ultimo testo" in git(tmp_path, "show", "HEAD:atti/090A0002.md")
+
+
+def test_confirm_latest_applies_current_exception_when_day_equals_until(tmp_path, monkeypatch):
+    """A version entering into force on `until` produces one direct export and still matches."""
+    from italia_corpus import history
+
+    archives(tmp_path)
+    files = inputs(tmp_path)
+    same_day = date(2020, 2, 1)
+    with ZipFile(files["Codici"]["M"]) as archive:
+        multi = archive.read(
+            next(n for n in archive.namelist() if "090A0002_VIGENZA_2020-02" in n)
+        )
+    with ZipFile(files["Codici"]["V"]) as archive:
+        rows = [(name, archive.read(name)) for name in archive.namelist()]
+        current = dict(rows)[next(n for n, _ in rows if "090A0002" in n)]
+    stale_v = current.replace(b"Ultimo testo", b"Testo precedente")
+    direct = multi.replace(b"Ultimo testo", b"Ultimo testo;")
+    (tmp_path / f"sources/090A0002-{same_day}.xml").write_bytes(direct)
+    # Set V's latest date <= same_day so compare_current is active on same_day.
+    with ZipFile(files["Codici"]["V"], "w") as updated:
+        for name, xml in rows:
+            renamed = name.replace("VIGENZA_2025-01-01", "VIGENZA_2020-01-01")
+            updated.writestr(renamed, stale_v if "090A0002" in name else xml)
+
+    key = tuple(hashlib.sha256(xml).hexdigest() for xml in (multi, stale_v, direct))
+    review = {"reason": "Punctuation diff on entry day", "expires": "2027-03-13", "selected": "M"}
+    monkeypatch.setitem(history.CURRENT_EXCEPTIONS, key, review)
+
+    result = sync.sync_history(tmp_path, same_day, archives=files)
+    resolution = result["collections"]["Codici"]["acts"]["090A0002"]["resolution"]
+    assert resolution["selected"] == "M"
+    assert resolution["review"] == review
+    assert list(resolution["direct"]) == [f"090A0002-{same_day}.xml"]
+
+
+def test_december_24_2026_direct_export_reviews_are_pinned():
+    from italia_corpus.history_review import CURRENT_EXCEPTIONS
+
+    expected = [
+        (
+            "005G0104",
+            "5c377c15c5185001c92d0b6ab63422a2db403558ed36b5ffd7578305b29b8dbd",
+            "12348b9f67d7006dddd72ebf885cfe2670fc9ef907853ba8a0d5f315ff705803",
+            "ca36a2fc70eb5047580e5802e44ba49b28d584a124208ef8a8c95f04b5266de5",
+        ),
+        (
+            "004G0131",
+            "505c809f1db9e127c32d3eab57695b8d9120253a00b0c27c33d700d5115a4075",
+            "fe31399cf627f8714a2dd4af01e861c130bcebdb0c84f690d9359a8aef5e376b",
+            "2a3472e6afbc9196f021f6f82bbd5795a08f5e9a6680528264a5ae4f8eb3d8fa",
+        ),
+        (
+            "17G00222",
+            "6e103c5805d4e7096c6f4ca009380c76bc2a1093b0af4ef1f24d8fbd24d4c34b",
+            "fd48888acca0209a15cc0c18fed849b91685e6f35d1cebfcdd318b6886b11ff9",
+            "1d3dca7a9beb667f62bcbff9a92daeee9c5c2e65f9c6d1fcffe4a432b9dc0876",
+        ),
+    ]
+    for code, m_sha, v_sha, direct_sha in expected:
+        review = CURRENT_EXCEPTIONS[(m_sha, v_sha, direct_sha)]
+        assert review["selected"] == "M"
+        assert review["expires"] >= "2027-03-13"
+        assert code in review["reason"]
+
+
+
 
 

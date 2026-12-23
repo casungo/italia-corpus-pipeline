@@ -519,6 +519,37 @@ CURRENT_EXCEPTIONS = {
         "reason": "24G00193: note e rinvii interni resi come collegamenti nella diretta; "
                   "il testo coincide.",
     },
+    # Audited against the 24 December 2026 direct exports when the 2026-12-24
+    # versions entered into force before Normattiva refreshed the V archives.
+    (
+        "5c377c15c5185001c92d0b6ab63422a2db403558ed36b5ffd7578305b29b8dbd",
+        "12348b9f67d7006dddd72ebf885cfe2670fc9ef907853ba8a0d5f315ff705803",
+        "ca36a2fc70eb5047580e5802e44ba49b28d584a124208ef8a8c95f04b5266de5",
+    ): {
+        "expires": "2027-03-13", "selected": "M",
+        "reason": "005G0104: M e diretta recano entrambe la vigenza 2026-12-24 (lett. f-ter.1) "
+                  "assente in V; sola differenza di punteggiatura finale ('.' contro ';') "
+                  "prima della lettera f-ter.1.",
+    },
+    (
+        "505c809f1db9e127c32d3eab57695b8d9120253a00b0c27c33d700d5115a4075",
+        "fe31399cf627f8714a2dd4af01e861c130bcebdb0c84f690d9359a8aef5e376b",
+        "2a3472e6afbc9196f021f6f82bbd5795a08f5e9a6680528264a5ae4f8eb3d8fa",
+    ): {
+        "expires": "2027-03-13", "selected": "M",
+        "reason": "004G0131: M e diretta recano entrambe la vigenza 2026-12-24 (art. 14 "
+                  "commi 6-bis..6-sexies) assente in V; M mantiene '6-sexies.' in coda al "
+                  "comma 6-quinquies mentre la diretta lo separa in un <paragraph> distinto.",
+    },
+    (
+        "6e103c5805d4e7096c6f4ca009380c76bc2a1093b0af4ef1f24d8fbd24d4c34b",
+        "fd48888acca0209a15cc0c18fed849b91685e6f35d1cebfcdd318b6886b11ff9",
+        "1d3dca7a9beb667f62bcbff9a92daeee9c5c2e65f9c6d1fcffe4a432b9dc0876",
+    ): {
+        "expires": "2027-03-13", "selected": "M",
+        "reason": "17G00222: M e diretta recano entrambe la vigenza 2026-12-24 assente in V; "
+                  "sola differenza del richiamo di nota editoriale '((113))' contro '(113)'.",
+    },
 }
 
 

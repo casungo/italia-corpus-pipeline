@@ -2586,6 +2586,42 @@ def test_stage_snapshot_copies_only_added_and_modified_acts(tmp_path: Path, monk
     assert git_ops.git(["status", "--porcelain"], str(clone)).stdout == ""
 
 
+def test_stage_snapshot_disambiguates_existing_same_day_tag(tmp_path: Path) -> None:
+    from datetime import date
+
+    clone = tmp_path / "clone"
+    snapshot = tmp_path / "snapshot"
+    for root in (clone, snapshot):
+        (root / "atti").mkdir(parents=True)
+    (clone / "atti/doc.md").write_text("v1\n")
+    for args in (
+        ["init", "-b", "main"],
+        ["config", "user.name", "Test"],
+        ["config", "user.email", "test@example.com"],
+        ["add", "."],
+        ["commit", "-m", "baseline"],
+    ):
+        git_ops.git(args, str(clone))
+
+    (snapshot / "atti/doc.md").write_text("v2\n")
+    first = stage_snapshot(snapshot, clone, [])
+    assert first is not None
+    first_tag, _ = first
+    assert first_tag == f"snapshot-{date.today().isoformat()}"
+
+    (snapshot / "atti/doc.md").write_text("v3\n")
+    second = stage_snapshot(snapshot, clone, [])
+    assert second is not None
+    second_tag, _ = second
+    assert second_tag == f"snapshot-{date.today().isoformat()}.2"
+
+    (snapshot / "atti/doc.md").write_text("v4\n")
+    third = stage_snapshot(snapshot, clone, [])
+    assert third is not None
+    third_tag, _ = third
+    assert third_tag == f"snapshot-{date.today().isoformat()}.3"
+
+
 @pytest.mark.parametrize("field", ["urn", "codice_redazionale"])
 def test_render_rejects_identity_changes(tmp_path: Path, field: str) -> None:
     report = ConversionReport()

@@ -517,7 +517,27 @@ def _confirm_latest(
     (multi_source,) = db.execute(
         "SELECT source_sha256 FROM versions WHERE rowid=?", (latest[4],)
     ).fetchone()
-    if len(evidence) == 2 and len(set(evidence.values())) == 1:
+    if len(digests) == 1:
+        from .law_history import _body, _plain
+
+        (multi_blob,) = db.execute(
+            "SELECT markdown FROM versions WHERE rowid=?", (latest[4],)
+        ).fetchone()
+        (current_blob,) = db.execute(
+            "SELECT markdown FROM versions WHERE rowid=?", (current[2],)
+        ).fetchone()
+        direct_plain = _plain(_body("---\n---\n" + body))
+        multi_same = _plain(_body(zlib.decompress(multi_blob).decode())) == direct_plain
+        current_same = _plain(_body(zlib.decompress(current_blob).decode())) == direct_plain
+        if multi_same and not current_same:
+            return latest, {"selected": "M", "direct": evidence, "difference": "wording rendition"}
+        if current_same and not multi_same:
+            return (day, code, event, current[1], current[2], current[3]), {
+                "selected": "V",
+                "direct": evidence,
+                "difference": "wording rendition",
+            }
+    if evidence and len(set(evidence.values())) == 1:
         reviewed = CURRENT_EXCEPTIONS.get(
             (multi_source, current[4], next(iter(evidence.values())))
         )

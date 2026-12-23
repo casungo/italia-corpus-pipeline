@@ -277,8 +277,16 @@ def stage_snapshot(
         raise RuntimeError(f"git diff --cached failed: {redact(diff_cached.stderr)}")
     if _only_markdown_link_changes(clone_dir):
         raise QualityGateError("refusing a snapshot made only of Markdown link-target changes")
-    tag = f"snapshot-{date.today().isoformat()}"
+    base_tag = f"snapshot-{date.today().isoformat()}"
     cwd = str(clone_dir)
+    tag = base_tag
+    suffix = 2
+    while (
+        git(["rev-parse", "--verify", "--quiet", f"refs/tags/{tag}"], cwd, check=False).returncode
+        == 0
+    ):
+        tag = f"{base_tag}.{suffix}"
+        suffix += 1
     message = f"snapshot: {date.today().isoformat()}"
     if revisions:
         tree = git(["write-tree"], cwd).stdout.strip()
