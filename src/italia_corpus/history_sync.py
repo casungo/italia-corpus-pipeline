@@ -232,6 +232,7 @@ def _index(
 ) -> dict[str, str]:
     _schema(db)
     db.execute("CREATE INDEX IF NOT EXISTS versions_inventory ON versions(archive,urn,code,publication)")
+    db.execute("CREATE INDEX IF NOT EXISTS versions_identity ON versions(urn,code,publication)")
     db.execute("CREATE INDEX IF NOT EXISTS versions_day ON versions(archive,day)")
     db.execute("CREATE INDEX IF NOT EXISTS dates_entry ON dates(archive,entry)")
     db.execute("CREATE TABLE IF NOT EXISTS plans (name TEXT PRIMARY KEY, plan TEXT)")
@@ -328,6 +329,7 @@ def _resolve_overlap(
     stamps = {item[0] for _, _, item in candidates if len(item[0]) > 10}
     if len(stamps) > 1:
         raise QualityGateError(f"Conflicting source timestamps for {identity[0]} on {day}")
+    resolved_day = next(iter(stamps), day)
     rejected: set[int] = set()
     decisions: list[dict] = []
     bodies: dict[int, str] = {}
@@ -352,6 +354,7 @@ def _resolve_overlap(
         selection = None
         reason = None
         review = None
+        pinned_review = None
         if a != b and left[2] == right[2] == "pubblicazione":
             if (prior := reconciled_originals.get(x)) and _matches_initial_multiversion(
                 db, prior, identity, x, y
@@ -387,6 +390,21 @@ def _resolve_overlap(
                     renditions[rowid] = _rendition(bodies[rowid])
             if renditions[x] == renditions[y]:
                 reason = "resa"
+        if a != b and reason is None and left[2] == right[2]:
+            pinned = REVIEWED_RENDITIONS.get(f"{left[1]}/{resolved_day}/{left[2]}")
+            if pinned is not None and pinned.mode == "pin" and pinned.expires >= today:
+                x_wording = wording_sha256("---\n---\n" + bodies[x])
+                y_wording = wording_sha256("---\n---\n" + bodies[y])
+                if (
+                    x_wording == pinned.previous_wording_sha256
+                    and y_wording == pinned.wording_sha256
+                ):
+                    selection, reason, pinned_review = x, "testo_fissato", pinned
+                elif (
+                    y_wording == pinned.previous_wording_sha256
+                    and x_wording == pinned.wording_sha256
+                ):
+                    selection, reason, pinned_review = y, "testo_fissato", pinned
         if a != b and reason is None:
             for winner, loser in ((x, y), (y, x)):
                 pin = overlap_digest((identity, day, sources[winner], sources[loser]))
@@ -410,12 +428,17 @@ def _resolve_overlap(
                 decision["reference"] = review.reference
             if review.evidence_sha256:
                 decision["evidence_sha256"] = review.evidence_sha256
+        elif pinned_review is not None:
+            decision.update(
+                reason=pinned_review.reason,
+                expires=pinned_review.expires.isoformat(),
+            )
         decisions.append(decision)
     available = [item for _, _, item in candidates if item[3] not in rejected]
     if not available:
         raise QualityGateError(f"Contradictory overlap reviews for {identity[0]} on {day}")
     preferred = max(available, key=lambda item: len(item[0]))
-    return (next(iter(stamps), day), *preferred[1:]), decisions
+    return (resolved_day, *preferred[1:]), decisions
 
 
 def _plan(
@@ -688,16 +711,38 @@ def _advance(
                     }
                     if review.mode == "pin":
                         # The re-indexed edition rendered a regressed re-export:
-                        # restore the verified rendition into the cached row so
-                        # the snapshot keeps publishing the verified text.
+                        # restore the verified rendition into every cached row
+                        # carrying that regressed body so overlapping collections
+                        # stay consistent and the snapshot keeps publishing the
+                        # verified text.
+                        orig_body = body
                         body = accepted[key][1]
                         digest = hashlib.sha256(committed.encode()).hexdigest()
-                        db.execute(
-                            "UPDATE versions SET markdown=?, body_sha256=?, markdown_sha256=? "
-                            "WHERE rowid=?",
-                            (zlib.compress(committed.encode(), 1), body, digest, rowid),
-                        )
-                        db.commit()
+                        if not dry_run:
+                            compressed = zlib.compress(committed.encode(), 1)
+                            editorial_code = code.split("-", 1)[0]
+                            db.execute(
+                                "UPDATE versions SET markdown=?, body_sha256=?, markdown_sha256=? "
+                                "WHERE rowid=?",
+                                (compressed, body, digest, rowid),
+                            )
+                            db.execute(
+                                "UPDATE versions SET markdown=?, body_sha256=?, markdown_sha256=? "
+                                "WHERE urn=? AND code=? AND publication=? AND day=? AND event=? "
+                                "AND body_sha256=?",
+                                (
+                                    compressed,
+                                    body,
+                                    digest,
+                                    urn,
+                                    editorial_code,
+                                    publication,
+                                    day[:10],
+                                    event,
+                                    orig_body,
+                                ),
+                            )
+                            db.commit()
                         logger.warning(
                             "Pinned verified text for %s against the regressed re-export", key,
                         )

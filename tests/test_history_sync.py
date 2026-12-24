@@ -1880,6 +1880,106 @@ def test_pinned_review_restores_verified_text_against_regressed_reexport(tmp_pat
         REVIEWED_RENDITIONS.clear()
 
 
+def test_pinned_review_keeps_overlapping_collections_consistent(tmp_path, monkeypatch):
+    """Pinning a regressed re-export updates every overlapping collection and survives splits."""
+    archives(tmp_path)
+    files = inputs(tmp_path)
+    other_key = sync._key("Leggi")
+    files["Leggi"] = {}
+    for kind, src in files["Codici"].items():
+        dst = tmp_path / f"{other_key}-{kind}.zip"
+        dst.write_bytes(src.read_bytes())
+        files["Leggi"][kind] = dst
+
+    first = sync.sync_history(tmp_path, CUTOFF, archives=files)
+    key = "060A0001/2020-01-01/versione"
+    old_record = json.loads((tmp_path / "state.json").read_text())["events"][key]
+
+    for collection in ("Codici", "Leggi"):
+        for kind in ("M", "V"):
+            rewrite(
+                files[collection][kind],
+                lambda name, xml: xml.replace(b"Ultimo testo", b"Ultimo testo revocato")
+                if "060A0001" in name and "2020-01-01" in name
+                else xml,
+            )
+
+    from italia_corpus.akn import body_to_markdown, parse_akn_xml
+    from italia_corpus.history_review import REVIEWED_RENDITIONS, RenditionReview, wording_sha256
+    from italia_corpus.history_sync import _committed_markdown
+    from italia_corpus.refs import RefContext
+
+    parent = git(tmp_path, "rev-parse", "--verify", "--quiet", sync.REF)
+    committed = _committed_markdown(
+        str(tmp_path / "history.git"), parent, "060A0001", "2020-01-01", "versione", {}
+    )
+    assert committed
+    with ZipFile(files["Codici"]["M"]) as archive:
+        member = [n for n in archive.namelist() if "060A0001" in n and "2020-01-01" in n][0]
+        drifted, _ = body_to_markdown(
+            parse_akn_xml(archive.read(member).decode()),
+            RefContext({}, "atti/060A0001.md"),
+            historical=True,
+        )
+    review = RenditionReview(
+        previous_wording_sha256=wording_sha256(committed),
+        wording_sha256=wording_sha256("---\n---\n" + drifted),
+        expires=date(2027, 3, 13),
+        reason="Re-export regredito su piu collezioni.",
+        mode="pin",
+    )
+    monkeypatch.setitem(REVIEWED_RENDITIONS, key, review)
+
+    pinned = sync.sync_history(tmp_path, CUTOFF, archives=files)
+    assert pinned["verified_rendition_reconciliations"][key]["body_sha256"] == old_record[1]
+    with sqlite3.connect(tmp_path / "history.sqlite") as db:
+        rows = db.execute(
+            "SELECT archive, body_sha256 FROM versions "
+            "WHERE code='060A0001' AND day='2020-01-01' AND event='versione' "
+            "AND archive LIKE '%-M'"
+        ).fetchall()
+    assert len(rows) == 2
+    assert all(body == old_record[1] for _, body in rows)
+
+    # Re-indexing only Leggi-M restores the unpinned regressed text in Leggi-M while
+    # Codici-M stays pinned. Overlap resolution must select the pinned verified row.
+    rewrite(
+        files["Leggi"]["M"],
+        lambda name, xml: xml + b"\n" if "060A0001" in name and "2020-01-01" in name else xml,
+    )
+    split = sync.sync_history(tmp_path, CUTOFF, archives=files)
+    assert split["added"] == 0 and split["head"] != first["head"]
+    (decision,) = split["overlap_reconciliations"]["060A0001"]["2020-01-01"]
+    assert decision["class"] == "testo_fissato"
+    assert decision["selected"] == "Codici"
+    assert decision["expires"] == "2027-03-13"
+
+    # An expired pin or an unreviewed divergent text stays fail-closed.
+    monkeypatch.setitem(
+        REVIEWED_RENDITIONS,
+        key,
+        RenditionReview(
+            previous_wording_sha256=review.previous_wording_sha256,
+            wording_sha256=review.wording_sha256,
+            expires=date.min,
+            reason=review.reason,
+            mode="pin",
+        ),
+    )
+    with pytest.raises(QualityGateError, match="Conflicting collections"):
+        sync.sync_history(tmp_path, CUTOFF, archives=files)
+
+    monkeypatch.setitem(REVIEWED_RENDITIONS, key, review)
+    rewrite(
+        files["Leggi"]["M"],
+        lambda name, xml: xml.replace(b"Ultimo testo revocato", b"Testo non revisionato")
+        if "060A0001" in name and "2020-01-01" in name
+        else xml,
+    )
+    with pytest.raises(QualityGateError, match="Conflicting collections"):
+        sync.sync_history(tmp_path, CUTOFF, archives=files)
+
+
 def test_wording_identical_reexport_reconciles_without_rewriting_history(tmp_path):
     """Normattiva may reflow preamble paragraphs when regenerating an act's ZIP."""
     archives(tmp_path)
