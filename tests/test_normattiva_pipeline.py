@@ -1542,6 +1542,40 @@ def test_quality_gate_tolerates_external_growth_only_with_internal_growth() -> N
         validate_report(report(1050, 5010), previous)
 
 
+def test_external_growth_exception_matches_exact_value_and_expires(tmp_path: Path) -> None:
+    def report(external: int, internal: int) -> ConversionReport:
+        return ConversionReport(
+            xml_received=1, converted=1, urns=1, editorial_codes=1,
+            external_links=external, internal_links=internal,
+        )
+
+    previous = {"counts": {"external_links": 228352, "internal_links": 922150}}
+    exceptions = tmp_path / "exceptions.json"
+    exceptions.write_text(json.dumps([{
+        "metric": "external_links",
+        "collection": "*",
+        "expected_value": 228367,
+        "reason": "audited upstream authorialNote removals offsetting new-act internal link growth",
+        "expires": "2999-01-01",
+    }]))
+    validate_report(report(228367, 922151), previous, exceptions_path=exceptions)
+    with pytest.raises(QualityGateError, match="external_links increased from 228352 to 228368"):
+        validate_report(report(228368, 922151), previous, exceptions_path=exceptions)
+    with pytest.raises(QualityGateError, match="external_links increased from 228352 to 228367"):
+        validate_report(report(228367, 922151), previous)
+
+    expired = tmp_path / "expired.json"
+    expired.write_text(json.dumps([{
+        "metric": "external_links",
+        "collection": "*",
+        "expected_value": 228367,
+        "reason": "expired exception",
+        "expires": "2000-01-01",
+    }]))
+    with pytest.raises(QualityGateError, match="external_links increased from 228352 to 228367"):
+        validate_report(report(228367, 922151), previous, exceptions_path=expired)
+
+
 def test_date_number_alias_resolves_friendly_ref_forms(tmp_path: Path) -> None:
     canonical = "urn:nir:stato:regio.decreto:1942-03-16;262"
     urn_index = {canonical: "atti/042U0262.md"}
