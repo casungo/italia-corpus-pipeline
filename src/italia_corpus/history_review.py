@@ -284,6 +284,34 @@ REVIEWED_RENDITIONS: dict[str, RenditionReview] = {
         "preambolo. Si conserva il testo verificato.",
         mode="pin",
     ),
+    # Audited 24 December 2026 entry-day versions initially committed from M
+    # before Normattiva refreshed V to match the direct export.
+    "005G0104/2026-12-24/versione": RenditionReview(
+        "5a89a568b6b8c97a52377f9af6110e89995a23c8d04be1298514be72650f8345",
+        "7612893892d9c74f03991ae147b0d2c7b71d533d661e2171ab340d6fca3dc14d",
+        _ARCHIVE_REVIEW_EXPIRY,
+        "Aggiornamento di V del 24 dicembre 2026 (coincidente con l'export diretto): "
+        "corretta la punteggiatura finale (';' invece di '.') prima della lettera f-ter.1 "
+        "rispetto al testo di M.",
+        mode="adopt",
+    ),
+    "004G0131/2026-12-24/versione": RenditionReview(
+        "5ec22516a25969861d09746e95ca96840c2e54a885a42b967361a438e6a55ebf",
+        "14b15d0e783b41d10877a68c00737188f2229f201f251962f2fa8850e4636ab2",
+        _ARCHIVE_REVIEW_EXPIRY,
+        "Aggiornamento di V del 24 dicembre 2026 (coincidente con l'export diretto): "
+        "il comma 6-sexies dell'art. 14 e' strutturato come <paragraph> distinto invece "
+        "che in coda al comma 6-quinquies come in M.",
+        mode="adopt",
+    ),
+    "17G00222/2026-12-24/versione": RenditionReview(
+        "1405d613f9759c28c6049cbc7b4c15fc489407b760ea2882880000986ffc5879",
+        "a9066ff683d9a17c2efecdfd084d178237fdcd16dbc6a63858795ba4fae3ed22",
+        _ARCHIVE_REVIEW_EXPIRY,
+        "Aggiornamento di V del 24 dicembre 2026 (coincidente con l'export diretto): "
+        "richiamo di nota editoriale '(113)' invece di '((113))' rispetto al testo di M.",
+        mode="adopt",
+    ),
 }
 
 # M, V, and the direct export on both requested dates. The XML of 20G00067

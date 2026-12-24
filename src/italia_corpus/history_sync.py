@@ -391,20 +391,30 @@ def _resolve_overlap(
             if renditions[x] == renditions[y]:
                 reason = "resa"
         if a != b and reason is None and left[2] == right[2]:
-            pinned = REVIEWED_RENDITIONS.get(f"{left[1]}/{resolved_day}/{left[2]}")
-            if pinned is not None and pinned.mode == "pin" and pinned.expires >= today:
+            reviewed_rendition = REVIEWED_RENDITIONS.get(f"{left[1]}/{resolved_day}/{left[2]}")
+            if (
+                reviewed_rendition is not None
+                and reviewed_rendition.mode in {"pin", "adopt"}
+                and reviewed_rendition.expires >= today
+            ):
                 x_wording = wording_sha256("---\n---\n" + bodies[x])
                 y_wording = wording_sha256("---\n---\n" + bodies[y])
                 if (
-                    x_wording == pinned.previous_wording_sha256
-                    and y_wording == pinned.wording_sha256
+                    x_wording == reviewed_rendition.previous_wording_sha256
+                    and y_wording == reviewed_rendition.wording_sha256
                 ):
-                    selection, reason, pinned_review = x, "testo_fissato", pinned
+                    if reviewed_rendition.mode == "pin":
+                        selection, reason, pinned_review = x, "testo_fissato", reviewed_rendition
+                    else:
+                        selection, reason, pinned_review = y, "resa_adottata", reviewed_rendition
                 elif (
-                    y_wording == pinned.previous_wording_sha256
-                    and x_wording == pinned.wording_sha256
+                    y_wording == reviewed_rendition.previous_wording_sha256
+                    and x_wording == reviewed_rendition.wording_sha256
                 ):
-                    selection, reason, pinned_review = y, "testo_fissato", pinned
+                    if reviewed_rendition.mode == "pin":
+                        selection, reason, pinned_review = y, "testo_fissato", reviewed_rendition
+                    else:
+                        selection, reason, pinned_review = x, "resa_adottata", reviewed_rendition
         if a != b and reason is None:
             for winner, loser in ((x, y), (y, x)):
                 pin = overlap_digest((identity, day, sources[winner], sources[loser]))

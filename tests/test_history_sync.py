@@ -1980,6 +1980,96 @@ def test_pinned_review_keeps_overlapping_collections_consistent(tmp_path, monkey
         sync.sync_history(tmp_path, CUTOFF, archives=files)
 
 
+def test_adopted_review_reconciles_overlapping_collections(tmp_path, monkeypatch):
+    """An audited adopt review reconciles a refreshed collection against an unrefreshed one."""
+    archives(tmp_path)
+    files = inputs(tmp_path)
+    other_key = sync._key("Leggi")
+    files["Leggi"] = {}
+    for kind, src in files["Codici"].items():
+        dst = tmp_path / f"{other_key}-{kind}.zip"
+        dst.write_bytes(src.read_bytes())
+        files["Leggi"][kind] = dst
+
+    first = sync.sync_history(tmp_path, CUTOFF, archives=files)
+    key = "060A0001/2020-01-01/versione"
+    old_record = json.loads((tmp_path / "state.json").read_text())["events"][key]
+
+    # Only Leggi refreshes to the corrected rendition; Codici keeps the earlier text.
+    for kind in ("M", "V"):
+        rewrite(
+            files["Leggi"][kind],
+            lambda name, xml: xml.replace(b"Ultimo testo", b"Ultimo testo corretto")
+            if "060A0001" in name and "2020-01-01" in name
+            else xml,
+        )
+
+    from italia_corpus.akn import body_to_markdown, parse_akn_xml
+    from italia_corpus.history_review import REVIEWED_RENDITIONS, RenditionReview, wording_sha256
+    from italia_corpus.history_sync import _committed_markdown
+    from italia_corpus.refs import RefContext
+
+    parent = git(tmp_path, "rev-parse", "--verify", "--quiet", sync.REF)
+    committed = _committed_markdown(
+        str(tmp_path / "history.git"), parent, "060A0001", "2020-01-01", "versione", {}
+    )
+    assert committed
+    with ZipFile(files["Leggi"]["M"]) as archive:
+        member = [n for n in archive.namelist() if "060A0001" in n and "2020-01-01" in n][0]
+        adopted_body, _ = body_to_markdown(
+            parse_akn_xml(archive.read(member).decode()),
+            RefContext({}, "atti/060A0001.md"),
+            historical=True,
+        )
+    review = RenditionReview(
+        previous_wording_sha256=wording_sha256(committed),
+        wording_sha256=wording_sha256("---\n---\n" + adopted_body),
+        expires=date(2027, 3, 13),
+        reason="Aggiornamento di V confermato dall'export diretto.",
+        mode="adopt",
+    )
+    monkeypatch.setitem(REVIEWED_RENDITIONS, key, review)
+
+    adopted = sync.sync_history(tmp_path, CUTOFF, archives=files)
+    # The undrifted 2020-02-01 rendition becomes a distinct version event.
+    assert adopted["added"] == 1 and adopted["head"] != first["head"]
+    (decision,) = adopted["overlap_reconciliations"]["060A0001"]["2020-01-01"]
+    assert decision["class"] == "resa_adottata"
+    assert decision["selected"] == "Leggi"
+    assert decision["expires"] == "2027-03-13"
+    assert adopted["verified_rendition_reconciliations"][key]["previous_body_sha256"] == old_record[1]
+    assert adopted["verified_rendition_reconciliations"][key]["body_sha256"] != old_record[1]
+
+    # A steady re-run keeps reconciling the split without adding commits.
+    steady = sync.sync_history(tmp_path, CUTOFF, archives=files)
+    assert steady["added"] == 0 and steady["head"] == adopted["head"]
+
+    # An expired adopt review or an unreviewed divergent text stays fail-closed.
+    monkeypatch.setitem(
+        REVIEWED_RENDITIONS,
+        key,
+        RenditionReview(
+            previous_wording_sha256=review.previous_wording_sha256,
+            wording_sha256=review.wording_sha256,
+            expires=date.min,
+            reason=review.reason,
+            mode="adopt",
+        ),
+    )
+    with pytest.raises(QualityGateError, match="Conflicting collections"):
+        sync.sync_history(tmp_path, CUTOFF, archives=files)
+
+    monkeypatch.setitem(REVIEWED_RENDITIONS, key, review)
+    rewrite(
+        files["Leggi"]["M"],
+        lambda name, xml: xml.replace(b"Ultimo testo corretto", b"Testo non revisionato")
+        if "060A0001" in name and "2020-01-01" in name
+        else xml,
+    )
+    with pytest.raises(QualityGateError, match="Conflicting collections"):
+        sync.sync_history(tmp_path, CUTOFF, archives=files)
+
+
 def test_wording_identical_reexport_reconciles_without_rewriting_history(tmp_path):
     """Normattiva may reflow preamble paragraphs when regenerating an act's ZIP."""
     archives(tmp_path)
