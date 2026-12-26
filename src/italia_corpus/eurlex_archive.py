@@ -55,7 +55,7 @@ SPARQL_CHUNK_DIRECTIVE_YEARS = 25
 SPARQL_RECENT_CUTOFF_YEAR = 2005
 COMMIT_BATCH_SIZE = 100
 DISK_USAGE_CHECK_INTERVAL = 25
-PARSER_VERSION = 2
+PARSER_VERSION = 3
 
 ET.register_namespace("", AKN_NS)
 ET.register_namespace("eli", ELI_NS)
@@ -68,7 +68,7 @@ _LEGACY_ARTICLE_RE = re.compile(
 _ARTICLE_HEADING_RE = re.compile(r"Articolo\s+\S+", re.IGNORECASE)
 _ART_ID_RE = re.compile(r"^art_([0-9]+[a-z0-9_-]*)$", re.IGNORECASE)
 _RCT_ID_RE = re.compile(r"^rct_([0-9]+[a-z0-9_-]*)$", re.IGNORECASE)
-_ANX_ID_RE = re.compile(r"^anx_([a-z0-9_-]+)$", re.IGNORECASE)
+_ANX_ID_RE = re.compile(r"^anx(?:_([a-z0-9_-]+))?$", re.IGNORECASE)
 _CONSOLIDATION_MARKER_RE = re.compile(r"[▼►]\s*[A-Z]\d+\s*|[◄▼►]")
 _IGNORED_TAGS = frozenset({"script", "style", "head"})
 _ART_BLOCK_TAGS = frozenset({"p", "br", "li", "tr", "div"})
@@ -155,16 +155,10 @@ class _EliXhtmlParser(HTMLParser):
                     self._block_id = match.group(1)
                     self._block_parts = []
                     return
-                if match := _ANX_ID_RE.match(stripped_id):
-                    self._block_kind = "anx"
-                    self._block_depth = 1
-                    self._block_id = match.group(1)
-                    self._block_parts = []
-                    return
-            elif "eli-container" in classes and (match := _ANX_ID_RE.match(stripped_id)):
+            if match := _ANX_ID_RE.match(stripped_id):
                 self._block_kind = "anx"
                 self._block_depth = 1
-                self._block_id = match.group(1)
+                self._block_id = match.group(1) or "unico"
                 self._block_parts = []
                 return
             if self._in_body and self._collect_body:
@@ -783,6 +777,19 @@ class EurlexClient:
                 else self.fetch_xhtml(celex, pacer=pacer)
             )
         articles, recitals, annexes = parse_eurlex_document(raw.decode("utf-8", errors="replace"))
+        if source_format == "V" and not recitals and target_celex != celex:
+            try:
+                base_raw = (
+                    self.fetch_xhtml(celex)
+                    if pacer is None
+                    else self.fetch_xhtml(celex, pacer=pacer)
+                )
+                _, base_recitals, _ = parse_eurlex_document(
+                    base_raw.decode("utf-8", errors="replace")
+                )
+                recitals = base_recitals
+            except (NonTextualEurlexAct, requests.RequestException, ValueError):
+                pass
         urn = f"urn:eurlex:celex:{celex}"
         acquired_at = datetime.now(timezone.utc).isoformat()
         metadata = {

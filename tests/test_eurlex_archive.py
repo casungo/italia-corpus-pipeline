@@ -76,6 +76,13 @@ def test_acquire_act_prefers_consolidated_falls_back_to_base_and_renders_valid_a
         requested.append(celex)
         if celex == "02016R0679-20240101":
             return ELI_XHTML.encode("utf-8")
+        if celex == "32016R0679":
+            return (
+                '<html xmlns="http://www.w3.org/1999/xhtml"><body>'
+                '<div class="eli-subdivision" id="rct_1"><p>(1) Considerando del GDPR.</p></div>'
+                '<div class="eli-subdivision" id="art_1"><p>Base.</p></div>'
+                "</body></html>"
+            ).encode("utf-8")
         if celex == "02024R0001-20240601":
             raise el.NonTextualEurlexAct("missing consolidated")
         if celex == "32024R0001":
@@ -97,6 +104,7 @@ def test_acquire_act_prefers_consolidated_falls_back_to_base_and_renders_valid_a
     assert rec["source_format"] == "V"
     assert rec["target_celex"] == "02016R0679-20240101"
     assert rec["articles"] == 2
+    assert rec["recitals"] == 1
     xml_path = tmp_path / rec["path"]
     assert hashlib.sha256(xml_path.read_bytes()).hexdigest() == rec["xml_sha256"]
     fm, markdown, stats = akn_xml_to_markdown(xml_path.read_text(encoding="utf-8"), {}, rec["path"], "V")
@@ -125,7 +133,7 @@ def test_acquire_act_prefers_consolidated_falls_back_to_base_and_renders_valid_a
     assert rec2["consolidated_date"] is None
     fm2 = extract_frontmatter(parse_akn_xml((tmp_path / rec2["path"]).read_text(encoding="utf-8")), "O")
     assert fm2.fonte_versione == "originale"
-    assert requested == ["02016R0679-20240101", "02024R0001-20240601", "32024R0001"]
+    assert requested == ["02016R0679-20240101", "32016R0679", "02024R0001-20240601", "32024R0001"]
 
 
 def test_archive_resumes_handles_non_textual_verifies_and_refreshes_consolidations(
@@ -197,7 +205,7 @@ def test_archive_resumes_handles_non_textual_verifies_and_refreshes_consolidatio
     }
     third = el.archive(tmp_path, since_year=year, until_year=year, doc_types=("R",))
     assert third["downloaded_this_run"] == 1
-    assert fetches[-1] == new_cons
+    assert fetches[-2:] == [new_cons, f"3{year}R0001"]
 
     # Corrupt XML on disk is detected and repaired by --verify.
     xml_file = tmp_path / "xml" / "R" / str(year) / f"3{year}R0001.xml"
@@ -848,9 +856,13 @@ def test_parse_eurlex_document_captures_recitals_annexes_strips_markers_and_lega
       <p class="oj-ti-art">Articolo 1</p>
       <div id="001.001"><p>►M2 1. Oggetto del regolamento. ◄</p></div>
     </div>
-    <div class="eli-subdivision" id="anx_I">
-      <p class="oj-doc-ti">ALLEGATO I</p>
+    <div id="anx_I">
+      <p class="title-annex-1">ALLEGATO I</p>
       <p>▼B Elenco dei sistemi ad alto rischio.</p>
+    </div>
+    <div id="anx">
+      <p class="title-annex-1">ALLEGATO UNICO</p>
+      <p>Appendice finale.</p>
     </div>
   </div>
 </body>
@@ -860,10 +872,12 @@ def test_parse_eurlex_document_captures_recitals_annexes_strips_markers_and_lega
     assert "Primo considerando aggiornato" in recitals[0]
     assert all(ch not in recitals[0] for ch in ("▼", "►", "◄", "C2", "M1"))
     assert articles == [("1", "1. Oggetto del regolamento.")]
-    assert len(annexes) == 1
+    assert len(annexes) == 2
     assert annexes[0][0] == "I"
     assert "Elenco dei sistemi ad alto rischio." in annexes[0][1]
     assert "▼" not in annexes[0][1]
+    assert annexes[1][0] == "unico"
+    assert "Appendice finale." in annexes[1][1]
 
     meta = {
         "celex": "32024R1689", "urn": "urn:eurlex:celex:32024R1689",
