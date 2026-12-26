@@ -391,7 +391,9 @@ _NUM_TAG = f"{{{AKN_NS}}}num"
 _HEADING_TAG = f"{{{AKN_NS}}}heading"
 
 
-def _render_inline(el: ET.Element, ctx: RefContext, stats: RenderStats) -> str:
+def _render_inline(
+    el: ET.Element, ctx: RefContext, stats: RenderStats, *, normalize_ordinals: bool = True,
+) -> str:
     tag = _LOCAL_CACHE.get(el.tag)
     if tag is None:
         tag = _local(el.tag)
@@ -400,7 +402,9 @@ def _render_inline(el: ET.Element, ctx: RefContext, stats: RenderStats) -> str:
     if tag == "ref":
         href = el.get("href") or ""
         label = _text(el) or href
-        rendered, kind = resolve_ref(href, label, ctx, with_kind=True)
+        rendered, kind = resolve_ref(
+            href, label, ctx, with_kind=True, normalize_ordinals=normalize_ordinals,
+        )
         if kind == "internal":
             stats.internal_links += 1
         elif kind == "external":
@@ -413,7 +417,7 @@ def _render_inline(el: ET.Element, ctx: RefContext, stats: RenderStats) -> str:
     else:
         parts = [el.text or ""]
         for child in el:
-            parts.append(_render_inline(child, ctx, stats))
+            parts.append(_render_inline(child, ctx, stats, normalize_ordinals=normalize_ordinals))
             if child.tail:
                 parts.append(child.tail)
         value = "".join(parts)
@@ -422,11 +426,22 @@ def _render_inline(el: ET.Element, ctx: RefContext, stats: RenderStats) -> str:
     return value
 
 
-def _render_table(el: ET.Element, lines: list[str], ctx: RefContext, stats: RenderStats) -> None:
+def _render_table(
+    el: ET.Element,
+    lines: list[str],
+    ctx: RefContext,
+    stats: RenderStats,
+    *,
+    normalize_ordinals: bool = True,
+) -> None:
     rows = []
     for row in el.iter():
         if _local(row.tag) == "tr":
-            rows.append([_render_inline(c, ctx, stats) for c in row if _local(c.tag) in {"th", "td"}])
+            rows.append([
+                _render_inline(c, ctx, stats, normalize_ordinals=normalize_ordinals)
+                for c in row
+                if _local(c.tag) in {"th", "td"}
+            ])
     if not rows:
         return
     width = max(map(len, rows))
@@ -448,7 +463,7 @@ def _render_block(el: ET.Element, lines: list[str], ctx: RefContext, stats: Rend
     if tag in _IGNORED:
         return
     if tag == "p":
-        text = _render_inline(el, ctx, stats).strip()
+        text = _render_inline(el, ctx, stats, normalize_ordinals=used_anchors is not None).strip()
         if text:
             if used_anchors is not None:
                 if "\xa0" in text:
@@ -496,7 +511,7 @@ def _render_block(el: ET.Element, lines: list[str], ctx: RefContext, stats: Rend
                 )
         return
     if tag == "table":
-        _render_table(el, lines, ctx, stats)
+        _render_table(el, lines, ctx, stats, normalize_ordinals=used_anchors is not None)
         return
     if tag in _NUMBERED_CONTAINERS and used_anchors is not None:
         num = _text(el.find(_NUM_TAG))
@@ -586,7 +601,7 @@ def _render_block(el: ET.Element, lines: list[str], ctx: RefContext, stats: Rend
                 {"anchor": anchor, "valid_from": None, "valid_to": None}
             )
     if tag in _INLINE:
-        text = _render_inline(el, ctx, stats)
+        text = _render_inline(el, ctx, stats, normalize_ordinals=used_anchors is not None)
         if text:
             lines.extend([text, ""])
         return

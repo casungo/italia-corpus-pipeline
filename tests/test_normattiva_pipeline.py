@@ -3272,17 +3272,25 @@ def test_akn_rendering_preserves_nums_subanchors_dedup_preface_date_and_eu_refs(
     assert '<a id="art-1" data-akn-name="article"></a>' in body
     assert '<a id="art-1-2" data-akn-name="article"></a>' in body
 
-    # Historical rendering keeps legacy format without paragraph/point <num> prefixes,
-    # and law_history.same_wording bridges rendered vs historical wording strictly.
+    # Historical rendering keeps legacy format without paragraph/point <num> prefixes
+    # and preserves legacy ordinal fragments so anchors and refs stay digest-stable.
     hist_body, _ = body_to_markdown(root, RefContext(urn_index, "atti/23G00044.md"), historical=True)
     assert "data-akn-num" not in hist_body
     assert "art-1-com1" not in hist_body
+    assert "[art. 62-bis](23G00044.md#art-62bis)" in hist_body
+    assert "#art-62-bis" not in hist_body
     from italia_corpus.law_history import same_wording
     assert same_wording("---\nurn: x\n---\n\n" + hist_body, "---\nurn: x\n---\n\n" + body)
 
     # Ref helpers directly.
     assert normalize_fragment("art-62bis") == "art-62-bis"
     assert normalize_fragment("com2ter") == "com2-ter"
+    assert resolve_ref(
+        "urn:nir:stato:decreto.legislativo:2023-03-31;36#art_62bis-com2",
+        "art. 62-bis",
+        RefContext(urn_index, "atti/23G00044.md"),
+        normalize_ordinals=False,
+    ) == "[art. 62-bis](23G00044.md#art-62bis-com2)"
     assert urn_nir_eu_to_celex("urn:nir:eu:regolamento:2016;679") == "32016R0679"
     assert urn_nir_eu_to_celex("urn:nir:eu:direttiva:2014;24") == "32014L0024"
     link, kind = resolve_ref(

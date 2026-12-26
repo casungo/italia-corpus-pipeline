@@ -133,18 +133,33 @@ def _normattiva_url(urn: str, fragment: str) -> str:
 
 @overload
 def resolve_ref(
-    href: str, label: str, ctx: RefContext, *, with_kind: Literal[True]
+    href: str,
+    label: str,
+    ctx: RefContext,
+    *,
+    with_kind: Literal[True],
+    normalize_ordinals: bool = True,
 ) -> tuple[str, str]: ...
 
 
 @overload
 def resolve_ref(
-    href: str, label: str, ctx: RefContext, *, with_kind: Literal[False] = False
+    href: str,
+    label: str,
+    ctx: RefContext,
+    *,
+    with_kind: Literal[False] = False,
+    normalize_ordinals: bool = True,
 ) -> str: ...
 
 
 def resolve_ref(
-    href: str, label: str, ctx: RefContext, *, with_kind: bool = False
+    href: str,
+    label: str,
+    ctx: RefContext,
+    *,
+    with_kind: bool = False,
+    normalize_ordinals: bool = True,
 ) -> str | tuple[str, str]:
     """Convert a <ref> href to a markdown link."""
     if not href:
@@ -161,7 +176,11 @@ def resolve_ref(
     if target:
         link = _relative_link(ctx.source_repo_path, target)
         if fragment:
-            stable_fragment = normalize_fragment(fragment)
+            stable_fragment = (
+                normalize_fragment(fragment)
+                if normalize_ordinals
+                else _FRAGMENT_CLEAN.sub("-", fragment.lower()).strip("-")
+            )
             link = f"{link}#{stable_fragment}"
         rendered = f"[{label}]({link})"
         return (rendered, "internal") if with_kind else rendered
