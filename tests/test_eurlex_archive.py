@@ -889,3 +889,46 @@ def test_parse_eurlex_document_captures_recitals_annexes_strips_markers_and_lega
         "</body></html>"
     )
     assert [num for num, _ in el.parse_eurlex_html(legacy_abbr)] == ["1", "unico"]
+
+
+def test_archive_reacquires_complete_acts_when_parser_version_is_older(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    year = datetime.now(timezone.utc).year
+    entry = _make_entry("R", year, 1)
+    fetches: list[str] = []
+
+    monkeypatch.setattr(el.EurlexClient, "discover_year", lambda self, dt, y: [entry])
+    monkeypatch.setattr(
+        el.EurlexClient,
+        "fetch_xhtml",
+        lambda self, celex: (fetches.append(celex), ELI_XHTML.encode("utf-8"))[1],
+    )
+    monkeypatch.setattr(el.shutil, "disk_usage", lambda _: SimpleNamespace(free=50 * 1024 ** 3))
+
+    first = el.archive(tmp_path, since_year=year, until_year=year, doc_types=("R",))
+    assert first["downloaded_this_run"] == 1
+    assert fetches == [entry["celex"]]
+
+    # Simulate an act archived with parser v1 (missing parser_version) while keeping status='complete'.
+    with sqlite3.connect(tmp_path / "archive.sqlite") as db:
+        raw_rec = db.execute("SELECT record FROM acts WHERE celex=?", (entry["celex"],)).fetchone()[0]
+        legacy_rec = json.loads(raw_rec)
+        legacy_rec.pop("parser_version", None)
+        db.execute("UPDATE acts SET record=? WHERE celex=?", (json.dumps(legacy_rec), entry["celex"]))
+        db.execute("UPDATE windows SET status='queued'")
+        db.commit()
+
+    upgraded = el.archive(tmp_path, since_year=year, until_year=year, doc_types=("R",))
+    assert upgraded["downloaded_this_run"] == 1
+    assert fetches == [entry["celex"], entry["celex"]]
+    with sqlite3.connect(tmp_path / "archive.sqlite") as db:
+        rec = json.loads(
+            db.execute("SELECT record FROM acts WHERE celex=?", (entry["celex"],)).fetchone()[0]
+        )
+        assert rec["parser_version"] == el.PARSER_VERSION
+
+    # Subsequent run with parser_version == PARSER_VERSION skips cleanly.
+    steady = el.archive(tmp_path, since_year=year, until_year=year, doc_types=("R",))
+    assert steady["downloaded_this_run"] == 0
+    assert len(fetches) == 2

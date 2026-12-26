@@ -1211,7 +1211,11 @@ def archive(
                                         rec = json.loads(existing["record"]) if existing["record"] else {}
                                         rel = rec.get("path")
                                         size = rec.get("xml_bytes")
-                                        if rel and matches_archive_size(destination / rel, size):
+                                        if (
+                                            rel
+                                            and matches_archive_size(destination / rel, size)
+                                            and int(rec.get("parser_version") or 1) >= PARSER_VERSION
+                                        ):
                                             continue
                                 pending_entries.append(entry)
 
