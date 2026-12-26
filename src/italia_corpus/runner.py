@@ -361,7 +361,9 @@ def _read_hf_publication(path: Path, repo_id: str) -> HfPublication:
                     raise ValueError("Invalid Git commit")
             return publication
     except (OSError, TypeError, ValueError) as exc:
-        logger.warning("Cannot read Hugging Face publication state (%s)", type(exc).__name__)
+        logger.warning(
+            "Cannot read Normattiva Hugging Face publication state (%s)", type(exc).__name__
+        )
     return HfPublication(repo_id)
 
 
@@ -488,7 +490,7 @@ def _attempt_hf_publication(
         if alert:
             publication.alerted_commit = commit
         write_runner_state(path, asdict(publication))
-        logger.warning("Hugging Face publication failed (%s)", type(exc).__name__)
+        logger.warning("Normattiva Hugging Face publication failed (%s)", type(exc).__name__)
         if alert:
             send_alert(
                 "hf_publish_failed", "warning", "Italia Corpus · Normattiva Hugging Face publication failed",
@@ -543,7 +545,7 @@ def _publish_snapshot_to_hf(
             path, publication, snapshot.parent, snapshot, deadline_monotonic=deadline_monotonic
         )
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
-        logger.warning("Hugging Face publication failed (%s)", type(exc).__name__)
+        logger.warning("Normattiva Hugging Face publication failed (%s)", type(exc).__name__)
 
 
 def _retry_hf_publication(
@@ -568,7 +570,9 @@ def _retry_hf_publication(
                     path, publication, work_root, deadline_monotonic=deadline_monotonic
                 )
         except (OSError, ValueError) as exc:
-            logger.warning("Cannot update Hugging Face publication state (%s)", type(exc).__name__)
+            logger.warning(
+                "Cannot update Normattiva Hugging Face publication state (%s)", type(exc).__name__
+            )
 
 
 def _snapshot_attempt(
@@ -596,7 +600,7 @@ def _snapshot_attempt(
             write_failures(state, count)
             details["consecutive_failures"] = count
         except (OSError, ValueError) as state_error:
-            logger.warning("Cannot update runner state %s: %s", state, state_error)
+            logger.warning("Cannot update Normattiva runner state %s: %s", state, state_error)
         if isinstance(exc, QualityGateError):
             send_alert("snapshot_gate_failed", "error", "Italia Corpus · Normattiva quality gate failed",
                        str(exc), details=details)
@@ -608,7 +612,7 @@ def _snapshot_attempt(
         try:
             write_failures(state, 0)
         except OSError as exc:
-            logger.warning("Cannot reset runner state %s: %s", state, exc)
+            logger.warning("Cannot reset Normattiva runner state %s: %s", state, exc)
     finally:
         _touch_heartbeat(heartbeat)
 
@@ -618,7 +622,7 @@ def _upstream_fresh(download_cache: Path) -> bool:
     try:
         return upstream_collections_are_cached(download_cache)
     except Exception as exc:
-        logger.warning("Upstream check failed (%s); running a full snapshot.", exc)
+        logger.warning("Normattiva upstream check failed (%s); running a full snapshot.", exc)
         return False
 
 
@@ -660,7 +664,7 @@ def run_normattiva_loop(root_path: str, download_cache: Path) -> None:
     Path(root_path).mkdir(parents=True, exist_ok=True)
     download_cache.mkdir(parents=True, exist_ok=True)
     had_prior_failures = _has_prior_failures(heartbeat)
-    _clear_stale_failures(state)
+    _clear_stale_failures(state, source="Normattiva")
 
     def wait(seconds: int) -> None:
         deadline = time.monotonic() + seconds
@@ -674,7 +678,7 @@ def run_normattiva_loop(root_path: str, download_cache: Path) -> None:
     def wait_for_next_check() -> None:
         delay = _seconds_until(run_at, days=days) if run_at else check_interval
         logger.info(
-            "Next check at %s",
+            "Next Normattiva check at %s",
             time.strftime("%Y-%m-%d %H:%M:%S %Z", time.localtime(time.time() + delay)),
         )
         wait(delay)
@@ -683,7 +687,7 @@ def run_normattiva_loop(root_path: str, download_cache: Path) -> None:
     if run_at:
         if had_prior_failures and _in_run_window(run_at, stop_at, days):
             logger.info(
-                "Retrying immediately after prior failure inside active %s-%s window.",
+                "Retrying Normattiva snapshot immediately after prior failure inside active %s-%s window.",
                 run_at,
                 stop_at,
             )
@@ -725,14 +729,18 @@ def run_normattiva_loop(root_path: str, download_cache: Path) -> None:
             wait_for_next_check()
             continue
         except Exception as exc:
-            logger.error("Snapshot failed: %s", exc)
+            logger.error("Normattiva snapshot failed: %s", exc)
             if (run_at and not history) or (
                 deadline is not None and time.monotonic() + retry_delay >= deadline
             ):
-                logger.warning("Retrying at the next scheduled check with the persisted cache.")
+                logger.warning(
+                    "Retrying Normattiva snapshot at the next scheduled check with the persisted cache."
+                )
                 wait_for_next_check()
             else:
-                logger.warning("Retrying in %ds with the persisted cache.", retry_delay)
+                logger.warning(
+                    "Retrying Normattiva snapshot in %ds with the persisted cache.", retry_delay
+                )
                 wait(retry_delay)
             continue
         last_full_run.parent.mkdir(parents=True, exist_ok=True)
@@ -784,16 +792,17 @@ def _has_prior_failures(heartbeat: Path) -> bool:
         return True
 
 
-def _clear_stale_failures(state: Path) -> int:
+def _clear_stale_failures(state: Path, *, source: str = "Normattiva") -> int:
     try:
         cleared = reset_stale_failures(state)
     except (OSError, ValueError) as exc:
-        logger.warning("Cannot inspect runner state %s: %s", state, exc)
+        logger.warning("Cannot inspect %s runner state %s: %s", source, state, exc)
         return 0
     if cleared:
         logger.info(
-            "Cleared %d stale consecutive failure(s) from previous container instance.",
+            "Cleared %d stale %s consecutive failure(s) from previous container instance.",
             cleared,
+            source,
         )
     return cleared
 
@@ -887,7 +896,19 @@ def _archive_hf_watermark(archive_dir: Path, config_name: str) -> str | None:
     return digest.hexdigest() if count else None
 
 
-def _read_archive_hf_publication(path: Path, repo_id: str) -> ArchiveHfPublication:
+_ARCHIVE_SOURCE_LABELS = {
+    "gazzetta": "Gazzetta",
+    "eurlex": "EUR-Lex",
+}
+
+
+def _archive_source_label(config_name: str) -> str:
+    return _ARCHIVE_SOURCE_LABELS.get(config_name, config_name)
+
+
+def _read_archive_hf_publication(
+    path: Path, repo_id: str, *, config_name: str = "archive",
+) -> ArchiveHfPublication:
     try:
         data = load_json(path)
         if data is not None:
@@ -897,7 +918,11 @@ def _read_archive_hf_publication(path: Path, repo_id: str) -> ArchiveHfPublicati
                     raise ValueError("Invalid archive watermark")
             return publication
     except (OSError, TypeError, ValueError) as exc:
-        logger.warning("Cannot read archive Hugging Face state (%s)", type(exc).__name__)
+        logger.warning(
+            "Cannot read %s Hugging Face publication state (%s)",
+            _archive_source_label(config_name),
+            type(exc).__name__,
+        )
     return ArchiveHfPublication(repo_id)
 
 
@@ -980,7 +1005,11 @@ def _attempt_archive_hf_publication(
         if alert:
             publication.alerted_watermark = watermark
         write_runner_state(path, asdict(publication))
-        logger.warning("Archive Hugging Face publication failed (%s)", type(exc).__name__)
+        logger.warning(
+            "%s Hugging Face publication failed (%s)",
+            _archive_source_label(config_name),
+            type(exc).__name__,
+        )
         if alert:
             send_alert(
                 "hf_publish_failed",
@@ -1032,7 +1061,7 @@ def _publish_archive_to_hf(
         if watermark is None:
             return
         path = heartbeat.with_name(".hf-state.json")
-        publication = _read_archive_hf_publication(path, repo_id)
+        publication = _read_archive_hf_publication(path, repo_id, config_name=config_name)
         previous_pending = publication.pending_watermark
         if publication.repo_id != repo_id:
             publication = ArchiveHfPublication(repo_id)
@@ -1051,7 +1080,11 @@ def _publish_archive_to_hf(
             deadline_monotonic=deadline_monotonic,
         )
     except (OSError, sqlite3.Error, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
-        logger.warning("Archive Hugging Face publication failed (%s)", type(exc).__name__)
+        logger.warning(
+            "%s Hugging Face publication failed (%s)",
+            _archive_source_label(config_name),
+            type(exc).__name__,
+        )
 
 
 def _retry_archive_hf_publication(
@@ -1067,7 +1100,7 @@ def _retry_archive_hf_publication(
     if not repo_id:
         return
     path = heartbeat.with_name(".hf-state.json")
-    publication = _read_archive_hf_publication(path, repo_id)
+    publication = _read_archive_hf_publication(path, repo_id, config_name=config_name)
     if publication.repo_id != repo_id:
         return
     try:
@@ -1083,7 +1116,11 @@ def _retry_archive_hf_publication(
                 deadline_monotonic=deadline_monotonic,
             )
     except (OSError, ValueError) as exc:
-        logger.warning("Cannot update archive Hugging Face state (%s)", type(exc).__name__)
+        logger.warning(
+            "Cannot update %s Hugging Face publication state (%s)",
+            _archive_source_label(config_name),
+            type(exc).__name__,
+        )
 
 
 def _normattiva_reference_path() -> Path | None:
@@ -1148,7 +1185,7 @@ def run_gazzetta_archive_loop(
     heartbeat = heartbeat_path()
     state = state_path(heartbeat)
     destination.mkdir(parents=True, exist_ok=True)
-    _clear_stale_failures(state)
+    _clear_stale_failures(state, source="Gazzetta")
 
     def wait(seconds: int) -> None:
         deadline = time.monotonic() + seconds
@@ -1173,14 +1210,14 @@ def run_gazzetta_archive_loop(
             write_failures(state, count)
             return count
         except (OSError, ValueError) as state_error:
-            logger.warning("Cannot update runner state %s: %s", state, state_error)
+            logger.warning("Cannot update Gazzetta runner state %s: %s", state, state_error)
             return 0
 
     def reset_failures() -> None:
         try:
             write_failures(state, 0)
         except OSError as state_error:
-            logger.warning("Cannot reset runner state %s: %s", state, state_error)
+            logger.warning("Cannot reset Gazzetta runner state %s: %s", state, state_error)
 
     if run_at:
         wait_for_next_check()
@@ -1321,7 +1358,7 @@ def run_eurlex_archive_loop(
     heartbeat = heartbeat_path()
     state = state_path(heartbeat)
     destination.mkdir(parents=True, exist_ok=True)
-    _clear_stale_failures(state)
+    _clear_stale_failures(state, source="EUR-Lex")
 
     def wait(seconds: int) -> None:
         deadline = time.monotonic() + seconds
@@ -1346,14 +1383,14 @@ def run_eurlex_archive_loop(
             write_failures(state, count)
             return count
         except (OSError, ValueError) as state_error:
-            logger.warning("Cannot update runner state %s: %s", state, state_error)
+            logger.warning("Cannot update EUR-Lex runner state %s: %s", state, state_error)
             return 0
 
     def reset_failures() -> None:
         try:
             write_failures(state, 0)
         except OSError as state_error:
-            logger.warning("Cannot reset runner state %s: %s", state, state_error)
+            logger.warning("Cannot reset EUR-Lex runner state %s: %s", state, state_error)
 
     if run_at:
         wait_for_next_check()

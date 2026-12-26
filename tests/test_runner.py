@@ -1159,3 +1159,15 @@ def test_run_hf_publish_passes_normattiva_artifacts_when_present(
     runner._run_hf_publish(tmp_path / "stage", "owner/ds", snap)
     assert "--normattiva-artifacts" not in commands[1]
 
+
+def test_normattiva_loop_logs_explicit_source_name(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+) -> None:
+    _configure_git_target(monkeypatch, tmp_path)
+    _interrupt_on_sleep(monkeypatch)
+    monkeypatch.setattr(runner, "run_normattiva_snapshot", lambda root, cache: None)
+    with caplog.at_level("INFO", logger="italia_corpus"):
+        with pytest.raises(KeyboardInterrupt):
+            runner.run_normattiva_loop(str(tmp_path / "work"), tmp_path / "cache")
+    assert "Next Normattiva check at " in caplog.text
+
