@@ -1101,3 +1101,55 @@ def test_verify_rolls_back_if_window_reopen_fails(tmp_path):
         db.commit()
         for table in ("acts", "publications", "windows"):
             assert db.execute(f"SELECT status FROM {table}").fetchone()[0] == "complete"
+
+
+def test_prune_http_cache_and_compact_archive_db(tmp_path):
+    import os
+    import time
+
+    http_dir = tmp_path / "http"
+    http_dir.mkdir()
+    old_file = http_dir / "old.html"
+    new_file = http_dir / "new.html"
+    old_file.write_bytes(b"<html>old</html>")
+    new_file.write_bytes(b"<html>new</html>")
+    stale_ts = time.time() - 48 * 3600
+    os.utime(old_file, (stale_ts, stale_ts))
+
+    pruned = ga.prune_http_cache(tmp_path, min_age_hours=24)
+    assert pruned["removed_files"] == 1
+    assert pruned["reclaimed_bytes"] == len(b"<html>old</html>")
+    assert not old_file.exists() and new_file.exists()
+
+    pruned_all = ga.prune_http_cache(tmp_path, min_age_hours=0)
+    assert pruned_all["removed_files"] == 1
+    assert not new_file.exists()
+
+    # compact_archive_db trims redundant non-PDF resources and vacuums.
+    with closing(ga._database(tmp_path)) as db:
+        bloated_record = {
+            "urn": "urn:gu:sg:2025-01-02;25A00001",
+            "series": "sg",
+            "articles": 3,
+            "resources": [
+                {"url": "https://www.gazzettaufficiale.it/a", "format": "html"},
+                {"url": "https://www.gazzettaufficiale.it/b", "format": "html"},
+                {"url": "https://www.gazzettaufficiale.it/c.pdf", "format": "pdf"},
+            ],
+        }
+        db.execute(
+            "INSERT INTO acts(url,status,record,series,urn,articles) VALUES (?,'complete',?,'sg',?,3)",
+            ("https://www.gazzettaufficiale.it/a", json.dumps(bloated_record), bloated_record["urn"]),
+        )
+        db.commit()
+
+    compacted = ga.compact_archive_db(tmp_path)
+    assert compacted["updated_rows"] == 1
+    assert compacted["bytes_after"] > 0
+    with closing(sqlite3.connect(tmp_path / "archive.sqlite")) as db:
+        saved = json.loads(
+            db.execute("SELECT record FROM acts WHERE url='https://www.gazzettaufficiale.it/a'").fetchone()[0]
+        )
+        assert saved["resources"] == [
+            {"url": "https://www.gazzettaufficiale.it/c.pdf", "format": "pdf"}
+        ]

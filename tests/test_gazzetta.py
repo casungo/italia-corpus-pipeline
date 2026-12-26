@@ -352,3 +352,46 @@ def test_control_bytes_in_gu_tables_do_not_join_numbers_or_change_archived_xml(
     source["xml_sha256"] = hashlib.sha256(broken).hexdigest()
     with pytest.raises(ET.ParseError):
         _build_gazzetta_record(item)
+
+
+def test_parse_gazzetta_header_normative_classification_and_frames_date_fallback(
+    tmp_path, monkeypatch,
+):
+    # Date range with number and truncated tail cleanup.
+    assert gazzetta.parse_gazzetta_header("ORDINANZA 8 - 20 luglio 2020, n. 154") == (
+        "ORDINANZA", "2020-07-20", "154",
+    )
+    assert gazzetta.parse_gazzetta_header("DECRETO 15 marzo 2024, n. 42") == (
+        "DECRETO", "2024-03-15", "42",
+    )
+    act_type, act_date, act_num = gazzetta.parse_gazzetta_header("DECRETO 15 marzo 202")
+    assert act_type == "DECRETO" and act_date == "" and act_num == ""
+
+    assert gazzetta.is_normative_act_type("LEGGE") is True
+    assert gazzetta.is_normative_act_type("DECRETO LEGISLATIVO") is True
+    assert gazzetta.is_normative_act_type("SENTENZA") is True
+    assert gazzetta.is_normative_act_type("COMUNICATO") is False
+    assert gazzetta.is_normative_act_type("AVVISO DI RETTIFICA") is False
+    assert gazzetta.is_normative_act_type("ERRATA-CORRIGE") is False
+
+    # Frames fallback extracts act date and number from detail h2/h3 headings.
+    collector = Collector(tmp_path, cache_http=False, fast_full_act=False)
+    detail = (
+        '<h2 class="consultazione">DECRETO 14 febbraio 2025, n. 19</h2>'
+        '<h3 class="consultazione">Disposizioni attuative</h3>'
+        '<iframe src="/atto/serie_generale/caricaArticoloDefault/originario'
+        '?atto.codiceRedazionale=25A00999&amp;atto.dataPubblicazioneGazzetta=2025-02-20'
+        '&amp;atto.tipoProvvedimento=DECRETO"></iframe>'
+    )
+    monkeypatch.setattr(collector, "get", lambda url: (
+        b"<pre>Art. 1\nTesto del decreto.</pre>" if "caricaArticoloDefault" in url
+        else detail.encode("utf-8")
+    ))
+    source = collector.acquire_act(
+        "/atto/serie_generale/caricaDettaglioAtto/originario"
+        "?atto.codiceRedazionale=25A00999&atto.dataPubblicazioneGazzetta=2025-02-20",
+        "sg",
+    )
+    assert source["date"] == "2025-02-14"
+    assert source["number"] == "19"
+    assert source["is_normative"] is True

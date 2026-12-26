@@ -2069,7 +2069,8 @@ def test_index_totals_include_fresh_and_preserved_documents(tmp_path: Path) -> N
 def test_hashing_and_artifacts_never_read_entire_files(tmp_path: Path, monkeypatch) -> None:
     from italia_corpus import snapshot as snapshots
     from italia_corpus.dataset import (
-        CHUNK_FIELDS, DOCUMENT_FIELDS, chunk_records, document_records, parquet_schema,
+        CHUNK_FIELDS, DEFAULT_CHUNK_MAX_CHARS, DOCUMENT_FIELDS, chunk_records, document_records,
+        parquet_schema,
     )
     from collections import Counter
 
@@ -2091,7 +2092,7 @@ def test_hashing_and_artifacts_never_read_entire_files(tmp_path: Path, monkeypat
         chosen[0].metadata.urn or "", "urn:original"
     ))
     documents = list(document_records(snapshot))
-    chunks = [chunk for document in documents for chunk in chunk_records(document, 1_000)]
+    chunks = [chunk for document in documents for chunk in chunk_records(document, DEFAULT_CHUNK_MAX_CHARS)]
     reads = Counter()
     open_path = Path.open
 
@@ -3179,3 +3180,251 @@ def test_recover_missing_from_history_restores_omitted_act_and_fails_closed(tmp_
     assert recovered_fail == 0
     assert retained_fail == []
     assert pipeline._detect_collection_fallbacks(memberships_fail, previous, source_dir, published)[0] == ["DPR"]
+
+
+def test_akn_rendering_preserves_nums_subanchors_dedup_preface_date_and_eu_refs() -> None:
+    from italia_corpus.akn import body_to_markdown, extract_frontmatter, parse_akn_xml
+    from italia_corpus.refs import RefContext, normalize_fragment, resolve_ref, urn_nir_eu_to_celex
+
+    xml = """<?xml version="1.0" encoding="UTF-8"?>
+<akomaNtoso xmlns="http://docs.oasis-open.org/legaldocml/ns/akn/3.0">
+  <act name="decretoLegislativo">
+    <meta>
+      <identification source="#normattiva">
+        <FRBRWork>
+          <FRBRthis value="urn:nir:stato:decreto.legislativo:2023-03-31;36"/>
+          <FRBRuri value="urn:nir:stato:decreto.legislativo:2023-03-31;36"/>
+          <FRBRdate date="2023-03-31" name="atto"/>
+          <FRBRnumber value="36"/>
+          <FRBRname value="DECRETO LEGISLATIVO"/>
+        </FRBRWork>
+        <FRBRExpression>
+          <FRBRdate date="2023-04-01" name="vigenza"/>
+        </FRBRExpression>
+      </identification>
+      <proprietary source="#normattiva">
+        <redazionale>
+          <codiceRedazionale>23G00044</codiceRedazionale>
+          <dataPubblicazione>2023-03-31</dataPubblicazione>
+        </redazionale>
+      </proprietary>
+    </meta>
+    <preface>
+      <longTitle><p><docTitle>Codice dei contratti pubblici</docTitle></p></longTitle>
+      <authorialNote eId="note_1"><p>Entrata in vigore del provvedimento: 01/04/2023</p></authorialNote>
+    </preface>
+    <preamble>
+      <citations><citation><p>Visto il regolamento;</p></citation></citations>
+      <recitals><recital><p>Considerato che occorre;</p></recital></recitals>
+      <formula><p>Emana il seguente decreto:</p></formula>
+    </preamble>
+    <body>
+      <article eId="art_1">
+        <num>Art. 1</num>
+        <heading>Principio del risultato</heading>
+        <paragraph eId="art_1__para_1">
+          <num>1.</num>
+          <content><p>  Le\xa0stazioni appaltanti perseguono il risultato.  </p></content>
+        </paragraph>
+        <paragraph eId="art_1__para_2">
+          <num>2.</num>
+          <list>
+            <point eId="art_1__para_2.__point_a">
+              <num>a)</num>
+              <content><p>massima tempestività;</p></content>
+            </point>
+            <point eId="art_1__para_2.__point_1">
+              <num>1)</num>
+              <content><p>rinvio al <ref href="urn:nir:eu:regolamento:2016;679">GDPR</ref> e <ref href="urn:nir:stato:decreto.legislativo:2023-03-31;36#art_62bis">art. 62-bis</ref>.</p></content>
+            </point>
+          </list>
+        </paragraph>
+      </article>
+      <article eId="art_1">
+        <num>Art. 1</num>
+        <paragraph eId="art_1_dup__para_1">
+          <num>1.</num>
+          <content><p>Duplicato in allegato.</p></content>
+        </paragraph>
+      </article>
+    </body>
+  </act>
+</akomaNtoso>"""
+
+    root = parse_akn_xml(xml)
+    fm = extract_frontmatter(root, "V")
+    assert fm.entrata_in_vigore == "2023-04-01"
+    fm_hist = extract_frontmatter(root, "V", historical=True)
+    assert fm_hist.entrata_in_vigore is None
+
+    urn_index = {
+        "urn:nir:stato:decreto.legislativo:2023-03-31;36": "atti/23G00044.md",
+        "urn:eurlex:celex:32016R0679": "atti/32016R0679.md",
+    }
+    body, stats = body_to_markdown(root, RefContext(urn_index, "atti/23G00044.md"))
+    assert stats.unsupported_tags == set()
+    assert "\xa0" not in body
+    assert '<a id="art-1-com1" data-akn-num="1."></a>\n1. Le stazioni appaltanti perseguono il risultato.' in body
+    assert '<a id="art-1-com2" data-akn-num="2."></a>\n2.\n\n<a id="art-1-com2-leta" data-akn-num="a)"></a>\na) massima tempestività;' in body
+    assert '<a id="art-1-com2-num1" data-akn-num="1)"></a>\n1) rinvio al [GDPR](32016R0679.md)' in body
+    assert "[art. 62-bis](23G00044.md#art-62-bis)" in body
+    # Duplicate article anchor gets deduplicated.
+    assert '<a id="art-1" data-akn-name="article"></a>' in body
+    assert '<a id="art-1-2" data-akn-name="article"></a>' in body
+
+    # Historical rendering keeps legacy format without paragraph/point <num> prefixes,
+    # and law_history.same_wording bridges rendered vs historical wording strictly.
+    hist_body, _ = body_to_markdown(root, RefContext(urn_index, "atti/23G00044.md"), historical=True)
+    assert "data-akn-num" not in hist_body
+    assert "art-1-com1" not in hist_body
+    from italia_corpus.law_history import same_wording
+    assert same_wording("---\nurn: x\n---\n\n" + hist_body, "---\nurn: x\n---\n\n" + body)
+
+    # Ref helpers directly.
+    assert normalize_fragment("art-62bis") == "art-62-bis"
+    assert normalize_fragment("com2ter") == "com2-ter"
+    assert urn_nir_eu_to_celex("urn:nir:eu:regolamento:2016;679") == "32016R0679"
+    assert urn_nir_eu_to_celex("urn:nir:eu:direttiva:2014;24") == "32014L0024"
+    link, kind = resolve_ref(
+        "urn:nir:eu:regolamento:2016;679", "GDPR", RefContext(urn_index, "atti/23G00044.md"),
+        with_kind=True,
+    )
+    assert link == "[GDPR](32016R0679.md)" and kind == "internal"
+
+
+def test_render_cache_selective_invalidation_and_hardlink_reuse(tmp_path: Path) -> None:
+    def make_xml(code: str, urn: str, body_xml: str) -> bytes:
+        return (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<akomaNtoso xmlns="http://docs.oasis-open.org/legaldocml/ns/akn/3.0"'
+            ' xmlns:eli="http://data.europa.eu/eli/ontology#"><act name="legge">'
+            '<meta><identification source="#n"><FRBRWork>'
+            f'<FRBRalias name="urn:nir" value="{urn}"/>'
+            '</FRBRWork></identification>'
+            f'<proprietary source="#n"><eli:id_local>{code}</eli:id_local></proprietary></meta>'
+            '<preface><docType>LEGGE</docType><docNumber>1</docNumber>'
+            '<docDate date="2020-01-01"/><docTitle>Test</docTitle></preface>'
+            f'<body><article eId="art_1"><num>Art. 1</num>{body_xml}</article></body>'
+            '</act></akomaNtoso>'
+        ).encode("utf-8")
+
+    urn_a = "urn:nir:stato:legge:2020-01-01;1"
+    urn_b = "urn:nir:stato:legge:2020-01-01;2"
+    urn_c = "urn:nir:stato:legge:2020-01-01;3"
+    dir1 = tmp_path / "acts1"
+    dir1.mkdir()
+    (dir1 / "a.xml").write_bytes(make_xml("20G00001", urn_a, f'<paragraph><content><p>Vedi <ref href="{urn_b}">B</ref>.</p></content></paragraph>'))
+    (dir1 / "b.xml").write_bytes(make_xml("20G00002", urn_b, "<paragraph><content><p>Testo B.</p></content></paragraph>"))
+    (dir1 / "c.xml").write_bytes(make_xml("20G00003", urn_c, "<paragraph><content><p>Testo indipendente C.</p></content></paragraph>"))
+
+    cache_path = tmp_path / "render-cache.sqlite"
+    snap1 = tmp_path / "snap1"
+    rep1 = ConversionReport()
+    cands1 = select_canonical(discover_candidates([("Leggi", "V", dir1)], rep1), rep1)
+    render_candidates(cands1, snap1, rep1, render_cache_path=cache_path)
+    assert "(20G00002.md)" in (snap1 / "atti/20G00001.md").read_text(encoding="utf-8")
+
+    # Remove B: only A linked to B, so C must stay a hardlinked cache hit while A re-renders.
+    dir2 = tmp_path / "acts2"
+    dir2.mkdir()
+    (dir2 / "a.xml").write_bytes(make_xml("20G00001", urn_a, f'<paragraph><content><p>Vedi <ref href="{urn_b}">B</ref>.</p></content></paragraph>'))
+    (dir2 / "c.xml").write_bytes(make_xml("20G00003", urn_c, "<paragraph><content><p>Testo indipendente C.</p></content></paragraph>"))
+
+    snap2 = tmp_path / "snap2"
+    rep2 = ConversionReport()
+    cands2 = select_canonical(discover_candidates([("Leggi", "V", dir2)], rep2), rep2)
+    render_candidates(cands2, snap2, rep2, render_cache_path=cache_path, reuse_source=snap1)
+    # A re-rendered to external link because B disappeared.
+    a_md = (snap2 / "atti/20G00001.md").read_text(encoding="utf-8")
+    assert "(20G00002.md)" not in a_md and "normattiva.it" in a_md
+    # C reused snap1 via hardlink (same inode).
+    assert (snap1 / "atti/20G00003.md").stat().st_ino == (snap2 / "atti/20G00003.md").stat().st_ino
+    assert (snap1 / "atti/20G00001.md").stat().st_ino != (snap2 / "atti/20G00001.md").stat().st_ino
+
+
+def test_discovery_checkpoint_persists_member_meta_and_finds_latest(tmp_path: Path) -> None:
+    xml_template = (Path(__file__).parent / "fixtures/complex.xml").read_text(encoding="utf-8")
+    xml_a = xml_template.encode("utf-8")
+    xml_b = xml_template.replace("2000-06-30;230", "2000-06-30;231").replace("000G0286", "000G0287").encode("utf-8")
+
+    z1 = tmp_path / "v1.zip"
+    with zipfile.ZipFile(z1, "w") as zf:
+        zf.writestr("a.xml", xml_a)
+        zf.writestr("b.xml", xml_b)
+
+    rep = ConversionReport()
+    cands = [
+        c for name, raw in (("a.xml", xml_a), ("b.xml", xml_b))
+        if (c := discover_candidate("DPR", "V", name, raw, rep)) is not None
+    ]
+    with zipfile.ZipFile(z1) as zf:
+        meta = {info.filename: (info.CRC, info.file_size) for info in zf.infolist()}
+
+    cache_dir = tmp_path / "cache"
+    col = {"nomeCollezione": "DPR", "formatoCollezione": "V", "dataCreazione": "2026-12-20"}
+    ckpt_path = pipeline._discovery_cache_path(cache_dir, col, "V")
+    sha = hashlib.sha256(z1.read_bytes()).hexdigest()
+    pipeline._cache_discovery(
+        ckpt_path, pipeline._DiscoveryCheckpoint(cands, rep, sha, "V", meta)
+    )
+
+    restored = pipeline._latest_discovery_checkpoint(cache_dir, "DPR", "V")
+    assert restored is not None
+    assert restored.archive_sha256 == sha
+    assert restored.member_meta == meta
+    assert len(restored.candidates) == 2
+
+
+def test_build_sqlite_populates_article_validity_from_history_and_entry_into_force(tmp_path: Path) -> None:
+    from italia_corpus import history, snapshot as snapshots
+
+    snap = tmp_path / "snap"
+    (snap / "atti").mkdir(parents=True)
+    urn_hist = "urn:nir:stato:legge:2000-01-01;1"
+    urn_eif = "urn:nir:stato:legge:2023-03-31;36"
+    (snap / "atti" / "00G00001.md").write_text(
+        f"---\nurn: {urn_hist}\ncodice_redazionale: 00G00001\ntipo: LEGGE\ntitolo: Legge storica\n---\n\n"
+        '<a id="art-1" data-akn-name="article"></a>\n## Art. 1\n\nTesto invariato.\n\n'
+        '<a id="art-2" data-akn-name="article"></a>\n## Art. 2\n\nTesto modificato.\n',
+        encoding="utf-8",
+    )
+    (snap / "atti" / "23G00044.md").write_text(
+        f"---\nurn: {urn_eif}\ncodice_redazionale: 23G00044\ntipo: DECRETO LEGISLATIVO\n"
+        "entrata_in_vigore: 2023-04-01\ntitolo: Codice\n---\n\n"
+        '<a id="art-1" data-akn-name="article"></a>\n## Art. 1\n\nTesto vigente.\n',
+        encoding="utf-8",
+    )
+
+    # Create a history.sqlite using deduplicated zstd markdown_blobs.
+    hist_db = tmp_path / "history.sqlite"
+    md_v1 = (
+        f"---\nurn: {urn_hist}\n---\n\n"
+        '<a id="art-1" data-akn-name="article"></a>\n## Art. 1\n\nTesto invariato.\n\n'
+        '<a id="art-2" data-akn-name="article"></a>\n## Art. 2\n\nTesto originario.\n'
+    ).encode("utf-8")
+    md_v2 = (
+        f"---\nurn: {urn_hist}\n---\n\n"
+        '<a id="art-1" data-akn-name="article"></a>\n## Art. 1\n\nTesto invariato.\n\n'
+        '<a id="art-2" data-akn-name="article"></a>\n## Art. 2\n\nTesto modificato.\n'
+    ).encode("utf-8")
+    with sqlite3.connect(hist_db) as db:
+        history._schema(db)
+        for day, member, md in (("2000-01-15", "v1.xml", md_v1), ("2022-06-01", "v2.xml", md_v2)):
+            sha = hashlib.sha256(md).hexdigest()
+            db.execute("INSERT OR IGNORE INTO markdown_blobs VALUES (?,?)", (sha, history.compress_markdown_blob(md)))
+            db.execute(
+                "INSERT INTO versions(archive,member,code,urn,day,event,articles,source_sha256,"
+                "body_sha256,markdown_sha256,markdown) VALUES ('Leggi-M',?,'00G00001',?,?,'versione',2,'s','b',?,NULL)",
+                (member, urn_hist, day, sha),
+            )
+        db.commit()
+
+    out_db = tmp_path / "corpus.sqlite"
+    snapshots.build_sqlite(snap, out_db, history_db=hist_db)
+    with sqlite3.connect(out_db) as db:
+        rows = dict(
+            db.execute("SELECT document_urn || '#' || anchor, valid_from FROM articles").fetchall()
+        )
+    assert rows[f"{urn_hist}#art-1"] == "2000-01-15"
+    assert rows[f"{urn_hist}#art-2"] == "2022-06-01"
+    assert rows[f"{urn_eif}#art-1"] == "2023-04-01"

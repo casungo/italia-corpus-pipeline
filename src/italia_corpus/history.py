@@ -25,6 +25,7 @@ from urllib.parse import urlencode
 from zipfile import BadZipFile, ZipFile
 
 import requests
+import zstandard
 
 from .akn import AKN_NS, body_to_markdown, extract_frontmatter, format_frontmatter, parse_akn_xml
 from .config import logger
@@ -48,9 +49,54 @@ from .snapshot import QualityGateError, safe_zip_members, sha256_file
 
 START = date(1970, 1, 1)
 TRUNCATED_XML_SIZE = 1024 * 1024
+_ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
+_ZSTD_COMPRESSOR = zstandard.ZstdCompressor(level=3)
+_ZSTD_DECOMPRESSOR = zstandard.ZstdDecompressor()
 MEMBER = re.compile(
     r"(\d{4}-\d{2}-\d{2})_([A-Z0-9]+)_(?:ORIGINALE|VIGENZA_(\d{4}-\d{2}-\d{2}))_V\d+\.xml"
 )
+
+
+def compress_markdown_blob(data: bytes) -> bytes:
+    """Compress Markdown bytes with zstd for content-addressed history storage."""
+    return _ZSTD_COMPRESSOR.compress(data)
+
+
+def decompress_markdown_blob(blob: bytes) -> bytes:
+    """Decompress either a zstd or legacy zlib Markdown blob from history.sqlite."""
+    if blob[:4] == _ZSTD_MAGIC:
+        return _ZSTD_DECOMPRESSOR.decompress(blob)
+    return zlib.decompress(blob)
+
+
+def has_markdown_blobs_table(db: sqlite3.Connection) -> bool:
+    return (
+        db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='markdown_blobs'"
+        ).fetchone()
+        is not None
+    )
+
+
+def read_version_blob(db: sqlite3.Connection, rowid: int) -> bytes:
+    """Return the compressed Markdown blob for a versions rowid (inline or deduplicated)."""
+    if has_markdown_blobs_table(db):
+        row = db.execute(
+            "SELECT COALESCE(v.markdown, b.data) FROM versions v "
+            "LEFT JOIN markdown_blobs b ON b.sha256 = v.markdown_sha256 "
+            "WHERE v.rowid=?",
+            (rowid,),
+        ).fetchone()
+    else:
+        row = db.execute("SELECT markdown FROM versions WHERE rowid=?", (rowid,)).fetchone()
+    if row is None or row[0] is None:
+        raise QualityGateError(f"Invalid cached Markdown: row {rowid}")
+    return row[0]
+
+
+def read_version_markdown(db: sqlite3.Connection, rowid: int) -> bytes:
+    """Return the decompressed UTF-8 Markdown bytes for a versions rowid."""
+    return decompress_markdown_blob(read_version_blob(db, rowid))
 
 
 def _identity(name: str) -> tuple[str, str, str | None]:
@@ -283,7 +329,7 @@ def _render(
         hashlib.sha256(raw).hexdigest(),
         hashlib.sha256(body.encode()).hexdigest(),
         hashlib.sha256(md).hexdigest(),
-        zlib.compress(md, 1),
+        compress_markdown_blob(md),
         exact,
         fm.entrata_in_vigore,
         fm.abrogazione_data,
@@ -292,12 +338,18 @@ def _render(
 
 
 def _schema(db: sqlite3.Connection) -> None:
+    if db.execute("PRAGMA page_count").fetchone()[0] == 0:
+        db.execute("PRAGMA page_size=8192")
     schema = """CREATE TABLE IF NOT EXISTS versions (
         archive TEXT, member TEXT, code TEXT, urn TEXT, day TEXT, event TEXT, articles INTEGER,
         source_sha256 TEXT, body_sha256 TEXT, markdown_sha256 TEXT, markdown BLOB,
         publication TEXT NOT NULL DEFAULT '',
         PRIMARY KEY (archive,member), UNIQUE (archive,urn,code,publication,day,event))"""
     db.execute(schema)
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS markdown_blobs ("
+        "sha256 TEXT PRIMARY KEY, data BLOB NOT NULL)"
+    )
     if not db.execute(
         "SELECT 1 FROM pragma_table_info('versions') WHERE name='publication'"
     ).fetchone():
@@ -335,8 +387,53 @@ def _schema(db: sqlite3.Connection) -> None:
 
 
 def _insert(db: sqlite3.Connection, row: tuple) -> None:
-    db.execute("INSERT INTO versions VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", (*row[:11], row[14]))
+    db.execute("INSERT OR IGNORE INTO markdown_blobs VALUES (?,?)", (row[9], row[10]))
+    db.execute(
+        "INSERT INTO versions VALUES (?,?,?,?,?,?,?,?,?,?,NULL,?)",
+        (*row[:10], row[14]),
+    )
     db.execute("INSERT INTO dates VALUES (?,?,?,?,?)", (*row[:2], *row[11:14]))
+
+
+def compact_history_db(db_path: Path) -> dict[str, int]:
+    """Deduplicate inline versions.markdown into zstd markdown_blobs and VACUUM."""
+    if not db_path.is_file():
+        return {"migrated_rows": 0, "unique_blobs": 0, "bytes_before": 0, "bytes_after": 0}
+    bytes_before = db_path.stat().st_size
+    migrated = 0
+    with closing(sqlite3.connect(db_path)) as db:
+        _schema(db)
+        last_rowid = 0
+        while True:
+            rows = db.execute(
+                "SELECT rowid, markdown_sha256, markdown FROM versions "
+                "WHERE markdown IS NOT NULL AND rowid > ? ORDER BY rowid LIMIT 1000",
+                (last_rowid,),
+            ).fetchall()
+            if not rows:
+                break
+            last_rowid = rows[-1][0]
+            blobs: list[tuple[str, bytes]] = []
+            rowids: list[tuple[int]] = []
+            for rowid, sha, blob in rows:
+                if blob[:4] != _ZSTD_MAGIC:
+                    blob = compress_markdown_blob(zlib.decompress(blob))
+                blobs.append((sha, blob))
+                rowids.append((rowid,))
+            with db:
+                db.executemany("INSERT OR IGNORE INTO markdown_blobs VALUES (?,?)", blobs)
+                db.executemany("UPDATE versions SET markdown=NULL WHERE rowid=?", rowids)
+            migrated += len(rows)
+        unique_blobs = db.execute("SELECT count(*) FROM markdown_blobs").fetchone()[0]
+        db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        db.execute("VACUUM")
+    bytes_after = db_path.stat().st_size
+    return {
+        "migrated_rows": migrated,
+        "unique_blobs": unique_blobs,
+        "bytes_before": bytes_before,
+        "bytes_after": bytes_after,
+    }
 
 
 def index_archives(root: Path, db: sqlite3.Connection, workers: int) -> None:
@@ -385,8 +482,12 @@ def _index_members(
         i += len(rows)
         if rows:
             db.executemany(
-                "INSERT INTO versions VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-                ((*row[:11], row[14]) for row in rows),
+                "INSERT OR IGNORE INTO markdown_blobs VALUES (?,?)",
+                ((row[9], row[10]) for row in rows),
+            )
+            db.executemany(
+                "INSERT INTO versions VALUES (?,?,?,?,?,?,?,?,?,?,NULL,?)",
+                ((*row[:10], row[14]) for row in rows),
             )
             db.executemany(
                 "INSERT INTO dates VALUES (?,?,?,?,?)",
@@ -520,15 +621,11 @@ def _confirm_latest(
     if len(digests) == 1:
         from .law_history import _body, _plain
 
-        (multi_blob,) = db.execute(
-            "SELECT markdown FROM versions WHERE rowid=?", (latest[4],)
-        ).fetchone()
-        (current_blob,) = db.execute(
-            "SELECT markdown FROM versions WHERE rowid=?", (current[2],)
-        ).fetchone()
+        multi_md = read_version_markdown(db, latest[4]).decode()
+        current_md = read_version_markdown(db, current[2]).decode()
         direct_plain = _plain(_body("---\n---\n" + body))
-        multi_same = _plain(_body(zlib.decompress(multi_blob).decode())) == direct_plain
-        current_same = _plain(_body(zlib.decompress(current_blob).decode())) == direct_plain
+        multi_same = _plain(_body(multi_md)) == direct_plain
+        current_same = _plain(_body(current_md)) == direct_plain
         if multi_same and not current_same:
             return latest, {"selected": "M", "direct": evidence, "difference": "wording rendition"}
         if current_same and not multi_same:
@@ -550,8 +647,7 @@ def _confirm_latest(
                 "review": reviewed,
             }
     if collection == "Codici" and code == "042U0327" and len(digests) == 1:
-        blob = db.execute("SELECT markdown FROM versions WHERE rowid=?", (latest[4],)).fetchone()[0]
-        previous = zlib.decompress(blob).decode().split("\n---\n", 1)[1][:-1]
+        previous = read_version_markdown(db, latest[4]).decode().split("\n---\n", 1)[1][:-1]
         if navigation_headings(previous) == navigation_headings(body):
             return latest, {"selected": "M", "direct": evidence, "difference": "rubric separators"}
     logger.warning(
@@ -566,7 +662,7 @@ def _confirm_latest(
 
 def _history_body(blob: bytes) -> str:
     """Body of a cached Markdown rendition, without the front matter."""
-    return zlib.decompress(blob).decode().split("\n---\n", 1)[1]
+    return decompress_markdown_blob(blob).decode().split("\n---\n", 1)[1]
 
 
 def _rendition_line(line: str) -> str:
@@ -752,7 +848,7 @@ def _same_initial_text(
 ) -> bool:
     """Compare two exports of the same initial XML member for rendition only."""
     row = db.execute(
-        """SELECT m.markdown,v.markdown FROM versions AS m JOIN versions AS v USING(member)
+        """SELECT m.rowid, v.rowid FROM versions AS m JOIN versions AS v USING(member)
            WHERE m.rowid=? AND v.archive=? AND (v.urn,v.code,v.publication)=(?,?,?)
            AND m.event='pubblicazione' AND v.event='pubblicazione'""",
         (multi_rowid, collection + "-V", *identity),
@@ -761,7 +857,8 @@ def _same_initial_text(
         return False
     # The current export wraps some quoted passages onto indented lines.
     multi, current = (
-        " ".join(_history_body(blob).split()).replace(" »", "»") for blob in row
+        " ".join(_history_body(read_version_blob(db, rid)).split()).replace(" »", "»")
+        for rid in row
     )
     return multi == current
 
@@ -931,15 +1028,16 @@ def _timeline(
             # difference between the renditions, tolerated only by a reviewed,
             # unexpired exception (history_review.REVIEWED_EXCEPTIONS).
             original = db.execute(
-                "SELECT rowid,markdown_sha256,source_sha256,markdown FROM versions "
+                "SELECT rowid,markdown_sha256,source_sha256 FROM versions "
                 "WHERE urn=? AND code=? AND publication=? AND archive=?",
                 (*identity, collection + "-O"),
             ).fetchone()
             multi = db.execute(
-                "SELECT source_sha256,markdown FROM versions WHERE rowid=?", (versions[0][4],)
+                "SELECT source_sha256 FROM versions WHERE rowid=?", (versions[0][4],)
             ).fetchone()
             reconciliation = _original_reconciles(
-                _history_body(original[3]), _history_body(multi[1])
+                _history_body(read_version_blob(db, original[0])),
+                _history_body(read_version_blob(db, versions[0][4])),
             )
             if reconciliation is None:
                 reviewed = reviewed_exception(original[2], multi[0], today)
@@ -1075,8 +1173,7 @@ def _write_commits(
         for mark, (_, _, _, rowid, digest) in enumerate(
             sorted(events, key=lambda e: (e[1], e[0])), 1
         ):
-            blob = db.execute("SELECT markdown FROM versions WHERE rowid=?", (rowid,)).fetchone()[0]
-            markdown = zlib.decompress(blob)
+            markdown = read_version_markdown(db, rowid)
             if hashlib.sha256(markdown).hexdigest() != digest:
                 raise QualityGateError(f"Invalid cached Markdown: row {rowid}")
             marks[rowid] = mark
@@ -1176,7 +1273,15 @@ def history_cli(argv: list[str]) -> int:
     parser.add_argument("--sync", action="store_true", help="Aggiorna la cronologia persistente.")
     parser.add_argument("--collection", action="append", help="Limita --sync a questa collezione.")
     parser.add_argument("--dry-run", action="store_true", help="Pianifica --sync senza commit.")
+    parser.add_argument(
+        "--compact", action="store_true",
+        help="Deduplica e ricomprime history.sqlite con zstd + VACUUM.",
+    )
     args = parser.parse_args(argv)
+    if args.compact:
+        result = compact_history_db(args.directory / "history.sqlite")
+        print(json.dumps(result, indent=2))
+        return 0
     if (args.dry_run or args.collection) and not args.sync:
         parser.error("--dry-run e --collection richiedono --sync")
     if (args.directory / "codici").exists():

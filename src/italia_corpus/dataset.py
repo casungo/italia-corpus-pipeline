@@ -19,6 +19,16 @@ from .akn import AknFrontmatter, _anchor_tag, _iso_date, format_frontmatter
 from .config import WORKER_PROCESSES
 from .frontmatter import parse_frontmatter, read_frontmatter
 
+DEFAULT_CHUNK_MAX_CHARS = 1200
+_LEGAL_ABBREV_DOT = re.compile(
+    r"(?:^|[\s(\[«'\"])("
+    r"art|artt|n|nn|c|cc|l|r|d|dl|dpr|dlgs|dm|dpcm|lett|pag|pagg|ss|par|sez|cap|tit|lib|vol"
+    r"|ecc|es|v|c\.p|c\.c|c\.p\.c|c\.p\.p|r\.d|r\.d\.l|d\.l|d\.lgs|d\.p\.r|d\.m|d\.p\.c\.m|s\.m\.i"
+    r"|[A-Za-z]"
+    r")$",
+    re.IGNORECASE,
+)
+
 ARTICLE = re.compile(
     r'<a id="([^"]+)" data-akn-name="article"(?: data-derived="true")?(?: data-valid-from="([^"]+)")?'
     r'(?: data-valid-to="([^"]+)")?></a>\n(?=#+ )'
@@ -153,15 +163,29 @@ def document_records(snapshot: Path, *, include_originals: bool = True) -> Itera
     if include_originals and (snapshot / "originals").is_dir():
         paths.extend(sorted((snapshot / "originals").rglob("*.md")))
     seen: dict[str, str] = {}
-    for path in paths:
+
+    def _read_one(path: Path) -> tuple[Path, dict, str]:
         relative = path.relative_to(snapshot)
         with path.open("rb") as stream:
             raw = stream.read().decode("utf-8")
         if "\r" in raw:
             raw = raw.replace("\r\n", "\n").replace("\r", "\n")
         document = document_record(relative.as_posix(), raw)
-        urn = document["urn"]
         body_hash = hashlib.sha256(document["text"].encode()).hexdigest()
+        return relative, document, body_hash
+
+    def _iter_parsed() -> Iterator[tuple[Path, dict, str]]:
+        if len(paths) < 256:
+            for path in paths:
+                yield _read_one(path)
+            return
+        workers = min(4, max(1, os.cpu_count() or 1))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for chunk in batched(paths, 256):
+                yield from pool.map(_read_one, chunk)
+
+    for relative, document, body_hash in _iter_parsed():
+        urn = document["urn"]
         if urn in seen:
             if body_hash != seen[urn]:
                 raise ValueError(f"conflicting representations for the same document identity: {urn}")
@@ -209,24 +233,65 @@ def article_records(document: dict) -> Iterator[dict]:
                "text": body[match.end():end].strip(), "kind": "article"}
 
 
-def _pieces(text: str, max_chars: int) -> Iterator[str]:
+def _sentence_boundary(text: str, low: int, stop: int) -> int:
+    """Return the exclusive end index after a genuine sentence-ending period in [low, stop)."""
+    cursor = stop
+    while cursor > low:
+        dot = text.rfind(". ", low, cursor)
+        if dot < low:
+            break
+        prefix = text[max(0, dot - 16):dot]
+        if not _LEGAL_ABBREV_DOT.search(prefix):
+            return dot + 1
+        cursor = dot
+    return -1
+
+
+def _article_heading_prefix(text: str, max_chars: int) -> str:
+    """Return the leading Markdown heading line to repeat on continuation chunks."""
+    first_line, sep, _ = text.partition("\n")
+    if not sep or not first_line.startswith("#"):
+        return ""
+    prefix = first_line.strip() + "\n\n"
+    return prefix if len(prefix) <= max_chars // 3 else ""
+
+
+def _pieces(
+    text: str, max_chars: int, *, continuation_prefix: str = "",
+) -> Iterator[str]:
     start, end = 0, len(text)
-    half = max_chars // 2
-    while end - start > max_chars:
-        stop = start + max_chars
-        boundary = max(text.rfind("\n\n", start, stop), text.rfind(". ", start, stop))
-        if boundary < start + half:
+    while start < end and text[start].isspace():
+        start += 1
+    while start < end and text[end - 1].isspace():
+        end -= 1
+    if start >= end:
+        return
+    prefix = continuation_prefix if len(continuation_prefix) <= max_chars // 3 else ""
+    part = 0
+    while start < end:
+        active_prefix = prefix if part > 0 else ""
+        budget = max_chars - len(active_prefix)
+        if end - start <= budget:
+            yield active_prefix + text[start:end]
+            return
+        stop = start + budget
+        low = start + budget // 2
+        para = text.rfind("\n\n", start, stop)
+        sent = _sentence_boundary(text, low, stop)
+        boundary = max(para, sent)
+        if boundary < low:
             boundary = text.rfind(" ", start, stop)
         if boundary <= start:
             boundary = stop
-        yield text[start:boundary].strip()
+        piece = text[start:boundary].strip()
+        if piece:
+            yield active_prefix + piece
+            part += 1
         start = boundary
         while start < end and text[start].isspace():
             start += 1
         while start < end and text[end - 1].isspace():
             end -= 1
-    if start < end:
-        yield text[start:end]
 
 
 def _clean_article_text(text: str) -> str:
@@ -244,7 +309,7 @@ def _document_title(document: dict) -> str:
     ) if x)
 
 
-def chunk_records(document: dict, max_chars: int = 1200) -> Iterator[dict]:
+def chunk_records(document: dict, max_chars: int = DEFAULT_CHUNK_MAX_CHARS) -> Iterator[dict]:
     if max_chars < 100:
         raise ValueError("max_chars must be at least 100")
     title = _document_title(document)
@@ -260,7 +325,8 @@ def chunk_records(document: dict, max_chars: int = 1200) -> Iterator[dict]:
         version = article["version"]
         temporal_known = bool(article["valid_from"])
         prefix = f"{urn}#{anchor}:{version}:"
-        for number, piece in enumerate(_pieces(text, max_chars)):
+        cont_prefix = _article_heading_prefix(text, max_chars)
+        for number, piece in enumerate(_pieces(text, max_chars, continuation_prefix=cont_prefix)):
             digest = base_hash.copy()
             digest.update(piece.encode("utf-8"))
             yield article_metadata | {
@@ -276,7 +342,7 @@ def chunk_records(document: dict, max_chars: int = 1200) -> Iterator[dict]:
 def append_chunks_columnar(
     columns: dict[str, list],
     document: dict,
-    max_chars: int = 1200,
+    max_chars: int = DEFAULT_CHUNK_MAX_CHARS,
 ) -> tuple[int, int, int]:
     """Append a document's chunks directly into columnar lists.
 
@@ -307,7 +373,8 @@ def append_chunks_columnar(
 
     for article in article_records(document):
         text = _clean_article_text(article["text"])
-        pieces = list(_pieces(text, max_chars))
+        cont_prefix = _article_heading_prefix(text, max_chars)
+        pieces = list(_pieces(text, max_chars, continuation_prefix=cont_prefix))
         count = len(pieces)
         if not count:
             continue
@@ -594,8 +661,21 @@ def _write_indexed_documents(db: sqlite3.Connection, rows: list[tuple[str, str, 
     rows.clear()
 
 
+def _document_fingerprint(document: dict, volatile: set[str]) -> str:
+    text_digest = hashlib.sha256(document["text"].encode("utf-8")).hexdigest()
+    stable = {
+        k: v for k, v in document.items()
+        if k not in volatile and k != "text"
+    }
+    stable["text_sha256"] = text_digest
+    return hashlib.sha256(
+        json.dumps(stable, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
+
+
 def prepare_dataset(
-    snapshot: Path, destination: Path, max_chars: int = 1200, *, index_only: bool = False,
+    snapshot: Path, destination: Path, max_chars: int = DEFAULT_CHUNK_MAX_CHARS,
+    *, index_only: bool = False,
 ) -> dict:
     if not (snapshot / "atti").is_dir():
         raise ValueError("snapshot must contain atti/")
@@ -606,7 +686,7 @@ def prepare_dataset(
     changed = documents = 0
     with open_index(database) as db, ExitStack() as exports:
         db.execute("INSERT OR REPLACE INTO index_meta VALUES ('dataset_ready','false')")
-        configuration = json.dumps({"schema": 1, "max_chars": max_chars}, sort_keys=True)
+        configuration = json.dumps({"schema": 2, "max_chars": max_chars}, sort_keys=True)
         old = db.execute("SELECT value FROM index_meta WHERE key='chunking'").fetchone()
         rebuild = old is None or old[0] != configuration
         storage = db.execute("SELECT value FROM index_meta WHERE key='storage_schema'").fetchone()
@@ -634,51 +714,66 @@ def prepare_dataset(
             write_document = exports.enter_context(_export_records(destination, "documents", 2048))
             write_chunk = exports.enter_context(_export_records(destination, "chunks", 8192))
         db.execute("PRAGMA synchronous=NORMAL")
-        for document in document_records(snapshot):
-            if documents % 1000 == 0:
+        tx_docs = 0
+        for doc_batch in batched(document_records(snapshot), 256):
+            if tx_docs == 0:
                 db.execute("BEGIN IMMEDIATE")
                 last = db.execute("SELECT rowid FROM chunks_fts ORDER BY rowid DESC LIMIT 1").fetchone()
                 next_rowid = max(0, last[0]) + 1 if last else 1
-            documents += 1
-            if documents % 5000 == 0:
-                print(f"prepared {documents} documents", file=sys.stderr, flush=True)
-            urn = document["urn"]
-            seen.add(urn)
-            fingerprint = hashlib.sha256(json.dumps(
-                {k: v for k, v in document.items() if k not in volatile}, sort_keys=True
-            ).encode()).hexdigest()
-            fresh_chunks: list[dict] | None = None
-            if prior.get(urn) != fingerprint:
-                changed += 1
-                if not has_fts_rowids:
-                    _restore_fts_rowids(db)
-                    has_fts_rowids = True
-                if urn in prior:
-                    _flush_chunk_buffers(db, fts_buffer, chunk_buffer)
-                    _delete_chunks(db, (urn,))
-                fresh_chunks = list(chunk_records(document, max_chars))
-                next_rowid = _buffer_chunks(fresh_chunks, slim, next_rowid, fts_buffer, chunk_buffer)
-                if len(chunk_buffer) >= 4096:
-                    _flush_chunk_buffers(db, fts_buffer, chunk_buffer)
-            metadata = {k: v for k, v in document.items() if k not in {"text", "sha256"}}
-            metadata["source_sha256"] = document["sha256"]
-            indexed.append((urn, fingerprint, json.dumps(metadata, ensure_ascii=False)))
+            batch_entries: list[tuple[dict, dict, list[dict] | None]] = []
+            unchanged_urns: list[str] = []
+            for document in doc_batch:
+                documents += 1
+                tx_docs += 1
+                if documents % 5000 == 0:
+                    print(f"prepared {documents} documents", file=sys.stderr, flush=True)
+                urn = document["urn"]
+                seen.add(urn)
+                fingerprint = _document_fingerprint(document, volatile)
+                fresh_chunks: list[dict] | None = None
+                if prior.get(urn) != fingerprint:
+                    changed += 1
+                    if not has_fts_rowids:
+                        _restore_fts_rowids(db)
+                        has_fts_rowids = True
+                    if urn in prior:
+                        _flush_chunk_buffers(db, fts_buffer, chunk_buffer)
+                        _delete_chunks(db, (urn,))
+                    fresh_chunks = list(chunk_records(document, max_chars))
+                    next_rowid = _buffer_chunks(fresh_chunks, slim, next_rowid, fts_buffer, chunk_buffer)
+                    if len(chunk_buffer) >= 4096:
+                        _flush_chunk_buffers(db, fts_buffer, chunk_buffer)
+                elif not index_only:
+                    unchanged_urns.append(urn)
+                metadata = {k: v for k, v in document.items() if k not in {"text", "sha256"}}
+                metadata["source_sha256"] = document["sha256"]
+                indexed.append((urn, fingerprint, json.dumps(metadata, ensure_ascii=False)))
+                if not index_only:
+                    batch_entries.append((document, metadata, fresh_chunks))
             if not index_only:
-                write_document(document)
-                if fresh_chunks is not None:
-                    for chunk in sorted(fresh_chunks, key=lambda item: item["id"]):
-                        write_chunk(_export_chunk_dict(chunk, metadata, slim))
-                else:
-                    for row in db.execute("""
+                cached_by_urn: dict[str, list[sqlite3.Row]] = {}
+                if unchanged_urns:
+                    placeholders = ",".join("?" for _ in unchanged_urns)
+                    for row in db.execute(f"""
                         SELECT id,document_urn,anchor,valid_from,valid_to,temporal_known,
                                title,text,sha256,record
-                        FROM chunks WHERE document_urn=? ORDER BY id
-                    """, (urn,)):
-                        write_chunk(_chunk_record(row, metadata, slim))
-            if documents % 1000 == 0:
+                        FROM chunks WHERE document_urn IN ({placeholders})
+                        ORDER BY document_urn, id
+                    """, unchanged_urns):
+                        cached_by_urn.setdefault(row["document_urn"], []).append(row)
+                for document, metadata, fresh_chunks in batch_entries:
+                    write_document(document)
+                    if fresh_chunks is not None:
+                        for chunk in sorted(fresh_chunks, key=lambda item: item["id"]):
+                            write_chunk(_export_chunk_dict(chunk, metadata, slim))
+                    else:
+                        for row in cached_by_urn.get(document["urn"], ()):
+                            write_chunk(_chunk_record(row, metadata, slim))
+            if tx_docs >= 1000:
                 _flush_chunk_buffers(db, fts_buffer, chunk_buffer)
                 _write_indexed_documents(db, indexed)
                 db.commit()
+                tx_docs = 0
 
         _flush_chunk_buffers(db, fts_buffer, chunk_buffer)
         _write_indexed_documents(db, indexed)

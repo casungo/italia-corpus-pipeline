@@ -240,10 +240,12 @@ def build_parser() -> argparse.ArgumentParser:
     download.add_argument("--directory", type=Path, default=Path("."))
     download.add_argument("--assets", nargs="+", default=[*REQUIRED_ASSETS, "SHA256SUMS"])
     download.set_defaults(handler=_download)
+    from .dataset import DEFAULT_CHUNK_MAX_CHARS
+
     prepare = sub.add_parser("prepare", help="export typed datasets and an incremental passage index")
     prepare.add_argument("snapshot", type=Path)
     prepare.add_argument("destination", type=Path)
-    prepare.add_argument("--max-chars", type=int, default=1200)
+    prepare.add_argument("--max-chars", type=int, default=DEFAULT_CHUNK_MAX_CHARS)
     prepare.add_argument("--index-only", action="store_true", help="build only the passage index")
     prepare.set_defaults(handler=_prepare)
 
@@ -252,6 +254,10 @@ def build_parser() -> argparse.ArgumentParser:
     publish.add_argument(
         "--normattiva", dest="snapshot", type=Path,
         help="validated Normattiva Git snapshot",
+    )
+    publish.add_argument(
+        "--normattiva-artifacts", dest="normattiva_artifacts", type=Path,
+        help="reuse corpus.parquet/chunks.parquet already built by build_artifacts",
     )
     publish.add_argument(
         "--gazzetta", dest="gazzetta_archive", type=Path,
@@ -265,7 +271,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--normattiva-reference", type=Path,
         help="Normattiva snapshot used only to reconcile Gazzetta overlap without exporting normattiva",
     )
-    publish.add_argument("--max-chars", type=int, default=1200)
+    publish.add_argument("--max-chars", type=int, default=DEFAULT_CHUNK_MAX_CHARS)
     publish.add_argument("--repo-id", help="Hugging Face dataset owner/name (or HF_DATASET_REPO)")
     publish.add_argument("--dry-run", action="store_true", help="build and verify files locally")
     publish.add_argument(
@@ -303,6 +309,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="Normattiva snapshot used to skip acts already covered by Normattiva",
     )
     archive.add_argument("--verify", action="store_true", help="check archived binary hashes and requeue missing or damaged files")
+    archive.add_argument("--prune-http-cache", action="store_true", help="delete stale raw HTML cache files under http/")
+    archive.add_argument("--compact-db", action="store_true", help="trim redundant resource lists and VACUUM archive.sqlite")
     archive.add_argument("--loop", action="store_true", help="continuously backfill and re-check on schedule")
     archive.add_argument("--ipv4-only", action="store_true", help="disable IPv6 in this process for urllib3 connections")
     archive.set_defaults(handler=_gazzetta_archive)
@@ -333,6 +341,10 @@ def build_parser() -> argparse.ArgumentParser:
     embed.add_argument("--inference-batch-size", type=int)
     embed.add_argument(
         "--precision", choices=["float32", "float16", "bfloat16"], default="float32"
+    )
+    embed.add_argument(
+        "--storage-dtype", choices=["float32", "float16"], default="float32",
+        help="vector storage dtype in SQLite (float16 halves index size and scan I/O)",
     )
     embed.set_defaults(handler=_embed)
     retrieve = sub.add_parser("retrieve", help="search passages with lexical, semantic or hybrid ranking")
@@ -377,6 +389,7 @@ def _publish_hf(args: argparse.Namespace) -> int:
         result = publish_hf(
             args.destination,
             snapshot=args.snapshot,
+            normattiva_artifacts=args.normattiva_artifacts,
             gazzetta_archive=args.gazzetta_archive,
             eurlex_archive=args.eurlex_archive,
             normattiva_reference=args.normattiva_reference,
@@ -406,7 +419,19 @@ def _gazzetta(args):
 
 
 def _gazzetta_archive(args):
-    from .gazzetta_archive import DEFAULT_TEXT_WORKERS, archive
+    from .gazzetta_archive import (
+        DEFAULT_TEXT_WORKERS, archive, compact_archive_db, prune_http_cache,
+    )
+
+    if getattr(args, "prune_http_cache", False) or getattr(args, "compact_db", False):
+        report: dict[str, object] = {}
+        if getattr(args, "prune_http_cache", False):
+            report["prune_http_cache"] = prune_http_cache(args.destination)
+        if getattr(args, "compact_db", False):
+            report["compact_db"] = compact_archive_db(args.destination)
+        if not args.loop and not args.verify and args.max_downloads is None:
+            _print(report, True)
+            return 0
 
     text_workers = DEFAULT_TEXT_WORKERS if args.text_workers is None else args.text_workers
     if args.loop:
@@ -487,6 +512,7 @@ def _embed(args):
     encoder = Encoder(
         args.model, args.revision, args.dimensions,
         inference_batch_size=args.inference_batch_size, precision=args.precision,
+        storage_dtype=args.storage_dtype,
     )
     _print(build_embeddings(args.database, encoder, args.batch_size), True)
     return 0

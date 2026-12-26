@@ -581,3 +581,79 @@ def test_reuse_legacy_eurlex_corrects_upload_without_changing_stage(tmp_path, hu
     manifest.write_text(json.dumps(metadata))
     with pytest.raises(hf_publish.InvalidHfStage, match="document types"):
         hf_publish._verify_stage(stage)
+
+
+def test_stage_normattiva_from_artifacts_reuses_parquet_without_reading_markdown(
+    tmp_path, monkeypatch,
+):
+    import pyarrow.parquet as pq
+    from italia_corpus import snapshot as snapshots
+
+    clean_snap = tmp_path / "clean-snap"
+    (clean_snap / "atti").mkdir(parents=True)
+    (clean_snap / "collections").mkdir()
+    (clean_snap / "atti" / "001G0001.md").write_text(
+        "---\n"
+        "urn: urn:nir:stato:legge:2001-01-01;1\n"
+        "codice_redazionale: 001G0001\n"
+        "tipo: LEGGE\n"
+        "numero: '1'\n"
+        "data: 2001-01-01\n"
+        "titolo: Legge di prova\n"
+        "fonte: Normattiva\n"
+        "vigente: true\n"
+        "---\n\n"
+        '<a id="art-1" data-akn-name="article"></a>\n'
+        "## Art. 1\n\nTesto della legge di prova.\n",
+        encoding="utf-8",
+    )
+    (clean_snap / "collections" / "leggi.json").write_text(
+        json.dumps({"name": "Leggi", "urns": ["urn:nir:stato:legge:2001-01-01;1"]}),
+        encoding="utf-8",
+    )
+    (clean_snap / "manifest.json").write_text(
+        json.dumps({"coverage_date": "2026-12-25", "counts": {"acts": 1}}),
+        encoding="utf-8",
+    )
+    (clean_snap / "urn-index.json").write_text(
+        json.dumps({"documents": {"urn:nir:stato:legge:2001-01-01;1": {"path": "atti/001G0001.md"}}}),
+        encoding="utf-8",
+    )
+    (clean_snap / "delta.json").write_text(json.dumps({"added": [], "modified": [], "removed": []}), encoding="utf-8")
+    (clean_snap / "SOURCE_CONDITIONS.md").write_text("Normattiva\n", encoding="utf-8")
+
+    artifacts = tmp_path / "artifacts"
+    snapshots.build_artifacts(clean_snap, artifacts)
+
+    direct_stage = tmp_path / "stage-direct"
+    direct_configs = hf_publish.stage_hf(direct_stage, snapshot=clean_snap)
+
+    # Forbid reading atti/*.md while staging from artifacts.
+    real_open = Path.open
+
+    def guarded_open(path, *args, **kwargs):
+        if path.suffix == ".md" and path.is_relative_to(clean_snap / "atti"):
+            pytest.fail(f"Unexpected Markdown read when staging from artifacts: {path}")
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", guarded_open)
+    reused_stage = tmp_path / "stage-artifacts"
+    assert cli.main([
+        "publish-hf", str(reused_stage),
+        "--normattiva", str(clean_snap),
+        "--normattiva-artifacts", str(artifacts),
+        "--dry-run",
+    ]) == 0
+
+    reused_meta = json.loads((reused_stage / "normattiva" / "dataset.json").read_text())
+    assert reused_meta["documents"] == direct_configs["normattiva"]["documents"]
+    assert reused_meta["chunks"] == direct_configs["normattiva"]["chunks"]
+    assert reused_meta["max_chars"] == direct_configs["normattiva"]["max_chars"]
+    assert (
+        pq.read_table(reused_stage / "normattiva" / "documents.parquet").to_pylist()
+        == pq.read_table(direct_stage / "normattiva" / "documents.parquet").to_pylist()
+    )
+    assert (
+        pq.read_table(reused_stage / "normattiva" / "chunks.parquet").to_pylist()
+        == pq.read_table(direct_stage / "normattiva" / "chunks.parquet").to_pylist()
+    )

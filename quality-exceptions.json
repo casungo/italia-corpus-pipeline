@@ -1,9 +1,1 @@
-[
-  {
-    "metric": "external_links",
-    "collection": "*",
-    "expected_value": 228367,
-    "reason": "2026-12-24 Normattiva refresh: two new laws (26G00252 +12/+8, 26G00253 +10/+4) and amended acts (012G0171 +1/+1, 17G00222 +0/+2, 18G00099 +3/+1, 22G00211 +1/+1, 23G00050 +0/+1) added genuine external refs outside the corpus while 2026-12-24 amendments to 18G00076 (-15/-2) and 23G00159 (-11/-1) dropped original GU authorialNote blocks, yielding net internal_links +1 and external_links +15 with zero misrouted or unresolved links",
-    "expires": "2026-12-31"
-  }
-]
+[]

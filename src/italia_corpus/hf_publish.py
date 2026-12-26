@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import sqlite3
 import time
 from collections import deque
@@ -20,7 +21,7 @@ from .akn import RefContext, body_to_markdown, extract_frontmatter, parse_akn_xm
 from .config import WORKER_PROCESSES, logger
 from .converter import worker_mp_context
 from .dataset import (
-    CHUNK_FIELDS, DOCUMENT_FIELDS, append_chunks_columnar, document_record,
+    CHUNK_FIELDS, DEFAULT_CHUNK_MAX_CHARS, DOCUMENT_FIELDS, append_chunks_columnar, document_record,
     document_record_from_akn, load_json, parquet_schema, write_json,
 )
 from .frontmatter import MissingFrontmatterError, ParseError, read_frontmatter
@@ -848,17 +849,107 @@ The project's MIT code license is separate from the conditions of the legal text
 """
 
 
+def _stage_normattiva_from_artifacts(
+    destination: Path,
+    artifacts_dir: Path,
+    max_chars: int,
+    *,
+    normattiva_identities: dict[tuple[str, str], set[str]] | None = None,
+) -> dict | None:
+    """Reuse Parquet files already built by build_artifacts without rereading Markdown."""
+    if max_chars != DEFAULT_CHUNK_MAX_CHARS:
+        return None
+    corpus_pq = artifacts_dir / "corpus.parquet"
+    chunks_pq = artifacts_dir / "chunks.parquet"
+    manifest_path = artifacts_dir / "manifest.json"
+    if not (corpus_pq.is_file() and chunks_pq.is_file() and manifest_path.is_file()):
+        return None
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    target_schema = parquet_schema(ALL_FIELDS)
+    with pq.ParquetFile(chunks_pq) as chunk_file:
+        if chunk_file.schema_arrow != target_schema:
+            return None
+        chunk_count = chunk_file.metadata.num_rows
+        known_start = 0
+        for batch in chunk_file.iter_batches(columns=["valid_from"]):
+            col = batch.column(0)
+            known_start += len(col) - col.null_count
+    with pq.ParquetFile(corpus_pq) as doc_file:
+        if not set(DOCUMENT_FIELDS) <= set(doc_file.schema_arrow.names):
+            return None
+        doc_count = doc_file.metadata.num_rows
+        if doc_count < 1 or chunk_count < 1:
+            return None
+        destination.mkdir()
+        doc_out = destination / "documents.parquet"
+        chunk_out = destination / "chunks.parquet"
+        try:
+            os.link(chunks_pq, chunk_out)
+        except OSError:
+            shutil.copy2(chunks_pq, chunk_out)
+        null_chunk_fields = {
+            field.name: field.type for field in target_schema if field.name in CHUNK_FIELDS
+        }
+        with pq.ParquetWriter(
+            doc_out, target_schema, compression="zstd", compression_level=3,
+        ) as writer:
+            for batch in doc_file.iter_batches(batch_size=4096):
+                table = pa.Table.from_batches([batch])
+                if normattiva_identities is not None:
+                    urns = table.column("urn").to_pylist()
+                    fontes = table.column("fonte").to_pylist()
+                    codes = table.column("codice_redazionale").to_pylist()
+                    pubs = table.column("data_pubblicazione").to_pylist()
+                    for urn, fonte, code, pub_date in zip(urns, fontes, codes, pubs, strict=True):
+                        if fonte == "Normattiva" and urn and urn.startswith("urn:nir:") and code and pub_date:
+                            normattiva_identities.setdefault((code, pub_date), set()).add(urn)
+                n_rows = table.num_rows
+                arrays = []
+                for field in target_schema:
+                    if field.name in null_chunk_fields:
+                        arrays.append(pa.nulls(n_rows, type=field.type))
+                    else:
+                        arrays.append(table.column(field.name))
+                writer.write_table(pa.Table.from_arrays(arrays, schema=target_schema))
+    manifest = load_json(manifest_path, {})
+    result = {
+        "schema_version": 1,
+        "documents": doc_count,
+        "chunks": chunk_count,
+        "max_chars": max_chars,
+        "passages_with_known_start": known_start,
+        "passages_with_unknown_start": chunk_count - known_start,
+        "source_conditions": f"../{SOURCE_CONDITIONS}",
+        "provenance": {
+            "source": "Normattiva snapshot",
+            "snapshot_date": manifest.get("coverage_date"),
+            "manifest_sha256": hashlib.sha256(manifest_path.read_bytes()).hexdigest(),
+        },
+    }
+    _verify_parquet(destination, result)
+    write_json(destination / "dataset.json", result)
+    return result
+
+
 def stage_hf(
     destination: Path,
     *,
     snapshot: Path | None = None,
+    normattiva_artifacts: Path | None = None,
     gazzetta_archive: Path | None = None,
     eurlex_archive: Path | None = None,
     normattiva_reference: Path | None = None,
-    max_chars: int = 1200,
+    max_chars: int = DEFAULT_CHUNK_MAX_CHARS,
 ) -> dict:
-    if snapshot is None and gazzetta_archive is None and eurlex_archive is None:
-        raise ValueError("Provide --normattiva, --gazzetta, or --eurlex")
+    if (
+        snapshot is None
+        and normattiva_artifacts is None
+        and gazzetta_archive is None
+        and eurlex_archive is None
+    ):
+        raise ValueError("Provide --normattiva, --normattiva-artifacts, --gazzetta, or --eurlex")
     if max_chars < 100:
         raise ValueError("max_chars must be at least 100")
     if destination.is_symlink() or (destination.exists() and (
@@ -870,7 +961,21 @@ def stage_hf(
     normattiva_identities: dict[tuple[str, str], set[str]] = {}
     with TemporaryDirectory(prefix=".hf-stage-", dir=destination.parent) as temporary:
         stage = Path(temporary)
-        if snapshot is not None:
+        reused_artifacts = None
+        if normattiva_artifacts is not None:
+            reused_artifacts = _stage_normattiva_from_artifacts(
+                stage / "normattiva",
+                normattiva_artifacts,
+                max_chars,
+                normattiva_identities=normattiva_identities if gazzetta_archive is not None else None,
+            )
+            if reused_artifacts is not None:
+                configs["normattiva"] = reused_artifacts
+            elif snapshot is None:
+                raise ValueError(
+                    f"Cannot reuse Normattiva artifacts from {normattiva_artifacts}"
+                )
+        if reused_artifacts is None and snapshot is not None:
             if not (snapshot / "atti").is_dir():
                 raise ValueError("snapshot must contain atti/")
             manifest_path = snapshot / "manifest.json"
@@ -1038,10 +1143,11 @@ def publish_hf(
     destination: Path,
     *,
     snapshot: Path | None = None,
+    normattiva_artifacts: Path | None = None,
     gazzetta_archive: Path | None = None,
     eurlex_archive: Path | None = None,
     normattiva_reference: Path | None = None,
-    max_chars: int = 1200,
+    max_chars: int = DEFAULT_CHUNK_MAX_CHARS,
     dry_run: bool = False,
     repo_id: str = "",
     token: str = "",
@@ -1057,12 +1163,13 @@ def publish_hf(
     if reuse_stage:
         if (
             snapshot is not None
+            or normattiva_artifacts is not None
             or gazzetta_archive is not None
             or eurlex_archive is not None
             or normattiva_reference is not None
         ):
             raise ValueError(
-                "--reuse-stage does not take --normattiva, --gazzetta, "
+                "--reuse-stage does not take --normattiva, --normattiva-artifacts, --gazzetta, "
                 "--eurlex, or --normattiva-reference"
             )
         configs = _verify_stage(destination)
@@ -1070,6 +1177,7 @@ def publish_hf(
         configs = stage_hf(
             destination,
             snapshot=snapshot,
+            normattiva_artifacts=normattiva_artifacts,
             gazzetta_archive=gazzetta_archive,
             eurlex_archive=eurlex_archive,
             normattiva_reference=normattiva_reference,

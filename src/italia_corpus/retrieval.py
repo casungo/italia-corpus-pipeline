@@ -37,6 +37,31 @@ ITALIAN_STOPWORDS = frozenset({
     "tra", "tu", "tua", "tue", "tuo", "tuoi",
     "un", "una", "uno", "vi", "voi",
 })
+_GENERIC_LEGAL_TERMS = frozenset({
+    "art", "articolo", "articoli", "comma", "commi", "legge", "leggi",
+    "decreto", "decreti", "disposizione", "disposizioni", "norma", "norme",
+})
+_ITALIAN_SUFFIXES = (
+    "amenti", "amento", "imenti", "imento", "azioni", "azione", "izioni", "izione",
+    "istiche", "istici", "istica", "istico", "abili", "abile", "ibili", "ibile",
+    "tivi", "tive", "tivo", "tiva", "arie", "ario", "aria", "iche", "ichi",
+    "ori", "ore", "ici", "ico", "ica", "ari", "i", "e", "o", "a",
+)
+_CITATION_ARTICLE_RE = re.compile(
+    r"\b(?:art(?:icolo|\.)?)\s*(\d+(?:\s*-?\s*(?:bis|ter|quater|quinquies|sexies|septies|octies|novies|decies))?)\b",
+    re.IGNORECASE,
+)
+_CITATION_LAW_RE = re.compile(
+    r"\b(?:l\.|legge|d\.?\s*lgs\.?|d\.?\s*l\.?|d\.?\s*p\.?\s*r\.?)\s*(?:n\.?\s*)?(\d+)\s*/\s*(\d{4})\b",
+    re.IGNORECASE,
+)
+_CITATION_CODES = (
+    (re.compile(r"\b(?:codice\s+civile|c\.?\s*c\.)(?![\w.])", re.IGNORECASE), "1942-03-16;262"),
+    (re.compile(r"\b(?:codice\s+penale|c\.?\s*p\.)(?![\w.])", re.IGNORECASE), "1930-10-19;1398"),
+    (re.compile(r"\b(?:codice\s+di\s+procedura\s+civile|c\.?\s*p\.?\s*c\.)(?![\w.])", re.IGNORECASE), "1940-10-28;1443"),
+    (re.compile(r"\b(?:codice\s+di\s+procedura\s+penale|c\.?\s*p\.?\s*p\.)(?![\w.])", re.IGNORECASE), "1988-09-22;447"),
+    (re.compile(r"\bcostituzione\b", re.IGNORECASE), "costituzione"),
+)
 
 
 class Encoder:
@@ -45,11 +70,14 @@ class Encoder:
     def __init__(
         self, model: str, revision: str | None = None, dimensions: int | None = None, *,
         inference_batch_size: int | None = None, precision: str = "float32",
+        storage_dtype: str = "float32",
     ):
         if model not in {GEMMA, E5}:
             raise ValueError(f"supported models: {GEMMA}, {E5}")
         if precision not in {"float32", "float16", "bfloat16"}:
             raise ValueError("precision must be float32, float16, or bfloat16")
+        if storage_dtype not in {"float32", "float16"}:
+            raise ValueError("storage_dtype must be float32 or float16")
         if inference_batch_size is not None and inference_batch_size < 1:
             raise ValueError("inference_batch_size must be positive")
         import torch
@@ -67,7 +95,7 @@ class Encoder:
         if dimensions not in allowed:
             raise ValueError(f"unsupported dimensions for {model}: {dimensions}")
         self.config: dict = {"model": model, "revision": revision, "dimensions": dimensions,
-                       "dtype": "float32", "normalize": True, "prompt_version": 1}
+                       "dtype": storage_dtype, "normalize": True, "prompt_version": 1}
         if model == E5:
             self.config["long_passages"] = "character_weighted_windows_v1"
         if precision != "float32":
@@ -216,6 +244,9 @@ def build_embeddings(
     model_key = hashlib.sha256(configuration.encode()).hexdigest()
     started = time.perf_counter()
     encoded = 0
+    storage_dtype = encoder.config.get("dtype", "float32")
+    numpy_dtype = "<f2" if storage_dtype == "float16" else "<f4"
+    elem_bytes = 2 if storage_dtype == "float16" else 4
     with open_index(database) as db:
         _require_ready(db)
         db.executescript("""
@@ -247,7 +278,7 @@ def build_embeddings(
             embeddings: list[tuple[str, str, str, bytes]] = []
             for offset in range(0, len(rows), batch_size):
                 batch = rows[offset:offset + batch_size]
-                vectors = np.ascontiguousarray(encoder.encode([dict(row) for row in batch]), dtype="<f4")
+                vectors = np.ascontiguousarray(encoder.encode([dict(row) for row in batch]), dtype=numpy_dtype)
                 embeddings.extend(
                     (model_key, row["id"], row["sha256"], vector.tobytes())
                     for row, vector in zip(batch, vectors, strict=True)
@@ -275,7 +306,7 @@ def build_embeddings(
     result = {"model_key": model_key, **encoder.config, "encoded": encoded, "total": total,
               "vectors": count, "complete": complete,
               "elapsed_seconds": time.perf_counter() - started,
-              "vector_bytes": count * encoder.config["dimensions"] * 4}
+              "vector_bytes": count * encoder.config["dimensions"] * elem_bytes}
     write_json(database.with_name(f"embeddings-{model_key[:12]}.json"), result)
     return result
 
@@ -310,10 +341,29 @@ def _lexical_terms(tokens: Sequence[str]) -> list[str]:
     return terms
 
 
-def _lexical_matches(
-    db: sqlite3.Connection, terms: Sequence[str], filters: str, values: Sequence, limit: int,
+def _italian_stem_prefix(term: str) -> str | None:
+    """Return a conservative Italian morphological stem prefix for FTS5 expansion."""
+    low = term.casefold()
+    if len(low) < 7 or not low.isalpha():
+        return None
+    for suffix in _ITALIAN_SUFFIXES:
+        if low.endswith(suffix):
+            stem = low[:-len(suffix)]
+            if len(stem) >= 5:
+                return stem
+    return None
+
+
+def _fts_term_expr(term: str) -> str:
+    stem = _italian_stem_prefix(term)
+    if stem:
+        return f'("{term}" OR "{stem}"*)'
+    return f'"{term}"'
+
+
+def _run_fts_query(
+    db: sqlite3.Connection, expression: str, filters: str, values: Sequence, limit: int,
 ) -> list[str]:
-    expression = " OR ".join('"' + term + '"' for term in terms)
     # ORDER BY rank alone enables FTS5's native rank-ordered scan instead of a temp B-tree sort.
     if not filters:
         return [row[0] for row in db.execute(
@@ -325,6 +375,65 @@ def _lexical_matches(
         "WHERE chunks_fts MATCH ?" + filters + " ORDER BY f.rank LIMIT ?",
         [expression, *values, limit],
     )]
+
+
+def _citation_matches(
+    db: sqlite3.Connection, query: str, filters: str, values: Sequence, limit: int,
+) -> list[str]:
+    """Boost direct legal citations (e.g. 'art. 575 c.p.', 'art. 2 l. 241/1990')."""
+    art_match = _CITATION_ARTICLE_RE.search(query)
+    if not art_match:
+        return []
+    from .refs import normalize_fragment
+
+    anchor = normalize_fragment("art-" + art_match.group(1))
+    urn_patterns: list[str] = []
+    for pattern, tail in _CITATION_CODES:
+        if pattern.search(query):
+            urn_patterns.append(f"%{tail}")
+    if law_match := _CITATION_LAW_RE.search(query):
+        number, year = law_match.groups()
+        urn_patterns.append(f"%:{year}-%;{number}")
+    if not urn_patterns:
+        return []
+    like_sql = " OR ".join("c.document_urn LIKE ?" for _ in urn_patterns)
+    return [row[0] for row in db.execute(
+        f"SELECT c.id FROM chunks c WHERE c.anchor=? AND ({like_sql})"
+        + filters + " ORDER BY c.id LIMIT ?",
+        [anchor, *urn_patterns, *values, limit],
+    )]
+
+
+def _lexical_matches(
+    db: sqlite3.Connection, terms: Sequence[str], filters: str, values: Sequence, limit: int,
+    *, query: str = "",
+) -> list[str]:
+    hits: list[str] = []
+    seen: set[str] = set()
+    if query:
+        for cid in _citation_matches(db, query, filters, values, limit):
+            if cid not in seen:
+                seen.add(cid)
+                hits.append(cid)
+    specific = [t for t in terms if t.casefold() not in _GENERIC_LEGAL_TERMS]
+    and_terms = specific if len(specific) >= 2 else list(terms)
+    if 2 <= len(and_terms) <= 8:
+        and_expr = " AND ".join(_fts_term_expr(term) for term in and_terms)
+        for cid in _run_fts_query(db, and_expr, filters, values, limit):
+            if cid not in seen:
+                seen.add(cid)
+                hits.append(cid)
+                if len(hits) >= limit:
+                    return hits
+    if len(hits) < limit:
+        or_expr = " OR ".join(_fts_term_expr(term) for term in terms)
+        for cid in _run_fts_query(db, or_expr, filters, values, limit):
+            if cid not in seen:
+                seen.add(cid)
+                hits.append(cid)
+                if len(hits) >= limit:
+                    break
+    return hits
 
 
 def _update_best(
@@ -351,13 +460,16 @@ def _update_best(
 
 
 def _semantic_matches(
-    cursor: sqlite3.Cursor, vectors: Sequence, pool: int,
+    cursor: sqlite3.Cursor, vectors: Sequence, pool: int, *, storage_dtype: str = "float32",
 ) -> list[list[tuple[float, str]]]:
     import numpy as np
 
+    np_dtype = "<f2" if storage_dtype == "float16" else "<f4"
     rankings: list[list[tuple[float, str]]] = [[] for _ in vectors]
     while rows := cursor.fetchmany(4096):
-        matrix = np.frombuffer(b"".join(row[1] for row in rows), dtype="<f4").reshape(len(rows), -1)
+        matrix = np.frombuffer(b"".join(row[1] for row in rows), dtype=np_dtype).reshape(len(rows), -1)
+        if np_dtype == "<f2":
+            matrix = matrix.astype(np.float32, copy=False)
         # Keep each matrix-vector product identical to a standalone search, including rounding.
         for vector, best in zip(vectors, rankings, strict=True):
             _update_best(best, rows, matrix @ vector, pool)
@@ -406,9 +518,15 @@ def _fuse(
 ) -> list[dict]:
     scores = {identifier: score for score, identifier in matches}
     fused: dict[str, float] = {}
-    for ranking in (lexical, scores):
+    if lexical and scores:
+        weighted: tuple[tuple[float, Sequence[str] | dict[str, float]], ...] = (
+            (0.3, lexical), (0.7, scores),
+        )
+    else:
+        weighted = ((1.0, lexical), (1.0, scores))
+    for weight, ranking in weighted:
         for rank, identifier in enumerate(ranking, 1):
-            fused[identifier] = fused.get(identifier, 0) + 1 / (60 + rank)
+            fused[identifier] = fused.get(identifier, 0.0) + weight / (60 + rank)
     identifiers = sorted(fused, key=lambda key: (-fused[key], key))[:limit]
     records = _search_records(db, identifiers, slim=slim, has_metadata=has_metadata)
     return [records[identifier]
@@ -491,6 +609,7 @@ def _search_batch(
                 config["model"], config["revision"], config["dimensions"],
                 inference_batch_size=config.get("inference_batch_size"),
                 precision=config.get("precision", "float32"),
+                storage_dtype=config.get("dtype", "float32"),
             )
             if encoder.config != config:
                 raise ValueError("query encoder does not match the embedding index")
@@ -509,17 +628,21 @@ def _search_batch(
                     "AND e.sha256=c.sha256 WHERE e.model_key=?" + filters + " ORDER BY e.chunk_id",
                     [model_key, *values],
                 )
-            semantic = _semantic_matches(cursor, vectors, pool)
+            semantic = _semantic_matches(
+                cursor, vectors, pool, storage_dtype=config.get("dtype", "float32")
+            )
         storage = db.execute("SELECT value FROM index_meta WHERE key='storage_schema'").fetchone()
         slim = storage is not None and storage[0] == "2"
         has_metadata = any(row["name"] == "document_record" for row in
                            db.execute("PRAGMA table_info(indexed_documents)"))
         results = []
-        for tokens, matches in zip(terms, semantic, strict=True):
+        for raw_query, tokens, matches in zip(queries, terms, semantic, strict=True):
             lexical = []
             if tokens:
                 lexical_limit = limit if mode == "lexical" else pool
-                lexical = _lexical_matches(db, tokens, filters, values, lexical_limit)
+                lexical = _lexical_matches(
+                    db, tokens, filters, values, lexical_limit, query=raw_query
+                )
             results.append(_fuse(db, lexical, matches, limit, slim=slim, has_metadata=has_metadata))
         if pending_attestation is not None:
             try:

@@ -44,8 +44,21 @@ _HEADER_DATE_RE = re.compile(
 )
 _HEADER_RANGE_RE = re.compile(
     rf"^(?P<kind>.+?)\s+\d{{1,2}}[°º]?(?:\s+(?:{_MONTH_PATTERN}))?\s*-\s*"
-    rf"(?P<day>\d{{1,2}})[°º]?\s+(?P<month>{_MONTH_PATTERN})\s+(?P<year>\d{{4}})$",
+    rf"(?P<day>\d{{1,2}})[°º]?\s+(?P<month>{_MONTH_PATTERN})\s+(?P<year>\d{{4}})"
+    r"(?:\s*,\s*n\.\s*(?P<number>\S+))?$",
     re.IGNORECASE,
+)
+_HEADER_TRUNCATED_DATE_RE = re.compile(
+    rf"\s+\d{{1,2}}[°º]?\s+(?:{_MONTH_PATTERN})\s+\d{{1,3}}$",
+    re.IGNORECASE,
+)
+_INLINE_DATE_RE = re.compile(
+    rf"\b(?:del\s+|il\s+)?(?P<day>\d{{1,2}})[°º]?\s+(?P<month>{_MONTH_PATTERN})\s+(?P<year>\d{{4}})\b"
+    r"(?:\s*,?\s*n\.\s*(?P<number>[0-9A-Za-z/-]+))?",
+    re.IGNORECASE,
+)
+_NON_NORMATIVE_TYPE_PREFIXES = (
+    "COMUNICATO", "ERRATA-CORRIGE", "AVVISO", "CONCORSO", "DIARIO", "CONVOCAZIONE", "ESTRATTO",
 )
 _LEADING_NUMBER_RE = re.compile(r"^N\.\s*(?P<number>\S+)\s+(?P<rest>.+)$", re.IGNORECASE)
 _REFERENCE_DATE_RE = re.compile(r"\bdel\s+(\d{1,2})-(\d{1,2})-(\d{4})\b")
@@ -179,6 +192,37 @@ def _extract_article_label(text: str, index: int) -> str:
     return str(index)
 
 
+def is_normative_act_type(act_type: str | None) -> bool:
+    """Return False for non-normative notices, errata and public competitions."""
+    normalized = " ".join((act_type or "").split()).upper()
+    if not normalized:
+        return False
+    return not normalized.startswith(_NON_NORMATIVE_TYPE_PREFIXES)
+
+
+def parse_gazzetta_header(raw_header: str) -> tuple[str, str, str]:
+    """Return (type, iso_date, number) parsed from a Gazzetta header string."""
+    header = " ".join(raw_header.replace("\xa0", " ").split())
+    if not header:
+        return "ATTO", "", ""
+    number = ""
+    if lead := _LEADING_NUMBER_RE.match(header):
+        number = lead.group("number").strip().rstrip(",")
+        header = lead.group("rest").strip()
+    if match := _HEADER_RANGE_RE.match(header):
+        kind = match.group("kind").strip()
+        iso = _parse_italian_date(match.group("day"), match.group("month"), match.group("year"))
+        if match.group("number"):
+            number = match.group("number").strip().rstrip(",")
+        return kind or "ATTO", iso, number
+    if match := _HEADER_DATE_RE.match(header):
+        kind = match.group("kind").strip()
+        iso = _parse_italian_date(match.group("day"), match.group("month"), match.group("year"))
+        if match.group("number"):
+            number = match.group("number").strip().rstrip(",")
+        return kind or "ATTO", iso, number
+    cleaned = _HEADER_TRUNCATED_DATE_RE.sub("", header).strip()
+    return cleaned or header, "", number
 def _looks_like_article_start(text: str) -> bool:
     return any(_ARTICLE_HEADING_RE.match(line) for line in text.splitlines()[:5])
 
@@ -319,24 +363,7 @@ class FullAct(HTMLParser):
 
     def parse_header(self) -> tuple[str, str, str]:
         """Return (type, iso_date, number) parsed from testa_atto_preview."""
-        header = " ".join("".join(self._head_parts).replace("\xa0", " ").split())
-        if not header:
-            return "ATTO", "", ""
-        number = ""
-        if lead := _LEADING_NUMBER_RE.match(header):
-            number = lead.group("number").strip().rstrip(",")
-            header = lead.group("rest").strip()
-        if match := _HEADER_RANGE_RE.match(header):
-            kind = match.group("kind").strip()
-            iso = _parse_italian_date(match.group("day"), match.group("month"), match.group("year"))
-            return kind or "ATTO", iso, number
-        if match := _HEADER_DATE_RE.match(header):
-            kind = match.group("kind").strip()
-            iso = _parse_italian_date(match.group("day"), match.group("month"), match.group("year"))
-            if match.group("number"):
-                number = match.group("number").strip().rstrip(",")
-            return kind or "ATTO", iso, number
-        return header, "", number
+        return parse_gazzetta_header("".join(self._head_parts))
 
     def extract_articles(self, *, paired_notes: bool) -> tuple[list[tuple[str, str]], bool]:
         """Return ([(label, text), ...], text_complete) from wrapper_pre blocks."""
@@ -541,6 +568,7 @@ class Collector:
             "resources": resources,
             "articles": len(articles),
             "series": series,
+            "is_normative": is_normative_act_type(source.get("type")),
             "text_complete": text_complete,
             "empty_sections": empty_sections,
             "identity_source": identity_source,
@@ -724,12 +752,29 @@ class Collector:
         if not kind:
             kind = next((parse_qs(urlparse(frame).query).get("atto.tipoProvvedimento", [""])[0]
                          for frame in page.frames if "caricaArticoloDefault" in frame), "ATTO")
+        doc_date = metadata.get("eli:date_document", "")
+        doc_number = metadata.get("eli:number", "")
+        if not doc_date:
+            heading_text = " ".join(page.headings["h2"] or page.headings["h3"])
+            parsed_kind, parsed_date, parsed_number = parse_gazzetta_header(heading_text)
+            if parsed_date:
+                doc_date = parsed_date
+                if not doc_number and parsed_number:
+                    doc_number = parsed_number
+                if not kind or kind == "ATTO":
+                    kind = parsed_kind
+            elif match := _INLINE_DATE_RE.search(heading_text):
+                doc_date = _parse_italian_date(
+                    match.group("day"), match.group("month"), match.group("year")
+                )
+                if not doc_number and match.group("number"):
+                    doc_number = match.group("number").strip().rstrip(",")
         cached_detail = self.cache / hashlib.sha256(url.encode()).hexdigest() if self.cache_http else None
         acquired = datetime.fromtimestamp(cached_detail.stat().st_mtime, timezone.utc).isoformat() \
             if cached_detail and cached_detail.is_file() else datetime.now(timezone.utc).isoformat()
         source = {
-            "code": code, "date": metadata.get("eli:date_document", ""),
-            "publication_date": publication, "number": metadata.get("eli:number", ""),
+            "code": code, "date": doc_date,
+            "publication_date": publication, "number": doc_number,
             "type": kind, "title": " ".join("".join(page.title or page.headings["h3"]).split()),
             "urn": identifier, "publisher": "Gazzetta Ufficiale", "url": url,
             "acquired_at": acquired,

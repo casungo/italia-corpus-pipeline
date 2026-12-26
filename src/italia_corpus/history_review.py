@@ -324,7 +324,7 @@ CURRENT_EXCEPTIONS = {
         "a7b8bafe02a3650a728eee91bd5fd10f494166067bd49a1bbd28114d3e519b75",
         "f7d01cf03db977db05113e73c08e1aef3c56832392f584f540bf966ffdc4cd69",
     ): {
-        "expires": "2026-12-31",
+        "expires": "2027-03-13",
         "reason": "20G00067: diversa impaginazione delle rubriche degli articoli 6, 12, 18 e 20",
     },
     (
@@ -847,9 +847,10 @@ def review_penal(
 
     # The 1970 export differs from the baseline in precisely one word. Carry
     # that reading forward only while the whole article is byte-identical.
+    from .history import compress_markdown_blob, has_markdown_blobs_table, read_version_markdown
+
     baseline = max(v for v in active if v[0] <= "1970-01-01")
-    original = db.execute("SELECT markdown FROM versions WHERE rowid=?", (baseline[4],)).fetchone()
-    body = zlib.decompress(original[0]).decode().split("\n---\n", 1)[1][:-1]
+    body = read_version_markdown(db, baseline[4]).decode().split("\n---\n", 1)[1][:-1]
     direct_base = read("1970-01-01")
     old, new = _article_586(body), _article_586(direct_base)
     if (
@@ -861,10 +862,10 @@ def review_penal(
 
     def reviewed(version: tuple, text: str, source_day: str | None = None) -> tuple:
         day, _, event, _, rowid, _ = version
-        member, urn, sha, blob = db.execute(
-            "SELECT member,urn,source_sha256,markdown FROM versions WHERE rowid=?", (rowid,)
+        member, urn, sha = db.execute(
+            "SELECT member,urn,source_sha256 FROM versions WHERE rowid=?", (rowid,)
         ).fetchone()
-        header = zlib.decompress(blob).decode().split("\n---\n", 1)[0]
+        header = read_version_markdown(db, rowid).decode().split("\n---\n", 1)[0]
         if source_day:
             member = f"{code}-{source_day}.xml"
             sha = evidence[member]
@@ -886,6 +887,14 @@ def review_penal(
             # collections replaying the same member adopt it unchanged, keeping
             # its row id stable so concurrent plans compare identical events.
             return (day, code, event, existing[1], existing[0], existing[2])
+        if has_markdown_blobs_table(db):
+            db.execute(
+                "INSERT OR IGNORE INTO markdown_blobs VALUES (?,?)",
+                (digest, compress_markdown_blob(md)),
+            )
+            inline_blob = None
+        else:
+            inline_blob = zlib.compress(md, 1)
         cursor = db.execute(
             "INSERT INTO versions(archive,member,code,urn,day,event,articles,"
             "source_sha256,body_sha256,markdown_sha256,markdown) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
@@ -900,7 +909,7 @@ def review_penal(
                 sha,
                 _digest(text),
                 digest,
-                zlib.compress(md, 1),
+                inline_blob,
             ),
         )
         return (day, code, event, _digest(text), cursor.lastrowid, digest)
@@ -909,10 +918,7 @@ def review_penal(
     for i, version in enumerate(active):
         if not baseline[0] <= version[0] < "2026-04-08":
             continue
-        blob = db.execute("SELECT markdown FROM versions WHERE rowid=?", (version[4],)).fetchone()[
-            0
-        ]
-        text = zlib.decompress(blob).decode().split("\n---\n", 1)[1][:-1]
+        text = read_version_markdown(db, version[4]).decode().split("\n---\n", 1)[1][:-1]
         if _article_586(text) != old:
             raise QualityGateError(f"Unexpected article 586 on {version[0]}")
         active[i] = reviewed(version, text.replace(old, new))

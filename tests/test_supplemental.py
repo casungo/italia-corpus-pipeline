@@ -59,3 +59,54 @@ def test_supplemental_write_failure_keeps_previous_xml(tmp_path, monkeypatch) ->
 
     assert previous.read_bytes() == b"<previous/>"
     assert list(previous.parent.iterdir()) == [previous]
+
+
+def test_supplemental_type_and_added_missing_laws() -> None:
+    from italia_corpus.supplemental import SOURCES
+
+    by_code = {source["code"]: source for source in SOURCES}
+    assert by_code["035U1071"]["type"] == "REGIO DECRETO-LEGGE"
+    for code in ("005G0271", "008G0135", "008G0211", "010G0101", "011G0247", "012G0117"):
+        assert code in by_code
+        assert by_code[code]["urn"].startswith("urn:nir:stato:")
+
+
+def test_fetch_normattiva_prefers_direct_akn_and_constitution_fails_closed(monkeypatch) -> None:
+    import pytest
+    import requests
+    from italia_corpus import supplemental
+
+    akn_root = ET.Element("{http://docs.oasis-open.org/legaldocml/ns/akn/3.0}akomaNtoso")
+    regular = next(s for s in supplemental.SOURCES if s["code"] == "090G0294")
+    const = next(s for s in supplemental.SOURCES if s["code"] == "047U0001")
+
+    # Direct AKN succeeds -> no HTML scraper needed.
+    monkeypatch.setattr(supplemental, "_fetch_normattiva_direct_akn", lambda item: akn_root)
+    monkeypatch.setattr(
+        requests.Session, "get", lambda *a, **kw: pytest.fail("HTML fallback should not run")
+    )
+    assert supplemental._fetch_normattiva(regular) is akn_root
+
+    # Direct AKN fails -> regular act falls back to HTML scraper, Constitution fails closed.
+    monkeypatch.setattr(
+        supplemental, "_fetch_normattiva_direct_akn",
+        lambda item: (_ for _ in ()).throw(ValueError("AKN unavailable")),
+    )
+    with pytest.raises(ValueError, match="AKN unavailable"):
+        supplemental._fetch_normattiva(const)
+
+    def fake_session_get(self, url: str, **kwargs) -> requests.Response:
+        resp = requests.Response()
+        resp.url = url
+        resp.status_code = 200
+        if "caricaDettaglioAtto" in url:
+            body = """<a onclick="showArticle('/atto/caricaArticolo?art=1')" class="numero_articolo">1</a>"""
+        else:
+            body = '<div class="bodyTesto"><p>Testo di fallback.</p></div>'
+        resp._content = body.encode("utf-8")
+        resp._content_consumed = True
+        return resp
+
+    monkeypatch.setattr(requests.Session, "get", fake_session_get)
+    fallback_root = supplemental._fetch_normattiva(regular)
+    assert "Testo di fallback." in ET.tostring(fallback_root, encoding="unicode")

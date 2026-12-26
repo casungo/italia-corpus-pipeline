@@ -3,17 +3,18 @@
 from __future__ import annotations
 
 import fcntl
+import gzip
 import hashlib
 import json
 import re
 import shutil
 import sqlite3
+import threading
 import time
-import zlib
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from contextlib import closing
 from datetime import date, datetime
-from itertools import combinations
+from itertools import batched, combinations
 from pathlib import Path
 from zipfile import BadZipFile, ZipFile
 
@@ -35,7 +36,10 @@ from .history import (
     _stems,
     _timeline,
     _write_commits,
+    compress_markdown_blob,
     event_time,
+    read_version_blob,
+    read_version_markdown,
 )
 from .history_review import (
     CATALOG_EXCEPTIONS,
@@ -53,6 +57,7 @@ from .snapshot import QualityGateError, sha256_file
 REF = "refs/heads/history"
 CANDIDATE = "refs/italia-corpus/candidate"
 PLAN_VERSION = 3
+_REPACK_FULL_THRESHOLD = 20
 _HEADING_ANCHOR = re.compile(r'^<a id="([^"]+)"[^\n]*></a>$', re.M)
 _PROMULGATING_AUTHORITY = re.compile(r"\s*(?:IL|LA) (?:PRESIDENTE|MINISTR[OA])\b", re.I)
 _ENACTING_FORMULA = re.compile(
@@ -157,23 +162,61 @@ def _discover(
     """One fingerprint per format. A creation date alone never invalidates an archive."""
     inventory: dict = {}
     names: dict[str, str] = {}
-    with requests.Session() as session:
-        for row in fetch_predefined_collections():
+    probe_tasks: list[tuple[str, str, str, dict]] = []
+    for row in fetch_predefined_collections():
+        if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+            raise SnapshotDeadlineReached("history_discover")
+        name = collection_download_params(row)["nome"]
+        kind = str(row.get("formatoCollezione") or "").strip().upper()
+        if not name or kind not in {"O", "M", "V"} or (selected and name not in selected):
+            continue
+        key = _key(name)
+        names[name] = key
+        probe_tasks.append((name, kind, f"{key}-{kind}", row))
+
+    if len(probe_tasks) > 1:
+        local = threading.local()
+        created: list[requests.Session] = []
+        lock = threading.Lock()
+
+        def probe_one(task: tuple[str, str, str, dict]) -> tuple[str, str, str, dict]:
             if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
                 raise SnapshotDeadlineReached("history_discover")
-            name = collection_download_params(row)["nome"]
-            kind = str(row.get("formatoCollezione") or "").strip().upper()
-            if not name or kind not in {"O", "M", "V"} or (selected and name not in selected):
-                continue
-            names[name] = _key(name)
-            archive = f"{_key(name)}-{kind}"
-            fingerprint = _collection_fingerprint(row, session)
-            if archive in inventory and inventory[archive] != fingerprint:
-                raise QualityGateError(f"Conflicting catalog entries for {name}-{kind}")
-            inventory[archive] = fingerprint
-        _probe_omitted_verified_archives(
-            root, selected, inventory, names, session, deadline_monotonic=deadline_monotonic
-        )
+            client = getattr(local, "session", None)
+            if client is None:
+                client = requests.Session()
+                local.session = client
+                with lock:
+                    created.append(client)
+            t_name, t_kind, t_archive, t_row = task
+            return t_name, t_kind, t_archive, _collection_fingerprint(t_row, client)
+
+        try:
+            with ThreadPoolExecutor(max_workers=min(6, len(probe_tasks))) as pool:
+                probed = list(pool.map(probe_one, probe_tasks))
+        finally:
+            for client in created:
+                client.close()
+        for t_name, t_kind, t_archive, fingerprint in probed:
+            if t_archive in inventory and inventory[t_archive] != fingerprint:
+                raise QualityGateError(f"Conflicting catalog entries for {t_name}-{t_kind}")
+            inventory[t_archive] = fingerprint
+        with requests.Session() as session:
+            _probe_omitted_verified_archives(
+                root, selected, inventory, names, session, deadline_monotonic=deadline_monotonic
+            )
+    else:
+        with requests.Session() as session:
+            for t_name, t_kind, t_archive, t_row in probe_tasks:
+                if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+                    raise SnapshotDeadlineReached("history_discover")
+                fingerprint = _collection_fingerprint(t_row, session)
+                if t_archive in inventory and inventory[t_archive] != fingerprint:
+                    raise QualityGateError(f"Conflicting catalog entries for {t_name}-{t_kind}")
+                inventory[t_archive] = fingerprint
+            _probe_omitted_verified_archives(
+                root, selected, inventory, names, session, deadline_monotonic=deadline_monotonic
+            )
     if not inventory or selected - names.keys():
         raise QualityGateError(f"Missing Normattiva collections: {sorted(selected - names.keys())}")
     by_key = {key: name for name, key in names.items()}
@@ -237,12 +280,29 @@ def _index(
     db.execute("CREATE INDEX IF NOT EXISTS dates_entry ON dates(archive,entry)")
     db.execute("CREATE TABLE IF NOT EXISTS plans (name TEXT PRIMARY KEY, plan TEXT)")
     db.execute("CREATE TABLE IF NOT EXISTS indexed (archive TEXT PRIMARY KEY, token TEXT)")
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS archive_members ("
+        "archive TEXT NOT NULL, member TEXT NOT NULL, crc INTEGER NOT NULL, size INTEGER NOT NULL, "
+        "PRIMARY KEY (archive, member))"
+    )
     known = dict(db.execute("SELECT * FROM sources"))
     complete = dict(db.execute("SELECT * FROM indexed"))
     sources = {}
     with ProcessPoolExecutor(workers, mp_context=worker_mp_context()) as pool:
         for name, paths in archives.items():
             identities = None
+            codici_v_changed = False
+            if name == "Codici" and "V" in paths:
+                v_archive = f"{_key(name)}-V"
+                v_probe = fingerprints.get(v_archive, {})
+                v_token = json.dumps(v_probe, sort_keys=True)
+                if not (
+                    v_probe.get("etag")
+                    and v_probe.get("length")
+                    and complete.get(v_archive) == v_token
+                    and v_archive in known
+                ):
+                    codici_v_changed = known.get(v_archive) != sha256_file(paths["V"])
             for kind, path in paths.items():
                 if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
                     raise SnapshotDeadlineReached("history_index")
@@ -260,14 +320,64 @@ def _index(
                     sources[archive] = known[archive]
                     continue
                 digest = sources[archive] = sha256_file(path)
-                if known.get(archive) != digest:
+                archive_changed = known.get(archive) != digest
+                new_member_meta: dict[str, tuple[int, int]] | None = None
+                if archive_changed:
                     db.execute("DELETE FROM plans WHERE name=?", (name,))
                     db.execute("DELETE FROM indexed WHERE archive=?", (archive,))
-                    for table in ("versions", "dates"):
-                        db.execute(f"DELETE FROM {table} WHERE archive=?", (archive,))
+                    old_meta = {
+                        row[0]: (row[1], row[2])
+                        for row in db.execute(
+                            "SELECT member, crc, size FROM archive_members WHERE archive=?",
+                            (archive,),
+                        )
+                    }
+                    indexed_members = {
+                        row[0]
+                        for row in db.execute(
+                            "SELECT member FROM versions WHERE archive=?", (archive,)
+                        )
+                    }
+                    from .snapshot import safe_zip_members
+
+                    with ZipFile(path) as zf:
+                        new_member_meta = {
+                            info.filename: (info.CRC, info.file_size)
+                            for info in safe_zip_members(zf)
+                        }
+                    can_diff = (
+                        bool(old_meta)
+                        and old_meta.keys() == indexed_members
+                        and not (name == "Codici" and codici_v_changed)
+                    )
+                    if can_diff:
+                        removed = old_meta.keys() - new_member_meta.keys()
+                        changed = {
+                            member
+                            for member, sig in new_member_meta.items()
+                            if old_meta.get(member) != sig
+                        }
+                        stale = removed | changed
+                        if stale:
+                            stale_rows = [(archive, member) for member in stale]
+                            for table in ("versions", "dates", "archive_members"):
+                                db.executemany(
+                                    f"DELETE FROM {table} WHERE archive=? AND member=?",
+                                    stale_rows,
+                                )
+                            logger.info(
+                                "%s: incremental ZIP diff (%d unchanged, %d changed, %d removed)",
+                                archive,
+                                len(new_member_meta) - len(changed),
+                                len(changed),
+                                len(removed),
+                            )
+                    else:
+                        for table in ("versions", "dates", "archive_members"):
+                            db.execute(f"DELETE FROM {table} WHERE archive=?", (archive,))
                     db.execute("INSERT OR REPLACE INTO sources VALUES (?,?)", (archive, digest))
                     db.commit()
-                if known.get(archive) != digest or archive not in complete:
+                if archive_changed or archive not in complete:
                     if name == "Codici" and "V" in paths and identities is None:
                         identities = _identities(paths["V"])
                     _index_members(
@@ -276,14 +386,25 @@ def _index(
                         recovery_dir=recovery_dir,
                         deadline_monotonic=deadline_monotonic,
                     )
+                    if new_member_meta is None:
+                        from .snapshot import safe_zip_members
+
+                        with ZipFile(path) as zf:
+                            new_member_meta = {
+                                info.filename: (info.CRC, info.file_size)
+                                for info in safe_zip_members(zf)
+                            }
+                    db.executemany(
+                        "INSERT OR REPLACE INTO archive_members VALUES (?,?,?,?)",
+                        ((archive, m, crc, sz) for m, (crc, sz) in new_member_meta.items()),
+                    )
                 db.execute("INSERT OR REPLACE INTO indexed VALUES (?,?)", (archive, token))
                 db.commit()
     return sources
 
 
 def _text(db: sqlite3.Connection, rowid: int) -> str:
-    (blob,) = db.execute("SELECT markdown FROM versions WHERE rowid=?", (rowid,)).fetchone()
-    return _body(zlib.decompress(blob).decode())
+    return _body(read_version_markdown(db, rowid).decode())
 
 
 def _matches_initial_multiversion(
@@ -375,9 +496,10 @@ def _resolve_overlap(
                         or not sources[incomplete][0].endswith("-O")
                     ):
                         continue
-                    full, short = (_history_body(db.execute(
-                        "SELECT markdown FROM versions WHERE rowid=?", (rowid,),
-                    ).fetchone()[0]) for rowid in (complete, incomplete))
+                    full, short = (
+                        _history_body(read_version_blob(db, rowid))
+                        for rowid in (complete, incomplete)
+                    )
                     if _missing_preamble(full, short):
                         selection, reason = complete, "preambolo"
                         break
@@ -686,10 +808,19 @@ def _advance(
     publications = {}
     commits_by_ts: dict[str, list[str]] = {}
     reconciled_verified: dict[str, dict[str, str]] = {}
+    body_by_rowid: dict[int, str] = {}
+    all_rowids = list({rowid for _, _, _, rowid, _, _, _ in events})
+    for chunk in batched(all_rowids, 900):
+        placeholders = ",".join("?" for _ in chunk)
+        for rid, body_sha in db.execute(
+            f"SELECT rowid, body_sha256 FROM versions WHERE rowid IN ({placeholders})",
+            chunk,
+        ):
+            body_by_rowid[rid] = body_sha
     for day, code, event, rowid, digest, urn, publication in events:
         publications[code] = publication
         key = f"{code}/{day}/{event}"
-        (body,) = db.execute("SELECT body_sha256 FROM versions WHERE rowid=?", (rowid,)).fetchone()
+        body = body_by_rowid[rowid]
         if key in accepted:
             if (
                 accepted[key][0] != urn
@@ -698,10 +829,7 @@ def _advance(
                 raise QualityGateError(f"Previously verified text changed: {key}")
             if accepted[key][1] != body:
                 committed = _committed_markdown(cwd, parent, code, day, event, commits_by_ts)
-                (blob,) = db.execute(
-                    "SELECT markdown FROM versions WHERE rowid=?", (rowid,)
-                ).fetchone()
-                raw = zlib.decompress(blob)
+                raw = read_version_markdown(db, rowid)
                 if hashlib.sha256(raw).hexdigest() != digest:
                     raise QualityGateError(f"Invalid cached Markdown: row {rowid}")
                 if committed is None or not same_wording(committed, raw.decode()):
@@ -729,19 +857,22 @@ def _advance(
                         body = accepted[key][1]
                         digest = hashlib.sha256(committed.encode()).hexdigest()
                         if not dry_run:
-                            compressed = zlib.compress(committed.encode(), 1)
+                            compressed = compress_markdown_blob(committed.encode())
                             editorial_code = code.split("-", 1)[0]
                             db.execute(
-                                "UPDATE versions SET markdown=?, body_sha256=?, markdown_sha256=? "
-                                "WHERE rowid=?",
-                                (compressed, body, digest, rowid),
+                                "INSERT OR IGNORE INTO markdown_blobs VALUES (?,?)",
+                                (digest, compressed),
                             )
                             db.execute(
-                                "UPDATE versions SET markdown=?, body_sha256=?, markdown_sha256=? "
+                                "UPDATE versions SET markdown=NULL, body_sha256=?, markdown_sha256=? "
+                                "WHERE rowid=?",
+                                (body, digest, rowid),
+                            )
+                            db.execute(
+                                "UPDATE versions SET markdown=NULL, body_sha256=?, markdown_sha256=? "
                                 "WHERE urn=? AND code=? AND publication=? AND day=? AND event=? "
                                 "AND body_sha256=?",
                                 (
-                                    compressed,
                                     body,
                                     digest,
                                     urn,
@@ -811,16 +942,20 @@ def _advance(
         expected = [int(event_time(day).timestamp()) for day in dict.fromkeys(e[0] for e in new)]
         if dates != [f"{stamp} {stamp}" for stamp in expected]:
             raise QualityGateError("Unexpected history dates")
-        git(["repack", "-ad"], cwd)
-        git(["fsck", "--strict"], cwd)
+        pack_dir = repo / "objects" / "pack"
+        pack_count = len(list(pack_dir.glob("*.pack"))) if pack_dir.is_dir() else 0
+        if not parent or pack_count >= _REPACK_FULL_THRESHOLD:
+            git(["repack", "-ad"], cwd)
+            git(["fsck", "--strict"], cwd)
+        else:
+            git(["repack", "-d"], cwd)
         tree = dict(
             line.split("\t")[::-1] for line in git(["ls-tree", "-r", head], cwd).stdout.splitlines()
         )
         if len(tree) != len(last):
             raise QualityGateError("Unexpected historical tree size")
         for code, rowid in {e[1]: e[3] for e in new}.items():
-            (blob,) = db.execute("SELECT markdown FROM versions WHERE rowid=?", (rowid,)).fetchone()
-            md = zlib.decompress(blob)
+            md = read_version_markdown(db, rowid)
             oid = hashlib.sha1(f"blob {len(md)}\0".encode() + md).hexdigest()
             if tree.get(f"atti/{code}.md") != f"100644 blob {oid}":
                 raise QualityGateError(f"Git tree mismatch: {code}")
@@ -835,7 +970,23 @@ def _advance(
     elif previous.get("publications") != publications or accepted != records:
         _save(state, {**previous, "events": records, "publications": publications})
     report["identity_version"] = 2
-    _save(root / "report.json", report)
+    compact_collections = {}
+    acts_payload = {}
+    for cname, cdetails in report.get("collections", {}).items():
+        acts_map = cdetails.get("acts")
+        if isinstance(acts_map, dict):
+            acts_payload[cname] = acts_map
+            compact_collections[cname] = {
+                k: v for k, v in cdetails.items() if k != "acts"
+            } | {"act_count": len(acts_map)}
+        else:
+            compact_collections[cname] = cdetails
+    if acts_payload:
+        acts_tmp = root / "report-acts.json.gz.partial"
+        with gzip.open(acts_tmp, "wt", encoding="utf-8") as stream:
+            json.dump(acts_payload, stream, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+        acts_tmp.replace(root / "report-acts.json.gz")
+    _save(root / "report.json", {**report, "collections": compact_collections})
     return report
 
 

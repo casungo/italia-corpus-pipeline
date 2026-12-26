@@ -28,7 +28,7 @@ SOURCES = (
     {"code": "047U0001", "date": "1947-12-27", "publication_date": "1947-12-27", "number": "Costituzione", "min_articles": "139", "type": "COSTITUZIONE", "title": "Costituzione della Repubblica italiana", "urn": "urn:nir:stato:costituzione"},
     {"code": "030U1398", "date": "1930-10-19", "publication_date": "1930-10-26", "number": "1398", "min_articles": "100", "type": "REGIO DECRETO", "title": "Codice penale", "urn": "urn:nir:stato:regio.decreto:1930-10-19;1398"},
     {"code": "031U0889", "date": "1931-06-15", "publication_date": "1931-07-17", "number": "889", "min_articles": "25", "type": "LEGGE", "title": "Riordinamento dell'istruzione media tecnica", "urn": "urn:nir:stato:legge:1931-06-15;889"},
-    {"code": "035U1071", "date": "1935-06-20", "publication_date": "1935-07-02", "number": "1071", "min_articles": "10", "type": "REGIO DECRETO LEGGE", "title": "Modifiche ed aggiornamenti al testo unico delle leggi sull'istruzione", "urn": "urn:nir:stato:regio.decreto.legge:1935-06-20;1071"},
+    {"code": "035U1071", "date": "1935-06-20", "publication_date": "1935-07-02", "number": "1071", "min_articles": "10", "type": "REGIO DECRETO-LEGGE", "title": "Modifiche ed aggiornamenti al testo unico delle leggi sull'istruzione", "urn": "urn:nir:stato:regio.decreto.legge:1935-06-20;1071"},
     {"code": "042U0262", "date": "1942-03-16", "publication_date": "1942-04-04", "number": "262", "min_articles": "100", "type": "REGIO DECRETO", "title": "Codice civile", "urn": "urn:nir:stato:regio.decreto:1942-03-16;262"},
     {"code": "062U1643", "date": "1962-12-06", "publication_date": "1962-12-12", "number": "1643", "min_articles": "8", "type": "LEGGE", "title": "Istituzione dell'Ente nazionale per l'energia elettrica", "urn": "urn:nir:stato:legge:1962-12-06;1643"},
     {"code": "081U0689", "date": "1981-11-24", "publication_date": "1981-11-30", "number": "689", "min_articles": "60", "type": "LEGGE", "title": "Modifiche al sistema penale", "urn": "urn:nir:stato:legge:1981-11-24;689"},
@@ -38,6 +38,12 @@ SOURCES = (
     {"code": "001G0429", "date": "2001-06-06", "publication_date": "2001-10-20", "number": "380", "min_articles": "1", "type": "DECRETO DEL PRESIDENTE DELLA REPUBBLICA", "title": "Testo unico delle disposizioni legislative e regolamentari in materia edilizia", "urn": "urn:nir:stato:decreto.presidente.repubblica:2001-06-06;380"},
     {"code": "011G0193", "date": "2011-08-01", "publication_date": "2011-09-22", "number": "151", "min_articles": "1", "type": "DECRETO DEL PRESIDENTE DELLA REPUBBLICA", "title": "Regolamento recante semplificazione della disciplina dei procedimenti relativi alla prevenzione degli incendi", "urn": "urn:nir:stato:decreto.presidente.repubblica:2011-08-01;151"},
     {"code": "006G0171", "date": "2006-04-03", "publication_date": "2006-04-14", "number": "152", "min_articles": "1", "type": "DECRETO LEGISLATIVO", "title": "Norme in materia ambientale", "urn": "urn:nir:stato:decreto.legislativo:2006-04-03;152"},
+    {"code": "005G0271", "date": "2005-11-28", "publication_date": "2005-12-01", "number": "246", "min_articles": "10", "type": "LEGGE", "title": "Semplificazione e riassetto normativo per l'anno 2005", "urn": "urn:nir:stato:legge:2005-11-28;246"},
+    {"code": "008G0135", "date": "2008-06-25", "publication_date": "2008-06-25", "number": "112", "min_articles": "20", "type": "DECRETO-LEGGE", "title": "Disposizioni urgenti per lo sviluppo economico, la semplificazione, la competitività, la stabilizzazione della finanza pubblica e la perequazione tributaria", "urn": "urn:nir:stato:decreto.legge:2008-06-25;112"},
+    {"code": "008G0211", "date": "2008-11-29", "publication_date": "2008-11-29", "number": "185", "min_articles": "15", "type": "DECRETO-LEGGE", "title": "Misure urgenti per il sostegno a famiglie, lavoro, occupazione e impresa e per ridisegnare in funzione anti-crisi il quadro strategico nazionale", "urn": "urn:nir:stato:decreto.legge:2008-11-29;185"},
+    {"code": "010G0101", "date": "2010-05-31", "publication_date": "2010-05-31", "number": "78", "min_articles": "20", "type": "DECRETO-LEGGE", "title": "Misure urgenti in materia di stabilizzazione finanziaria e di competitività economica", "urn": "urn:nir:stato:decreto.legge:2010-05-31;78"},
+    {"code": "011G0247", "date": "2011-12-06", "publication_date": "2011-12-06", "number": "201", "min_articles": "20", "type": "DECRETO-LEGGE", "title": "Disposizioni urgenti per la crescita, l'equità e il consolidamento dei conti pubblici", "urn": "urn:nir:stato:decreto.legge:2011-12-06;201"},
+    {"code": "012G0117", "date": "2012-07-06", "publication_date": "2012-07-06", "number": "95", "min_articles": "10", "type": "DECRETO-LEGGE", "title": "Disposizioni urgenti per la revisione della spesa pubblica con invarianza dei servizi ai cittadini", "urn": "urn:nir:stato:decreto.legge:2012-07-06;95"},
 )
 
 
@@ -110,28 +116,51 @@ def _akn_document(source: dict[str, str], articles: list[tuple[str, str]]) -> ET
     return root
 
 
-def _fetch_normattiva(source: dict[str, str]) -> ET.Element:
-    if source["code"] == "047U0001":
-        from .normattiva_pipeline import _fetch_direct_akn
-        from .converter import _source_xml_text
-        from .akn import count_akn_articles, extract_frontmatter
+def _fetch_normattiva_direct_akn(source: dict[str, str]) -> ET.Element:
+    from .akn import count_akn_articles, extract_frontmatter
+    from .converter import _source_xml_text
+    from .normattiva_pipeline import _fetch_direct_akn
 
-        with requests.Session() as session:
-            raw = _fetch_direct_akn(
-                session, f"{source['publication_date']}_{source['code']}_V.xml",
-                date.today().isoformat(),
-            )
-        root = ET.fromstring(_source_xml_text(raw))
-        fm = extract_frontmatter(root, "V")
-        if fm.urn != source["urn"] or fm.codice_redazionale != source["code"] or count_akn_articles(root) < 139:
-            raise ValueError("Constitution export has the wrong identity or incomplete articles")
-        proprietary = root.find(f".//{{{AKN_NS}}}meta/{{{AKN_NS}}}proprietary")
-        if proprietary is not None:
+    with requests.Session() as session:
+        raw = _fetch_direct_akn(
+            session,
+            f"{source['publication_date']}_{source['code']}_V.xml",
+            date.today().isoformat(),
+        )
+    root = ET.fromstring(_source_xml_text(raw))
+    fm = extract_frontmatter(root, "V")
+    min_articles = int(source["min_articles"])
+    if (
+        fm.urn != source["urn"]
+        or fm.codice_redazionale != source["code"]
+        or count_akn_articles(root) < min_articles
+    ):
+        raise ValueError(
+            f"Direct AKN export for {source['code']} has wrong identity or incomplete articles"
+        )
+    proprietary = root.find(f".//{{{AKN_NS}}}meta/{{{AKN_NS}}}proprietary")
+    if proprietary is not None:
+        if proprietary.find(f"{{{ELI_NS}}}source_url") is None:
             ET.SubElement(proprietary, f"{{{ELI_NS}}}source_url").text = (
                 f"{NORMATTIVA}/uri-res/N2Ls?{source['urn']}"
             )
-            ET.SubElement(proprietary, f"{{{ELI_NS}}}date_acquired").text = datetime.now(timezone.utc).isoformat()
-        return root
+        if proprietary.find(f"{{{ELI_NS}}}date_acquired") is None:
+            ET.SubElement(proprietary, f"{{{ELI_NS}}}date_acquired").text = (
+                datetime.now(timezone.utc).isoformat()
+            )
+    return root
+
+
+def _fetch_normattiva(source: dict[str, str]) -> ET.Element:
+    if source["code"] == "047U0001":
+        return _fetch_normattiva_direct_akn(source)
+    try:
+        return _fetch_normattiva_direct_akn(source)
+    except (requests.RequestException, ET.ParseError, ValueError) as exc:
+        logger.warning(
+            "Direct AKN unavailable for supplemental %s (%s); falling back to HTML article fetch",
+            source["code"], exc,
+        )
     with requests.Session() as session:
         detail = session.get(
             f"{NORMATTIVA}/atto/caricaDettaglioAtto",

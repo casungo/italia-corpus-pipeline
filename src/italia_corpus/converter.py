@@ -8,7 +8,9 @@ import hashlib
 import json
 import multiprocessing
 import os
+import posixpath
 import re
+import shutil
 import sqlite3
 import time
 import xml.etree.ElementTree as ET
@@ -36,7 +38,10 @@ _NORMATTIVA_LINK_PREFIX = "https://www.normattiva.it/uri-res/N2Ls?"
 _EXTERNAL_NORMATTIVA_LINK = re.compile(
     r"\]\(https://www\.normattiva\.it/uri-res/N2Ls\?([^#)\s]+)(?:#[^)\s]*)?\)"
 )
-_RENDER_CACHE_SCHEMA_VERSION = 1
+_INTERNAL_MD_LINK = re.compile(
+    r"\]\((?!https://www\.normattiva\.it)([^#)\s]+)(?:#[^)\s]*)?\)"
+)
+_RENDER_CACHE_SCHEMA_VERSION = 2
 
 
 class SnapshotDeadlineReached(Exception):
@@ -319,6 +324,7 @@ class _RenderOutcome:
     source_format: str = ""
     xml_sha256: str = ""
     external_keys: tuple[str, ...] | None = None
+    internal_targets: tuple[str, ...] | None = None
     error: ConversionError | None = None
 
 
@@ -335,6 +341,7 @@ class _CachedRenderEntry:
     unresolved_links: int
     unsupported_tags: tuple[str, ...]
     external_keys: tuple[str, ...] | None
+    internal_targets: tuple[str, ...] | None = None
 
 
 _RENDER_CREATED_DIRS: set[Path] = set()
@@ -362,6 +369,23 @@ def _extract_external_keys(markdown: str, external_links: int) -> tuple[str, ...
         tail = lookup_urn.rsplit(":", 1)[-1]
         keys.add(f"{URN_ALIAS_PREFIX}{tail}")
     return tuple(sorted(keys))
+
+
+def _extract_internal_targets(
+    markdown: str, repo_path: str, internal_links: int,
+) -> tuple[str, ...] | None:
+    """Return normalized repo_paths of internal links so cache invalidation is selective."""
+    if internal_links == 0:
+        return ()
+    matched = _INTERNAL_MD_LINK.findall(markdown)
+    if len(matched) != internal_links:
+        return None
+    source_dir = posixpath.dirname(repo_path)
+    targets = {
+        posixpath.normpath(posixpath.join(source_dir, rel)) if source_dir else posixpath.normpath(rel)
+        for rel in matched
+    }
+    return tuple(sorted(targets))
 
 
 @lru_cache(maxsize=1)
@@ -393,17 +417,20 @@ def _load_render_cache(
             )
             if not isinstance(prev_urn_index, dict):
                 return {}, set(), set()
-            moved_or_removed = {
-                key for key, value in prev_urn_index.items()
+            moved_or_removed_paths = {
+                value for key, value in prev_urn_index.items()
                 if current_urn_index.get(key) != value
             }
             added_keys = current_urn_index.keys() - prev_urn_index.keys()
+            columns = {row[1] for row in db.execute("PRAGMA table_info(entries)")}
+            has_internal = "internal_targets" in columns
+            select_internal = ", internal_targets" if has_internal else ""
             entries: dict[str, _CachedRenderEntry] = {}
             for row in db.execute(
-                """
+                f"""
                 SELECT repo_path, xml_sha256, source_format, urn, codice_redazionale, md_sha256,
                        articles, internal_links, external_links, unresolved_links,
-                       unsupported_tags, external_keys
+                       unsupported_tags, external_keys{select_internal}
                 FROM entries
                 """
             ):
@@ -412,6 +439,11 @@ def _load_render_cache(
                     None if row[11] is None
                     else () if row[11] == "[]"
                     else tuple(json.loads(row[11]))
+                )
+                int_targets = (
+                    None if not has_internal or row[12] is None
+                    else () if row[12] == "[]"
+                    else tuple(json.loads(row[12]))
                 )
                 entries[row[0]] = _CachedRenderEntry(
                     xml_sha256=row[1],
@@ -425,8 +457,9 @@ def _load_render_cache(
                     unresolved_links=row[9],
                     unsupported_tags=tags,
                     external_keys=ext_keys,
+                    internal_targets=int_targets,
                 )
-            return entries, moved_or_removed, added_keys
+            return entries, moved_or_removed_paths, added_keys
     except (OSError, sqlite3.Error, ValueError, TypeError, zlib.error):
         logger.warning("Ignoring invalid render cache %s", cache_path)
         return {}, set(), set()
@@ -463,9 +496,13 @@ def _save_render_cache(
                     external_links INTEGER NOT NULL,
                     unresolved_links INTEGER NOT NULL,
                     unsupported_tags TEXT NOT NULL,
-                    external_keys TEXT
+                    external_keys TEXT,
+                    internal_targets TEXT
                 );
             """)
+            columns = {row[1] for row in db.execute("PRAGMA table_info(entries)")}
+            if "internal_targets" not in columns:
+                db.execute("ALTER TABLE entries ADD COLUMN internal_targets TEXT")
             with db:
                 existing_paths = {row[0] for row in db.execute("SELECT repo_path FROM entries")}
                 stale_paths = existing_paths - active_paths
@@ -490,6 +527,9 @@ def _save_render_cache(
                         None if outcome.external_keys is None else json.dumps(
                             list(outcome.external_keys), ensure_ascii=False
                         ),
+                        None if outcome.internal_targets is None else json.dumps(
+                            list(outcome.internal_targets), ensure_ascii=False
+                        ),
                     )
                     for outcome in updated_outcomes
                     if outcome.converted and outcome.xml_sha256
@@ -500,8 +540,8 @@ def _save_render_cache(
                         INSERT OR REPLACE INTO entries (
                             repo_path, xml_sha256, source_format, urn, codice_redazionale,
                             md_sha256, articles, internal_links, external_links,
-                            unresolved_links, unsupported_tags, external_keys
-                        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+                            unresolved_links, unsupported_tags, external_keys, internal_targets
+                        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
                         """,
                         rows,
                     )
@@ -521,7 +561,7 @@ def _try_reuse_cached_render(
     entry: _CachedRenderEntry | None,
     reuse_source: Path,
     output: Path,
-    moved_or_removed: set[str],
+    moved_or_removed_paths: set[str],
     added_keys: set[str],
 ) -> _RenderOutcome | None:
     if entry is None or not candidate.xml_sha256:
@@ -533,10 +573,14 @@ def _try_reuse_cached_render(
         or entry.codice_redazionale != (candidate.metadata.codice_redazionale or "")
     ):
         return None
-    if moved_or_removed and (
-        entry.internal_links > 0 or entry.external_links > 0 or entry.unresolved_links > 0
-    ):
-        return None
+    if moved_or_removed_paths:
+        if entry.unresolved_links > 0:
+            return None
+        if entry.internal_links > 0 and (
+            entry.internal_targets is None
+            or not moved_or_removed_paths.isdisjoint(entry.internal_targets)
+        ):
+            return None
     if added_keys:
         if entry.unresolved_links > 0:
             return None
@@ -547,14 +591,21 @@ def _try_reuse_cached_render(
     if not source_file.is_file():
         return None
     try:
-        raw_md = source_file.read_bytes()
+        with source_file.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
     except OSError:
         return None
-    if hashlib.sha256(raw_md).hexdigest() != entry.md_sha256:
+    if digest != entry.md_sha256:
         return None
     target = output / candidate.repo_path
     _ensure_parent_dir(target)
-    target.write_bytes(raw_md)
+    if source_file.resolve() != target.resolve():
+        if target.exists() or target.is_symlink():
+            target.unlink()
+        try:
+            os.link(source_file, target)
+        except OSError:
+            shutil.copy2(source_file, target)
     return _RenderOutcome(
         repo_path=candidate.repo_path,
         collection=candidate.collection,
@@ -573,6 +624,7 @@ def _try_reuse_cached_render(
         source_format=entry.source_format,
         xml_sha256=entry.xml_sha256,
         external_keys=entry.external_keys,
+        internal_targets=entry.internal_targets,
     )
 
 
@@ -613,6 +665,9 @@ def _render_to_outcome(
         outcome.urn = fm.urn or ""
         outcome.codice_redazionale = fm.codice_redazionale or ""
         outcome.external_keys = _extract_external_keys(markdown, stats.external_links)
+        outcome.internal_targets = _extract_internal_targets(
+            markdown, candidate.repo_path, stats.internal_links
+        )
     except Exception as exc:
         outcome.error = ConversionError(
             str(candidate.xml_path), str(exc), candidate.collection, "render_error"

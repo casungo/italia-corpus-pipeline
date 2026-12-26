@@ -467,6 +467,77 @@ def verify_archive(db: sqlite3.Connection, destination: Path) -> int:
     return damaged
 
 
+def prune_http_cache(destination: Path, *, min_age_hours: int = 24) -> dict[str, int]:
+    """Delete stale raw HTML files from acquisition/http after XML extraction."""
+    http_dir = destination / "http"
+    if not http_dir.is_dir():
+        return {"removed_files": 0, "reclaimed_bytes": 0}
+    cutoff = time.time() - max(0, min_age_hours) * 3600
+    removed = 0
+    reclaimed = 0
+    with os.scandir(http_dir) as entries:
+        for entry in entries:
+            if not entry.is_file(follow_symlinks=False):
+                continue
+            try:
+                st = entry.stat(follow_symlinks=False)
+                if min_age_hours == 0 or st.st_mtime <= cutoff:
+                    os.unlink(entry.path)
+                    removed += 1
+                    reclaimed += st.st_size
+            except OSError:
+                continue
+    if removed:
+        logger.info(
+            "Pruned %d cached Gazzetta HTTP files (%.1f MB reclaimed)",
+            removed, reclaimed / (1024 * 1024),
+        )
+    return {"removed_files": removed, "reclaimed_bytes": reclaimed}
+
+
+def compact_archive_db(destination: Path) -> dict[str, int]:
+    """Trim redundant resource lists from full-act print records and VACUUM archive.sqlite."""
+    db_path = destination / "archive.sqlite"
+    if not db_path.is_file():
+        return {"updated_rows": 0, "bytes_before": 0, "bytes_after": 0}
+    bytes_before = db_path.stat().st_size
+    updated = 0
+    db = _database(destination)
+    try:
+        rows = db.execute(
+            "SELECT rowid, record FROM acts WHERE status='complete' AND record IS NOT NULL"
+        )
+        batch: list[tuple[str, int]] = []
+        for row in rows:
+            try:
+                rec = json.loads(row["record"])
+            except ValueError:
+                continue
+            resources = rec.get("resources")
+            if isinstance(resources, list) and len(resources) > 1:
+                compact = [r for r in resources if r.get("format") == "pdf"]
+                if not compact:
+                    compact = resources[:1]
+                if len(compact) != len(resources):
+                    rec["resources"] = compact
+                    batch.append((json.dumps(rec, ensure_ascii=False, separators=(",", ":")), row["rowid"]))
+            if len(batch) >= 1000:
+                with db:
+                    db.executemany("UPDATE acts SET record=? WHERE rowid=?", batch)
+                updated += len(batch)
+                batch.clear()
+        if batch:
+            with db:
+                db.executemany("UPDATE acts SET record=? WHERE rowid=?", batch)
+            updated += len(batch)
+        db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        db.execute("VACUUM")
+    finally:
+        db.close()
+    bytes_after = db_path.stat().st_size
+    return {"updated_rows": updated, "bytes_before": bytes_before, "bytes_after": bytes_after}
+
+
 class PDFRequestPacer:
     """Share AIMD request spacing, server backoff, and gradual recovery across worker threads."""
     def __init__(

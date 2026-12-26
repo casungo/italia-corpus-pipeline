@@ -280,3 +280,26 @@ def test_same_wording_normalizes_punctuation_spacing_and_rejects_substantive_dif
         doc("dicui al comma 1"),
     )
 
+
+def test_same_wording_bridges_rendered_akn_num_prefix_and_rejects_mismatch() -> None:
+    from italia_corpus.law_history import same_wording
+
+    legacy = "---\ntitolo: Test\n---\n\nLa repubblica riconosce i diritti.\n\nTesto lettera.\n"
+    rendered = (
+        "---\ntitolo: Test\n---\n\n"
+        '<a id="art-1-com1" data-akn-num="1."></a>\n'
+        "1. La repubblica riconosce i diritti.\n\n"
+        '<a id="art-1-com1-leta" data-akn-num="a)"></a>\n'
+        "a) Testo lettera.\n"
+    )
+    assert same_wording(legacy, rendered)
+    # Mismatched num text or changed wording still fails closed.
+    assert not same_wording(
+        legacy,
+        rendered.replace("1. La repubblica", "2. La repubblica"),
+    )
+    assert not same_wording(
+        legacy,
+        rendered.replace("riconosce", "garantisce"),
+    )
+

@@ -1520,10 +1520,9 @@ def test_history_render_recovers_truncated_1mib_xml_from_recovery_cache(tmp_path
 
 
 def test_render_accepts_articleless_nonempty_act_and_rejects_empty_body(tmp_path) -> None:
-    import zlib
     from pathlib import Path
 
-    from italia_corpus.history import _render
+    from italia_corpus.history import _render, decompress_markdown_blob
     from italia_corpus.snapshot import QualityGateError
 
     template = (Path(__file__).parent / "fixtures/first_version.akn").read_text(encoding="utf-8")
@@ -1544,7 +1543,7 @@ def test_render_accepts_articleless_nonempty_act_and_rejects_empty_body(tmp_path
 
     row = _render((archive_path, member_ok, None))
     assert row[6] == 0
-    assert "Tariffa in formato grafico" in zlib.decompress(row[10]).decode("utf-8")
+    assert "Tariffa in formato grafico" in decompress_markdown_blob(row[10]).decode("utf-8")
 
     with pytest.raises(QualityGateError, match="Empty historical text"):
         _render((archive_path, member_empty, None))
@@ -1869,10 +1868,13 @@ def test_pinned_review_restores_verified_text_against_regressed_reexport(tmp_pat
         assert state_pinned[1] == old_record[1]
         with sqlite3.connect(tmp_path / "history.sqlite") as db:
             live = db.execute(
-                "SELECT markdown FROM versions WHERE body_sha256=? AND code='060A0001'",
+                "SELECT COALESCE(v.markdown, b.data) FROM versions v "
+                "LEFT JOIN markdown_blobs b ON b.sha256 = v.markdown_sha256 "
+                "WHERE v.body_sha256=? AND v.code='060A0001'",
                 (old_record[1],),
             ).fetchall()
-        assert committed.encode() in [zlib.decompress(m) for (m,) in live]
+        from italia_corpus.history import decompress_markdown_blob
+        assert committed.encode() in [decompress_markdown_blob(m) for (m,) in live]
         # A steady re-run re-pins the same row without changes.
         steady = sync.sync_history(tmp_path, CUTOFF, archives=files)
         assert steady["added"] == 0 and steady["head"] != first["head"]
@@ -2164,11 +2166,13 @@ def test_wording_identical_reexport_reconciles_without_rewriting_history(tmp_pat
     assert committed
     with sqlite3.connect(tmp_path / "history.sqlite") as db:
         rows = db.execute(
-            "SELECT body_sha256, markdown FROM versions "
-            "WHERE code='060A0001' AND day='2020-01-01' AND event='versione'"
+            "SELECT v.body_sha256, COALESCE(v.markdown, b.data) FROM versions v "
+            "LEFT JOIN markdown_blobs b ON b.sha256 = v.markdown_sha256 "
+            "WHERE v.code='060A0001' AND v.day='2020-01-01' AND v.event='versione'"
         ).fetchall()
+    from italia_corpus.history import decompress_markdown_blob
     new_body, new_blob = next((b, m) for b, m in rows if b != old_record[1])
-    new_wording = wording_sha256(zlib.decompress(new_blob).decode())
+    new_wording = wording_sha256(decompress_markdown_blob(new_blob).decode())
 
     # A review pinned to a different previous wording does not adopt anything.
     REVIEWED_RENDITIONS[key] = RenditionReview(
@@ -2457,6 +2461,49 @@ def test_december_24_2026_direct_export_reviews_are_pinned():
         assert review["selected"] == "M"
         assert review["expires"] >= "2027-03-13"
         assert code in review["reason"]
+
+
+def test_history_sync_incremental_member_diff_and_compact_report(tmp_path, monkeypatch):
+    import gzip
+
+    archives(tmp_path)
+    files = inputs(tmp_path)
+    first = sync.sync_history(tmp_path, CUTOFF, archives=files)
+
+    # On-disk report.json omits bulky per-act dict, written instead to report-acts.json.gz.
+    disk_report = json.loads((tmp_path / "report.json").read_text(encoding="utf-8"))
+    assert "acts" not in disk_report["collections"]["Codici"]
+    assert disk_report["collections"]["Codici"]["act_count"] == len(
+        first["collections"]["Codici"]["acts"]
+    )
+    acts_gz = tmp_path / "report-acts.json.gz"
+    assert acts_gz.is_file()
+    saved_acts = json.loads(gzip.decompress(acts_gz.read_bytes()).decode("utf-8"))
+    assert set(saved_acts["Codici"]) == set(first["collections"]["Codici"]["acts"])
+
+    # Modify a single member in Codici-M and verify incremental indexing re-renders ONLY that member
+    # (every other member keeps its original versions.rowid untouched).
+    with sqlite3.connect(tmp_path / "history.sqlite") as db:
+        before_rowids = dict(
+            db.execute("SELECT member, rowid FROM versions WHERE archive='Codici-M'").fetchall()
+        )
+    target_member = next(
+        name for name in ZipFile(files["Codici"]["M"]).namelist()
+        if "090A0002" in name and "2020-02-01" in name
+    )
+    rewrite(
+        files["Codici"]["M"],
+        lambda name, xml: xml.replace(b"Ultimo testo", b"Ultimo testo") + b"\n"
+        if name == target_member else xml,
+    )
+    sync.sync_history(tmp_path, CUTOFF, archives=files, workers=1)
+    with sqlite3.connect(tmp_path / "history.sqlite") as db:
+        after_rowids = dict(
+            db.execute("SELECT member, rowid FROM versions WHERE archive='Codici-M'").fetchall()
+        )
+    assert set(before_rowids) == set(after_rowids)
+    changed_rowids = [m for m in before_rowids if before_rowids[m] != after_rowids[m]]
+    assert changed_rowids == [target_member]
 
 
 

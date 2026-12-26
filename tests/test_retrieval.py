@@ -277,19 +277,7 @@ def test_chunking_bounds_and_content_hashes():
     assert all(c["temporal_known"] is False for c in chunks)
 
 
-def test_index_based_pieces_match_suffix_splitting():
-    def suffix_pieces(text, max_chars):
-        while len(text) > max_chars:
-            boundary = max(text.rfind("\n\n", 0, max_chars), text.rfind(". ", 0, max_chars))
-            if boundary < max_chars // 2:
-                boundary = text.rfind(" ", 0, max_chars)
-            if boundary <= 0:
-                boundary = max_chars
-            yield text[:boundary].strip()
-            text = text[boundary:].strip()
-        if text:
-            yield text
-
+def test_pieces_bounds_punctuation_abbreviations_and_continuation_prefix():
     inputs = [
         "", " \u2003\xa0", " \u2003\x85parola\xa0\u202f ",
         "\n\n".join(("Primo paragrafo. Seconda frase " * 11, "Nuovo paragrafo. " * 37)),
@@ -303,17 +291,54 @@ def test_index_based_pieces_match_suffix_splitting():
             "".join(randomizer.choices(alphabet, k=length))
             for length in (limit - 1, limit, limit + 1, 2 * limit + 1, 5 * limit - 1)
         ]:
-            assert list(dataset._pieces(text, limit)) == list(suffix_pieces(text, limit))
-    for limit in (100, 1200):
-        assert list(dataset._pieces(inputs[-1], limit)) == list(suffix_pieces(inputs[-1], limit))
+            pieces = list(dataset._pieces(text, limit))
+            if not text.strip():
+                assert pieces == []
+            else:
+                assert pieces
+                assert all(0 < len(p) <= limit for p in pieces)
+                assert all(p == p.strip() for p in pieces)
+                # Splitting on ". " must keep the period at the end of the preceding piece.
+                if ". " in text and not text.lstrip().startswith("."):
+                    assert all(not p.startswith(". ") for p in pieces[1:])
+
+    # Sentence splits preserve the period on the preceding chunk and avoid legal abbreviations.
+    legal = (
+        "Ai sensi dell'art. 1 del R. decreto n. 262 del 1942 e del D.Lgs. 36/2023, "
+        "si applicano le disposizioni del c.p.c. vigenti. "
+        "Il termine decorre dalla pubblicazione in Gazzetta Ufficiale. "
+        "Le parti possono produrre memorie integrative entro trenta giorni."
+    )
+    pieces = list(dataset._pieces(legal, 130))
+    assert len(pieces) >= 2
+    assert all(len(p) <= 130 for p in pieces)
+    assert all(not p.startswith(".") for p in pieces)
+    assert pieces[0].endswith("vigenti.")
+    assert pieces[1].startswith("Il termine")
+
+    # Continuation chunks repeat the article heading while staying within max_chars.
+    article_body = (
+        "## Art. 575 — Omicidio\n\n"
+        + ("Chiunque cagiona la morte di un uomo è punito con la reclusione. " * 6)
+    )
+    doc = {
+        "urn": "urn:test", "titolo": "Codice penale",
+        "text": '<a id="art-575" data-akn-name="article"></a>\n' + article_body,
+    }
+    chunks = list(chunk_records(doc, 160))
+    assert len(chunks) >= 3
+    assert all(len(c["text"]) <= 160 for c in chunks)
+    assert chunks[0]["text"].startswith("## Art. 575 — Omicidio\n\n")
+    assert all(c["text"].startswith("## Art. 575 — Omicidio\n\n") for c in chunks[1:])
+    assert all(not c["text"].removeprefix("## Art. 575 — Omicidio\n\n").startswith(".") for c in chunks[1:])
 
     raw = " \u2003" + "Paragrafo [link](https://example.org) <a id=\"x\"></a>.\n\n" * 120
-    chunks = chunk_records({"urn": "urn:test", "text": raw, "titolo": "Titolo"}, 101)
-    pieces = suffix_pieces(("Paragrafo link .\n\n" * 120).strip(), 101)
-    for number, (chunk, text) in enumerate(zip(chunks, pieces, strict=True)):
+    chunks = list(chunk_records({"urn": "urn:test", "text": raw, "titolo": "Titolo"}, 101))
+    assert chunks
+    for number, chunk in enumerate(chunks):
         assert chunk["id"] == f"urn:test#documento:1:{number}"
-        assert chunk["text"] == text
-        assert chunk["sha256"] == hashlib.sha256(("Titolo\n" + text).encode()).hexdigest()
+        assert len(chunk["text"]) <= 101
+        assert chunk["sha256"] == hashlib.sha256(("Titolo\n" + chunk["text"]).encode()).hexdigest()
 
 
 def test_embedding_resume_filters_and_hybrid_retrieval(tmp_path):
@@ -865,3 +890,96 @@ def test_lexical_search_uses_rank_ordered_fts_scan_and_handles_edge_cases(tmp_pa
     sql, plan = traced[-1]
     assert "LIMIT 100" in sql
     assert any("VIRTUAL TABLE INDEX 32:" in step for step in plan)
+
+
+def test_retrieval_stem_expansion_citation_boost_or_fallback_float16_and_weighted_rrf(
+    tmp_path, monkeypatch,
+):
+    source = snapshot(tmp_path / "source")
+    destination = tmp_path / "dataset"
+    database = destination / "search.sqlite"
+    prepare_dataset(source, destination, index_only=True)
+    with dataset.open_index(database) as db:
+        entries = [
+            (
+                "cp-575", "urn:nir:stato:regio.decreto:1930-10-19;1398", "art-575",
+                "REGIO DECRETO · 1398 · 1930-10-19 · Codice penale",
+                "## Art. 575 — Omicidio\n\nChiunque cagiona la morte di un uomo è punito.",
+            ),
+            (
+                "proc-241", "urn:nir:stato:legge:1990-08-07;241", "art-2",
+                "LEGGE · 241 · 1990-08-07 · Procedimento amministrativo",
+                "## Art. 2\n\nI procedimenti amministrativi si concludono entro trenta giorni.",
+            ),
+        ]
+        for cid, urn, anchor, title, text in entries:
+            db.execute("INSERT INTO chunks_fts(id,title,text) VALUES (?,?,?)", (cid, title, text))
+            db.execute(
+                "INSERT INTO chunks(id,document_urn,anchor,title,text,sha256,record,temporal_known,"
+                "fonte,tipo) VALUES (?,?,?,?,?,?,?,0,'Normattiva','LEGGE')",
+                (cid, urn, anchor, title, text, f"sha-{cid}",
+                 json.dumps({
+                     "id": cid, "document_urn": urn, "anchor": anchor,
+                     "version": 1, "part": 0, "kind": "article",
+                 })),
+            )
+
+    # Italian morphological stem expansion: singular query matches plural "procedimenti".
+    plural_hits = search(database, "procedimento amministrativo", mode="lexical", limit=3)
+    assert plural_hits and plural_hits[0]["id"] == "proc-241"
+
+    # Explicit legal citation boost: "art. 575 c.p." surfaces cp-575 first.
+    cited = search(database, "art. 575 c.p.", mode="lexical", limit=3)
+    assert cited and cited[0]["id"] == "cp-575"
+
+    # Two-tier AND -> OR fallback when one extra term is absent, still with rank index scan.
+    plans: list[list[str]] = []
+
+    @contextmanager
+    def trace(path):
+        captured: list[str] = []
+        with dataset.open_index(path) as db:
+            db.set_trace_callback(captured.append)
+            yield db
+            db.set_trace_callback(None)
+            for sql in captured:
+                if "chunks_fts MATCH" in sql:
+                    plans.append([row[3] for row in db.execute("EXPLAIN QUERY PLAN " + sql)])
+
+    monkeypatch.setattr(retrieval, "open_index", trace)
+    fallback = search(database, "omicidio inesistentezzz", mode="lexical", limit=3)
+    assert fallback and fallback[0]["id"] == "cp-575"
+    assert plans and all(any("VIRTUAL TABLE INDEX 32:" in s for s in p) for p in plans)
+    assert all(not any("TEMP B-TREE" in s for s in p) for p in plans)
+
+    # Weighted hybrid RRF favors semantic channel over lexical on tied rank 1.
+    with dataset.open_index(database) as db:
+        fused = retrieval._fuse(
+            db,
+            ["proc-241", "cp-575"],
+            [(0.9, "cp-575"), (0.5, "proc-241")],
+            limit=2,
+        )
+    assert [row["id"] for row in fused] == ["cp-575", "proc-241"]
+
+    # Opt-in float16 storage halves vector byte size while keeping default float32 key unchanged.
+    class HalfFakeEncoder(FakeEncoder):
+        config = {**FakeEncoder.config, "dtype": "float16"}
+
+    f32 = FakeEncoder()
+    f16 = HalfFakeEncoder()
+    res32 = build_embeddings(database, f32)
+    res16 = build_embeddings(database, f16)
+    assert res32["complete"] and res16["complete"]
+    f32_key = res32["model_key"]
+    f16_key = res16["model_key"]
+    assert f32_key != f16_key
+    with sqlite3.connect(database) as db:
+        sizes = dict(
+            db.execute(
+                "SELECT model_key, length(vector) FROM embeddings GROUP BY model_key"
+            ).fetchall()
+        )
+    assert sizes[f16_key] == sizes[f32_key] // 2
+    sem_f16 = search(database, "capacità giuridica", mode="semantic", limit=2, encoder=f16)
+    assert sem_f16 and any(r["document_urn"].endswith("1942-03-16;262") for r in sem_f16)

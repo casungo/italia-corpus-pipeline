@@ -396,7 +396,17 @@ def _run_hf_publish(
     *,
     timeout_seconds: int | None = None,
 ) -> None:
-    source = ["--reuse-stage"] if snapshot is None else ["--normattiva", str(snapshot)]
+    if snapshot is None:
+        source = ["--reuse-stage"]
+    else:
+        source = ["--normattiva", str(snapshot)]
+        artifacts_dir = snapshot.parent / "artifacts"
+        if (
+            (artifacts_dir / "corpus.parquet").is_file()
+            and (artifacts_dir / "chunks.parquet").is_file()
+            and (artifacts_dir / "manifest.json").is_file()
+        ):
+            source.extend(["--normattiva-artifacts", str(artifacts_dir)])
     timeout = (
         _seconds("HF_UPLOAD_TIMEOUT_SECONDS", "3600")
         if timeout_seconds is None

@@ -420,7 +420,13 @@ def _snapshot_database(
         connection.execute("PRAGMA journal_mode=DELETE")
 
 
-def _extract_article_rows(urn: str | None, body: str) -> list[tuple]:
+def _extract_article_rows(
+    urn: str | None,
+    body: str,
+    *,
+    article_validity: dict[tuple[str, str], tuple[str | None, str | None]] | None = None,
+    fallback_valid_from: str | None = None,
+) -> list[tuple]:
     if 'data-akn-name="article"' not in body:
         return []
     from .dataset import ARTICLE
@@ -437,8 +443,79 @@ def _extract_article_rows(urn: str | None, body: str) -> list[tuple]:
         anchor = match[1]
         version = versions.get(anchor, 0) + 1
         versions[anchor] = version
-        art_rows.append((urn, anchor, version, match[2], match[3], body[match.end():end].strip()))
+        valid_from = match[2]
+        valid_to = match[3]
+        if valid_from is None and urn and article_validity:
+            derived = article_validity.get((urn, anchor))
+            if derived is not None:
+                valid_from, valid_to = derived[0], valid_to or derived[1]
+        if valid_from is None and fallback_valid_from:
+            valid_from = fallback_valid_from
+        art_rows.append((urn, anchor, version, valid_from, valid_to, body[match.end():end].strip()))
     return art_rows
+
+
+def load_history_article_validity(
+    history_db: Path,
+) -> dict[tuple[str, str], tuple[str | None, str | None]]:
+    """Derive per-(urn, anchor) latest-version valid_from dates from history.sqlite."""
+    from .akn import _iso_date
+    from .dataset import ARTICLE
+    from .history import decompress_markdown_blob, has_markdown_blobs_table
+
+    if not history_db.is_file():
+        return {}
+    result: dict[tuple[str, str], tuple[str | None, str | None]] = {}
+    with closing(sqlite3.connect(f"{history_db.as_uri()}?mode=ro", uri=True)) as db:
+        if has_markdown_blobs_table(db):
+            sql = """
+                SELECT v.urn, v.day, COALESCE(v.markdown, b.data)
+                FROM versions v
+                LEFT JOIN markdown_blobs b ON b.sha256 = v.markdown_sha256
+                WHERE v.archive LIKE '%-M' OR v.archive LIKE '%-O'
+                ORDER BY v.urn, v.day
+            """
+        else:
+            sql = """
+                SELECT urn, day, markdown
+                FROM versions
+                WHERE archive LIKE '%-M' OR archive LIKE '%-O'
+                ORDER BY urn, day
+            """
+        current_urn: str | None = None
+        # anchor -> (last_text_hash, first_day_with_this_hash)
+        state: dict[str, tuple[str, str]] = {}
+
+        def flush_urn(urn_key: str) -> None:
+            for anchor, (_, since_day) in state.items():
+                if iso := _iso_date(since_day[:10]):
+                    result[(urn_key, anchor)] = (iso, None)
+
+        for urn, day, blob in db.execute(sql):
+            if blob is None or not urn or not day:
+                continue
+            if urn != current_urn:
+                if current_urn is not None:
+                    flush_urn(current_urn)
+                current_urn = urn
+                state.clear()
+            raw = decompress_markdown_blob(blob).decode("utf-8", errors="replace")
+            body = raw.partition("\n---\n")[2]
+            if 'data-akn-name="article"' not in body:
+                continue
+            matches = list(ARTICLE.finditer(body))
+            last_idx = len(matches) - 1
+            body_len = len(body)
+            for idx, m in enumerate(matches):
+                anchor = m[1]
+                end = matches[idx + 1].start() if idx < last_idx else body_len
+                art_hash = hashlib.sha256(body[m.end():end].strip().encode("utf-8")).hexdigest()
+                prev = state.get(anchor)
+                if prev is None or prev[0] != art_hash:
+                    state[anchor] = (art_hash, day)
+        if current_urn is not None:
+            flush_urn(current_urn)
+    return result
 
 
 class _SqliteBatchWriter:
@@ -730,7 +807,11 @@ def _write_sqlite_document(
     writer.flush()
 
 
-def _parse_sqlite_md_batch(atti_prefix: str, names: list[str]) -> tuple[list[tuple], list[tuple]]:
+def _parse_sqlite_md_batch(
+    atti_prefix: str,
+    names: list[str],
+    article_validity: dict[tuple[str, str], tuple[str | None, str | None]] | None = None,
+) -> tuple[list[tuple], list[tuple]]:
     from .frontmatter import parse_frontmatter
 
     docs: list[tuple] = []
@@ -748,6 +829,14 @@ def _parse_sqlite_md_batch(atti_prefix: str, names: list[str]) -> tuple[list[tup
         ev = metadata.get("entrata_in_vigore")
         ab = metadata.get("abrogazione_data")
         dp = metadata.get("data_pubblicazione")
+        vd = metadata.get("versione_data")
+        ev_clean = None if ev == "null" else ev
+        vd_clean = None if vd == "null" else vd
+        fallback_vf = (
+            ev_clean
+            if ev_clean and (vd_clean is None or vd_clean == ev_clean)
+            else None
+        )
         docs.append((
             urn,
             metadata.get("codice_redazionale"),
@@ -755,26 +844,31 @@ def _parse_sqlite_md_batch(atti_prefix: str, names: list[str]) -> tuple[list[tup
             metadata.get("data"),
             metadata.get("titolo"),
             metadata.get("stato_atto"),
-            None if ev == "null" else ev,
+            ev_clean,
             None if ab == "null" else ab,
             relative,
             body,
             None if dp == "null" else dp,
             metadata.get("fonte") or "Normattiva",
         ))
-        art_rows = _extract_article_rows(urn, body)
+        art_rows = _extract_article_rows(
+            urn, body, article_validity=article_validity, fallback_valid_from=fallback_vf,
+        )
         if art_rows:
             arts.extend(art_rows)
     return docs, arts
 
 
-def build_sqlite(snapshot: Path, destination: Path) -> None:
+def build_sqlite(
+    snapshot: Path, destination: Path, *, history_db: Path | None = None,
+) -> None:
     atti = snapshot / "atti"
     names = sorted(entry.name for entry in os.scandir(atti) if entry.name.endswith(".md"))
     atti_prefix = f"{atti}{os.sep}"
+    article_validity = load_history_article_validity(history_db) if history_db else None
     with _snapshot_writer(destination) as writer:
         if len(names) < 256:
-            docs, arts = _parse_sqlite_md_batch(atti_prefix, names)
+            docs, arts = _parse_sqlite_md_batch(atti_prefix, names, article_validity)
             writer.add_prebuilt_batch(docs, arts)
             return
         batch_size = 500
@@ -789,13 +883,17 @@ def build_sqlite(snapshot: Path, destination: Path) -> None:
                     chunk = next(chunk_iter, None)
                     if chunk is None:
                         break
-                    pending.append(reader_pool.submit(_parse_sqlite_md_batch, atti_prefix, chunk))
+                    pending.append(
+                        reader_pool.submit(_parse_sqlite_md_batch, atti_prefix, chunk, article_validity)
+                    )
                 while pending:
                     future = pending.popleft()
                     chunk = next(chunk_iter, None)
                     if chunk is not None:
                         pending.append(
-                            reader_pool.submit(_parse_sqlite_md_batch, atti_prefix, chunk)
+                            reader_pool.submit(
+                                _parse_sqlite_md_batch, atti_prefix, chunk, article_validity
+                            )
                         )
                     docs, arts = future.result()
                     writer.add_prebuilt_batch(docs, arts)
@@ -1027,6 +1125,8 @@ def _process_artifact_md_batch(
     from .akn import _iso_date
     from .dataset import (
         ARTICLE,
+        DEFAULT_CHUNK_MAX_CHARS,
+        _article_heading_prefix,
         _clean_article_text,
         _document_title,
         _pieces,
@@ -1176,7 +1276,10 @@ def _process_artifact_md_batch(
             chunk_row["valid_to"] = valid_to
             chunk_row["kind"] = kind
             chunk_row["temporal_known"] = temporal_known
-            for number, piece in enumerate(_pieces(cleaned, 1_000)):
+            cont_prefix = _article_heading_prefix(cleaned, DEFAULT_CHUNK_MAX_CHARS)
+            for number, piece in enumerate(
+                _pieces(cleaned, DEFAULT_CHUNK_MAX_CHARS, continuation_prefix=cont_prefix)
+            ):
                 digest = base_hash.copy()
                 digest.update(piece.encode("utf-8"))
                 piece_sha = digest.hexdigest()

@@ -55,17 +55,21 @@ SPARQL_CHUNK_DIRECTIVE_YEARS = 25
 SPARQL_RECENT_CUTOFF_YEAR = 2005
 COMMIT_BATCH_SIZE = 100
 DISK_USAGE_CHECK_INTERVAL = 25
+PARSER_VERSION = 2
 
 ET.register_namespace("", AKN_NS)
 ET.register_namespace("eli", ELI_NS)
 
 _CELEX_RE = re.compile(r"^[0-9]{5}[A-Z][0-9A-Za-z()_-]+$")
 _LEGACY_ARTICLE_RE = re.compile(
-    r"^Articolo\s+(\d+(?:\s+[a-z]+)?)\b(?:\s*[-–—:.]?\s*(.*))?$",
+    r"^(?:Articolo|Art\.)\s+(\d+(?:\s+[a-z]+)?|unico)\b(?:\s*[-–—:.]?\s*(.*))?$",
     re.IGNORECASE,
 )
 _ARTICLE_HEADING_RE = re.compile(r"Articolo\s+\S+", re.IGNORECASE)
 _ART_ID_RE = re.compile(r"^art_([0-9]+[a-z0-9_-]*)$", re.IGNORECASE)
+_RCT_ID_RE = re.compile(r"^rct_([0-9]+[a-z0-9_-]*)$", re.IGNORECASE)
+_ANX_ID_RE = re.compile(r"^anx_([a-z0-9_-]+)$", re.IGNORECASE)
+_CONSOLIDATION_MARKER_RE = re.compile(r"[▼►]\s*[A-Z]\d+\s*|[◄▼►]")
 _IGNORED_TAGS = frozenset({"script", "style", "head"})
 _ART_BLOCK_TAGS = frozenset({"p", "br", "li", "tr", "div"})
 _BODY_BLOCK_TAGS = frozenset({"p", "br", "li", "tr", "div", "h1", "h2", "h3", "h4"})
@@ -88,7 +92,8 @@ def _safe_celex(celex: str) -> str:
 
 
 def _clean_text(value: str) -> str:
-    return " ".join(value.replace("\xa0", " ").split())
+    cleaned = _CONSOLIDATION_MARKER_RE.sub(" ", value.replace("\xa0", " "))
+    return " ".join(cleaned.split())
 
 
 def _normalize_article_slug(value: str) -> str:
@@ -97,15 +102,18 @@ def _normalize_article_slug(value: str) -> str:
 
 
 class _EliXhtmlParser(HTMLParser):
-    """Extract articles from EUR-Lex ELI XHTML (both modern OJ and consolidated acts)."""
+    """Extract articles, recitals and annexes from EUR-Lex ELI XHTML."""
 
     def __init__(self, html: str) -> None:
         super().__init__(convert_charrefs=True)
         self.articles: list[tuple[str, str]] = []
+        self.recitals: list[str] = []
+        self.annexes: list[tuple[str, str]] = []
         self._in_ignored = 0
-        self._art_depth = 0
-        self._art_number: str = ""
-        self._art_parts: list[str] = []
+        self._block_kind: str = ""
+        self._block_depth = 0
+        self._block_id: str = ""
+        self._block_parts: list[str] = []
         self._body_parts: list[str] = []
         self._in_body = False
         self._collect_body = True
@@ -121,9 +129,9 @@ class _EliXhtmlParser(HTMLParser):
             self._in_body = True
             return
         if tag == "div":
-            if self._art_depth:
-                self._art_depth += 1
-                self._art_parts.append("\n")
+            if self._block_depth:
+                self._block_depth += 1
+                self._block_parts.append("\n")
                 return
             cls = ""
             element_id = ""
@@ -132,21 +140,41 @@ class _EliXhtmlParser(HTMLParser):
                     cls = value
                 elif name == "id" and value:
                     element_id = value
-            if cls and "eli-subdivision" in cls and "eli-subdivision" in cls.split():
-                match = _ART_ID_RE.match(element_id.strip())
-                if match:
-                    self._art_depth = 1
-                    self._art_number = match.group(1)
-                    self._art_parts = []
+            classes = cls.split() if cls else []
+            stripped_id = element_id.strip()
+            if "eli-subdivision" in classes:
+                if match := _ART_ID_RE.match(stripped_id):
+                    self._block_kind = "art"
+                    self._block_depth = 1
+                    self._block_id = match.group(1)
+                    self._block_parts = []
                     return
+                if match := _RCT_ID_RE.match(stripped_id):
+                    self._block_kind = "rct"
+                    self._block_depth = 1
+                    self._block_id = match.group(1)
+                    self._block_parts = []
+                    return
+                if match := _ANX_ID_RE.match(stripped_id):
+                    self._block_kind = "anx"
+                    self._block_depth = 1
+                    self._block_id = match.group(1)
+                    self._block_parts = []
+                    return
+            elif "eli-container" in classes and (match := _ANX_ID_RE.match(stripped_id)):
+                self._block_kind = "anx"
+                self._block_depth = 1
+                self._block_id = match.group(1)
+                self._block_parts = []
+                return
             if self._in_body and self._collect_body:
                 self._body_parts.append("\n")
             return
-        if self._art_depth:
+        if self._block_depth:
             if tag in _ART_BLOCK_TAGS:
-                self._art_parts.append("\n")
+                self._block_parts.append("\n")
             elif tag in _TABLE_CELL_TAGS:
-                self._art_parts.append(" | ")
+                self._block_parts.append(" | ")
         elif self._in_body and self._collect_body:
             if tag in _BODY_BLOCK_TAGS:
                 self._body_parts.append("\n")
@@ -162,30 +190,40 @@ class _EliXhtmlParser(HTMLParser):
         if tag == "body":
             self._in_body = False
             return
-        if self._art_depth and tag == "div":
-            self._art_depth -= 1
-            if self._art_depth == 0:
+        if self._block_depth and tag == "div":
+            self._block_depth -= 1
+            if self._block_depth == 0:
                 lines = [
                     cleaned
-                    for line in "".join(self._art_parts).splitlines()
+                    for line in "".join(self._block_parts).splitlines()
                     if (cleaned := _clean_text(line))
                 ]
-                if lines and _ARTICLE_HEADING_RE.fullmatch(lines[0]):
-                    lines = lines[1:]
-                text = "\n".join(lines).strip()
-                if text:
-                    self.articles.append((self._art_number, text))
-                    if self._collect_body:
-                        self._collect_body = False
-                        self._body_parts.clear()
-                self._art_number = ""
-                self._art_parts = []
+                if self._block_kind == "art":
+                    if lines and _ARTICLE_HEADING_RE.fullmatch(lines[0]):
+                        lines = lines[1:]
+                    text = "\n".join(lines).strip()
+                    if text:
+                        self.articles.append((self._block_id, text))
+                        if self._collect_body:
+                            self._collect_body = False
+                            self._body_parts.clear()
+                elif self._block_kind == "rct":
+                    text = " ".join(lines).strip()
+                    if text:
+                        self.recitals.append(text)
+                elif self._block_kind == "anx":
+                    text = "\n".join(lines).strip()
+                    if text:
+                        self.annexes.append((self._block_id, text))
+                self._block_kind = ""
+                self._block_id = ""
+                self._block_parts = []
 
     def handle_data(self, data: str) -> None:
         if self._in_ignored:
             return
-        if self._art_depth:
-            self._art_parts.append(data)
+        if self._block_depth:
+            self._block_parts.append(data)
         elif self._in_body and self._collect_body:
             self._body_parts.append(data)
 
@@ -197,8 +235,10 @@ class _EliXhtmlParser(HTMLParser):
         ]
 
 
-def parse_eurlex_html(html: str) -> list[tuple[str, str]]:
-    """Parse an EUR-Lex Italian XHTML/HTML payload into (article_number, text) pairs."""
+def parse_eurlex_document(
+    html: str,
+) -> tuple[list[tuple[str, str]], list[str], list[tuple[str, str]]]:
+    """Parse an EUR-Lex Italian XHTML/HTML payload into (articles, recitals, annexes)."""
     head = html[:4096].casefold()
     if not html.strip():
         raise ValueError("empty EUR-Lex HTML payload")
@@ -206,9 +246,11 @@ def parse_eurlex_html(html: str) -> list[tuple[str, str]]:
         raise ValueError("EUR-Lex payload is not an HTML act")
     parser = _EliXhtmlParser(html)
     if parser.articles:
-        return parser.articles
+        return parser.articles, parser.recitals, parser.annexes
     lines = parser.body_lines()
     if not lines:
+        if parser.annexes:
+            return parser.annexes, parser.recitals, []
         raise ValueError("EUR-Lex HTML contains no extractable text")
     articles: list[tuple[str, str]] = []
     current_num: str | None = None
@@ -226,11 +268,23 @@ def parse_eurlex_html(html: str) -> list[tuple[str, str]]:
     if current_num is not None and current_lines:
         articles.append((current_num, "\n".join(current_lines)))
     if articles:
-        return articles
-    return [("testo", "\n".join(lines))]
+        return articles, parser.recitals, parser.annexes
+    return [("testo", "\n".join(lines))], parser.recitals, parser.annexes
 
 
-def _build_eurlex_akn(metadata: dict[str, str], articles: list[tuple[str, str]]) -> ET.Element:
+def parse_eurlex_html(html: str) -> list[tuple[str, str]]:
+    """Parse an EUR-Lex Italian XHTML/HTML payload into (article_number, text) pairs."""
+    articles, _, _ = parse_eurlex_document(html)
+    return articles
+
+
+def _build_eurlex_akn(
+    metadata: dict[str, str],
+    articles: list[tuple[str, str]],
+    *,
+    recitals: list[str] | tuple[str, ...] = (),
+    annexes: list[tuple[str, str]] | tuple[tuple[str, str], ...] = (),
+) -> ET.Element:
     root = ET.Element(f"{{{AKN_NS}}}akomaNtoso")
     act = ET.SubElement(root, f"{{{AKN_NS}}}act")
     meta = ET.SubElement(act, f"{{{AKN_NS}}}meta")
@@ -264,6 +318,12 @@ def _build_eurlex_akn(metadata: dict[str, str], articles: list[tuple[str, str]])
     if doc_date := _iso_date(metadata.get("doc_date")):
         ET.SubElement(preface, f"{{{AKN_NS}}}docDate", {"date": doc_date})
     ET.SubElement(preface, f"{{{AKN_NS}}}docTitle").text = metadata["title"]
+    if recitals:
+        preamble = ET.SubElement(act, f"{{{AKN_NS}}}preamble")
+        recitals_el = ET.SubElement(preamble, f"{{{AKN_NS}}}recitals")
+        for recital_text in recitals:
+            recital = ET.SubElement(recitals_el, f"{{{AKN_NS}}}recital")
+            ET.SubElement(recital, f"{{{AKN_NS}}}p").text = recital_text
     body = ET.SubElement(act, f"{{{AKN_NS}}}body")
     occurrences: dict[str, int] = {}
     for number, text in articles:
@@ -276,6 +336,24 @@ def _build_eurlex_akn(metadata: dict[str, str], articles: list[tuple[str, str]])
         content = ET.SubElement(paragraph, f"{{{AKN_NS}}}content")
         for line in text.splitlines():
             ET.SubElement(content, f"{{{AKN_NS}}}p").text = line
+    if annexes:
+        attachments = ET.SubElement(act, f"{{{AKN_NS}}}attachments")
+        anx_occurrences: dict[str, int] = {}
+        for anx_id, text in annexes:
+            slug = _normalize_article_slug(anx_id)
+            anx_occurrences[slug] = anx_occurrences.get(slug, 0) + 1
+            suffix = f"_{anx_occurrences[slug]}" if anx_occurrences[slug] > 1 else ""
+            attachment = ET.SubElement(attachments, f"{{{AKN_NS}}}attachment")
+            doc = ET.SubElement(attachment, f"{{{AKN_NS}}}doc", {"name": f"Allegato {anx_id}"})
+            main_body = ET.SubElement(doc, f"{{{AKN_NS}}}mainBody")
+            article = ET.SubElement(
+                main_body, f"{{{AKN_NS}}}article", {"eId": f"anx_{slug}{suffix}"}
+            )
+            ET.SubElement(article, f"{{{AKN_NS}}}num").text = f"Allegato {anx_id}"
+            paragraph = ET.SubElement(article, f"{{{AKN_NS}}}paragraph")
+            content = ET.SubElement(paragraph, f"{{{AKN_NS}}}content")
+            for line in text.splitlines():
+                ET.SubElement(content, f"{{{AKN_NS}}}p").text = line
     return root
 
 
@@ -704,7 +782,7 @@ class EurlexClient:
                 if pacer is None
                 else self.fetch_xhtml(celex, pacer=pacer)
             )
-        articles = parse_eurlex_html(raw.decode("utf-8", errors="replace"))
+        articles, recitals, annexes = parse_eurlex_document(raw.decode("utf-8", errors="replace"))
         urn = f"urn:eurlex:celex:{celex}"
         acquired_at = datetime.now(timezone.utc).isoformat()
         metadata = {
@@ -720,7 +798,7 @@ class EurlexClient:
             "url": entry.get("eli") or f"{EURLEX_WEB_BASE}{celex}",
             "acquired_at": acquired_at,
         }
-        root = _build_eurlex_akn(metadata, articles)
+        root = _build_eurlex_akn(metadata, articles, recitals=recitals, annexes=annexes)
         xml_bytes = ET.tostring(root, encoding="utf-8", xml_declaration=True)
         target = self.destination / "xml" / entry["doc_type"] / str(entry["year"]) / f"{celex}.xml"
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -744,7 +822,10 @@ class EurlexClient:
             "title": entry["title"],
             "url": metadata["url"],
             "acquired_at": acquired_at,
-            "articles": len(articles),
+            "articles": len(articles) + len(annexes),
+            "recitals": len(recitals),
+            "annexes": len(annexes),
+            "parser_version": PARSER_VERSION,
             "path": target.relative_to(self.destination).as_posix(),
             "xml_bytes": len(xml_bytes),
             "xml_sha256": hashlib.sha256(xml_bytes).hexdigest(),

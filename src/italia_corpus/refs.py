@@ -33,6 +33,34 @@ _HREF_ENCODE: dict[str, str] = {
 _HREF_TRANSLATE = str.maketrans(_HREF_ENCODE)
 _CAMEL_TO_DOTS = re.compile(r"([a-z0-9])([A-Z])")
 _FRAGMENT_CLEAN = re.compile(r"[^a-z0-9]+")
+_LATIN_ORDINAL = re.compile(
+    r"(\d+)(bis|ter|quater|quinquies|sexies|septies|octies|novies|decies|"
+    r"undecies|duodecies|terdecies|quaterdecies|quinquiesdecies)\b"
+)
+_EU_NIR_URN = re.compile(
+    r"^urn:nir:eu:(direttiva|regolamento|decisione)(?:\.ue|\.ce|\.cee)?:"
+    r"(\d{4})(?:-\d{2}-\d{2})?;(\d+)$",
+    re.IGNORECASE,
+)
+_EU_DOC_CODES = {"direttiva": "L", "regolamento": "R", "decisione": "D"}
+
+
+def normalize_fragment(fragment: str) -> str:
+    """Normalize an AKN/NIR fragment ID so article and sub-article anchors align."""
+    slug = _FRAGMENT_CLEAN.sub("-", fragment.lower()).strip("-")
+    return _LATIN_ORDINAL.sub(r"\1-\2", slug)
+
+
+def urn_nir_eu_to_celex(urn: str) -> str | None:
+    """Map an EU urn:nir reference (e.g. direttiva.ue:2014;24) to its CELEX ID."""
+    match = _EU_NIR_URN.match(urn)
+    if not match:
+        return None
+    kind, year, number = match.groups()
+    code = _EU_DOC_CODES[kind.lower()]
+    if len(number) > 4:
+        return None
+    return f"3{year}{code}{int(number):04d}"
 
 
 def _encode_href(href: str) -> str:
@@ -128,10 +156,12 @@ def resolve_ref(
     if not target:
         tail = lookup_urn.rsplit(":", 1)[-1]
         target = ctx.urn_index.get(f"{URN_ALIAS_PREFIX}{tail}")
+    if not target and (celex := urn_nir_eu_to_celex(lookup_urn)):
+        target = ctx.urn_index.get(f"urn:eurlex:celex:{celex}")
     if target:
         link = _relative_link(ctx.source_repo_path, target)
         if fragment:
-            stable_fragment = _FRAGMENT_CLEAN.sub("-", fragment.lower()).strip("-")
+            stable_fragment = normalize_fragment(fragment)
             link = f"{link}#{stable_fragment}"
         rendered = f"[{label}]({link})"
         return (rendered, "internal") if with_kind else rendered

@@ -58,7 +58,7 @@ _MEMBER_ID = re.compile(r"^(\d{4}-\d{2}-\d{2})_([0-9A-Z]+)_")
 SMOKE_XML_PER_COLLECTION = 1_000
 CACHE_INVENTORY = "inventory.json"
 FINGERPRINTS_FILE = "fingerprints.json"
-DISCOVERY_CACHE_VERSION = 6
+DISCOVERY_CACHE_VERSION = 7
 MAX_RELEASE_ASSET_BYTES = 2 * 1024 * 1024 * 1024 - 1
 DISCOVERY_WORKERS = WORKER_PROCESSES
 # Transient upstream statuses worth a bounded retry; every other HTTP error fails closed.
@@ -464,11 +464,32 @@ def _collection_fingerprint(collection: dict, session: requests.Session | None =
 def _probe_upstream(
     collections: list[dict], session: requests.Session | None = None,
 ) -> dict:
-    with nullcontext(session) if session is not None else requests.Session() as client:
-        return {
-            collection_download_params(c)["nome"]: _collection_fingerprint(c, client)
-            for c in collections
-        }
+    if session is not None or len(collections) <= 1:
+        with nullcontext(session) if session is not None else requests.Session() as client:
+            return {
+                collection_download_params(c)["nome"]: _collection_fingerprint(c, client)
+                for c in collections
+            }
+    local = threading.local()
+    created: list[requests.Session] = []
+    lock = threading.Lock()
+
+    def probe_one(collection: dict) -> tuple[str, dict]:
+        client = getattr(local, "session", None)
+        if client is None:
+            client = requests.Session()
+            local.session = client
+            with lock:
+                created.append(client)
+        name = collection_download_params(collection)["nome"]
+        return name, _collection_fingerprint(collection, client)
+
+    try:
+        with ThreadPoolExecutor(max_workers=min(6, len(collections))) as pool:
+            return dict(pool.map(probe_one, collections))
+    finally:
+        for client in created:
+            client.close()
 
 
 def store_upstream_fingerprints(
@@ -522,10 +543,11 @@ class _DiscoveryCheckpoint:
     report: ConversionReport
     archive_sha256: str
     source_format: str
+    member_meta: dict[str, tuple[int, int]] | None = None
 
 
 def _cache_discovery(path: Path, checkpoint: _DiscoveryCheckpoint) -> None:
-    payload = {
+    payload: dict = {
         "version": DISCOVERY_CACHE_VERSION,
         "archive_sha256": checkpoint.archive_sha256,
         "source_format": checkpoint.source_format,
@@ -543,6 +565,10 @@ def _cache_discovery(path: Path, checkpoint: _DiscoveryCheckpoint) -> None:
         } for candidate in checkpoint.candidates],
         "report": checkpoint.report.to_dict(),
     }
+    if checkpoint.member_meta is not None:
+        payload["member_meta"] = {
+            name: [crc, size] for name, (crc, size) in checkpoint.member_meta.items()
+        }
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(".tmp")
     with gzip.open(temporary, "wt", encoding="utf-8") as stream:
@@ -576,11 +602,38 @@ def _restore_discovery(path: Path) -> _DiscoveryCheckpoint | None:
             item["source"], item.get("path_suffix", ""), item.get("archive_name"),
             item.get("member_name"), item.get("xml_sha256", ""),
         ) for item in payload["candidates"]]
-        return _DiscoveryCheckpoint(candidates, report, archive_sha256, source_format)
+        raw_meta = payload.get("member_meta")
+        member_meta = (
+            {str(k): (int(v[0]), int(v[1])) for k, v in raw_meta.items()}
+            if isinstance(raw_meta, dict)
+            else None
+        )
+        return _DiscoveryCheckpoint(candidates, report, archive_sha256, source_format, member_meta)
     except (OSError, EOFError, ValueError, KeyError, TypeError, AttributeError):
         logger.warning("Discarding invalid discovery cache %s", path)
         path.unlink(missing_ok=True)
         return None
+
+
+def _latest_discovery_checkpoint(
+    cache_root: Path, collection_name: str, source_format: str,
+) -> _DiscoveryCheckpoint | None:
+    """Load the newest prior discovery cache for a collection to enable incremental diffing."""
+    discovery_root = cache_root / "discovery"
+    if not discovery_root.is_dir():
+        return None
+    prefix = f"{safe_repo_name(collection_name)}-{source_format}-"
+    suffix = f"-v{DISCOVERY_CACHE_VERSION}.json.gz"
+    matches = sorted(
+        (p for p in discovery_root.glob(f"{prefix}*{suffix}") if p.is_file()),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    for candidate_path in matches:
+        restored = _restore_discovery(candidate_path)
+        if restored is not None and restored.member_meta:
+            return restored
+    return None
 
 
 def _restore_discovery_sources(
@@ -937,10 +990,9 @@ def _recover_missing_from_history(
 ) -> int:
     """Restore collection-omitted published URNs from verified history archives (fail-closed)."""
     import sqlite3
-    import zlib
     from contextlib import closing
 
-    from .history import event_time
+    from .history import decompress_markdown_blob, event_time, has_markdown_blobs_table
     from .history_sync import _key
 
     db_path = history_root / "history.sqlite"
@@ -989,6 +1041,7 @@ def _recover_missing_from_history(
         db.execute(
             "CREATE INDEX IF NOT EXISTS versions_identity ON versions(urn, code, publication)"
         )
+        use_blobs = has_markdown_blobs_table(db)
         for collection, missing_urns in sorted(missing_by_collection.items()):
             col_key = _key(collection)
             for urn in sorted(missing_urns):
@@ -998,23 +1051,42 @@ def _recover_missing_from_history(
                 ev = newest_by_urn.get(urn)
                 if ev is not None:
                     day, md_sha, code, pub, _ = ev
-                    row = db.execute(
-                        "SELECT archive, member, source_sha256, markdown, day FROM versions "
-                        "WHERE markdown_sha256=? AND urn=? AND code=? "
-                        "AND (publication=? OR archive IN ('direct','Codici-M+586'))",
-                        (md_sha, urn, code, pub),
-                    ).fetchone()
+                    if use_blobs:
+                        row = db.execute(
+                            "SELECT v.archive, v.member, v.source_sha256, "
+                            "COALESCE(v.markdown, b.data), v.day FROM versions v "
+                            "LEFT JOIN markdown_blobs b ON b.sha256 = v.markdown_sha256 "
+                            "WHERE v.markdown_sha256=? AND v.urn=? AND v.code=? "
+                            "AND (v.publication=? OR v.archive IN ('direct','Codici-M+586'))",
+                            (md_sha, urn, code, pub),
+                        ).fetchone()
+                    else:
+                        row = db.execute(
+                            "SELECT archive, member, source_sha256, markdown, day FROM versions "
+                            "WHERE markdown_sha256=? AND urn=? AND code=? "
+                            "AND (publication=? OR archive IN ('direct','Codici-M+586'))",
+                            (md_sha, urn, code, pub),
+                        ).fetchone()
                 if row is None:
-                    row = db.execute(
-                        "SELECT archive, member, source_sha256, markdown, day FROM versions "
-                        "WHERE archive IN (?, ?) AND urn=? ORDER BY day DESC LIMIT 1",
-                        (f"{col_key}-M", f"{col_key}-O", urn),
-                    ).fetchone()
-                if row is None:
+                    if use_blobs:
+                        row = db.execute(
+                            "SELECT v.archive, v.member, v.source_sha256, "
+                            "COALESCE(v.markdown, b.data), v.day FROM versions v "
+                            "LEFT JOIN markdown_blobs b ON b.sha256 = v.markdown_sha256 "
+                            "WHERE v.archive IN (?, ?) AND v.urn=? ORDER BY v.day DESC LIMIT 1",
+                            (f"{col_key}-M", f"{col_key}-O", urn),
+                        ).fetchone()
+                    else:
+                        row = db.execute(
+                            "SELECT archive, member, source_sha256, markdown, day FROM versions "
+                            "WHERE archive IN (?, ?) AND urn=? ORDER BY day DESC LIMIT 1",
+                            (f"{col_key}-M", f"{col_key}-O", urn),
+                        ).fetchone()
+                if row is None or row[3] is None:
                     continue
                 archive, member, source_sha256, blob, row_day = row
                 day = day or row_day
-                raw_md = zlib.decompress(blob)
+                raw_md = decompress_markdown_blob(blob)
                 if md_sha and hashlib.sha256(raw_md).hexdigest() != md_sha:
                     continue
                 try:
@@ -1350,11 +1422,13 @@ def reconcile_verified_history(
     if previous is None or not previous.get("coverage_date") or not previous.get("files"):
         return
     import sqlite3
-    import zlib
     from contextlib import closing
 
-    from .converter import _RenderOutcome, _apply_outcome, _extract_external_keys, _save_render_cache
-    from .history import event_time
+    from .converter import (
+        _RenderOutcome, _apply_outcome, _extract_external_keys, _extract_internal_targets,
+        _save_render_cache,
+    )
+    from .history import decompress_markdown_blob, event_time, has_markdown_blobs_table
     from .law_history import same_wording
 
     state_file = history_root / "state.json"
@@ -1390,6 +1464,7 @@ def reconcile_verified_history(
         db.execute(
             "CREATE INDEX IF NOT EXISTS versions_identity ON versions(urn, code, publication)"
         )
+        use_blobs = has_markdown_blobs_table(db)
         for identity, candidates in groups.items():
             verified_event = newest.get(identity)
             if verified_event is None:
@@ -1405,16 +1480,25 @@ def reconcile_verified_history(
                 target = snapshot / path
                 if not target.is_file():
                     continue
-                row = db.execute(
-                    "SELECT archive, member, markdown, source_sha256 FROM versions "
-                    "WHERE markdown_sha256=? AND urn=? AND code=? "
-                    "AND (publication=? OR archive IN ('direct','Codici-M+586'))",
-                    (md_sha, *identity),
-                ).fetchone()
-                if row is None:
+                if use_blobs:
+                    row = db.execute(
+                        "SELECT v.archive, v.member, COALESCE(v.markdown, b.data), v.source_sha256 "
+                        "FROM versions v LEFT JOIN markdown_blobs b ON b.sha256 = v.markdown_sha256 "
+                        "WHERE v.markdown_sha256=? AND v.urn=? AND v.code=? "
+                        "AND (v.publication=? OR v.archive IN ('direct','Codici-M+586'))",
+                        (md_sha, *identity),
+                    ).fetchone()
+                else:
+                    row = db.execute(
+                        "SELECT archive, member, markdown, source_sha256 FROM versions "
+                        "WHERE markdown_sha256=? AND urn=? AND code=? "
+                        "AND (publication=? OR archive IN ('direct','Codici-M+586'))",
+                        (md_sha, *identity),
+                    ).fetchone()
+                if row is None or row[2] is None:
                     raise QualityGateError(f"{path}: missing verified version on {day}")
                 archive, member, blob, source_sha256 = row
-                verified = zlib.decompress(blob).decode()
+                verified = decompress_markdown_blob(blob).decode()
                 if hashlib.sha256(verified.encode()).hexdigest() != md_sha:
                     raise QualityGateError(f"{path}: corrupted verified version on {day}")
                 after = target.read_text(encoding="utf-8")
@@ -1478,6 +1562,9 @@ def reconcile_verified_history(
                     # reproducing the verified text the snapshot now publishes.
                     xml_sha256=candidate.xml_sha256,
                     external_keys=_extract_external_keys(rendered, stats.external_links),
+                    internal_targets=_extract_internal_targets(
+                        rendered, path, stats.internal_links
+                    ),
                 )
                 _apply_outcome(report, outcome)
                 reconciled.append(outcome)
@@ -1528,7 +1615,25 @@ def publish_normattiva_snapshot(
         raise SnapshotDeadlineReached("startup")
     collections = merge_collections_by_name(fetch_predefined_collections())
     # A package changed during the run must still trigger the next check.
-    run_fingerprints = None if dry_run else _probe_upstream(collections)
+    if dry_run:
+        run_fingerprints = None
+    elif history_report is not None and isinstance(history_report.get("fingerprints"), dict):
+        from .history_sync import _key as history_collection_key
+
+        hist_fps = history_report["fingerprints"]
+        run_fingerprints = {}
+        missing_for_probe = []
+        for col in collections:
+            params = collection_download_params(col)
+            archive_key = f"{history_collection_key(params['nome'])}-{params['formatoRichiesta']}"
+            if archive_key in hist_fps:
+                run_fingerprints[params["nome"]] = hist_fps[archive_key]
+            else:
+                missing_for_probe.append(col)
+        if missing_for_probe:
+            run_fingerprints.update(_probe_upstream(missing_for_probe))
+    else:
+        run_fingerprints = _probe_upstream(collections)
     repo = get_or_create_repo(gh, TARGET_REPO_NAME) if using_github and gh else None
     branch = (repo.default_branch or "main") if repo else GIT_TARGET_BRANCH
     if history_report is not None and branch == "history":
@@ -1729,11 +1834,43 @@ def publish_normattiva_snapshot(
                 if smoke_test:
                     members = members[:SMOKE_XML_PER_COLLECTION]
                 xml_seen = len(members)
+                member_meta = {member.filename: (member.CRC, member.file_size) for member in members}
                 collection_candidates: list[Candidate] = []
                 collection_report = ConversionReport()
-                progress_step = max(1, (xml_seen + 19) // 20)
+                reused_members: set[str] = set()
+                if not smoke_test:
+                    prior_checkpoint = _latest_discovery_checkpoint(cache_root, name, source_format)
+                    if prior_checkpoint is not None and prior_checkpoint.member_meta:
+                        prior_by_member = {
+                            c.member_name: c
+                            for c in prior_checkpoint.candidates
+                            if c.archive_name is not None and c.member_name is not None
+                        }
+                        for member in members:
+                            prev_sig = prior_checkpoint.member_meta.get(member.filename)
+                            prev_cand = prior_by_member.get(member.filename)
+                            if (
+                                prev_cand is not None
+                                and prev_sig == (member.CRC, member.file_size)
+                            ):
+                                updated_cand = replace(prev_cand, archive_name=archive_name)
+                                report.xml_received += 1
+                                report.increment(name, "xml_received")
+                                collection_report.xml_received += 1
+                                collection_report.increment(name, "xml_received")
+                                retain([updated_cand])
+                                collection_candidates.append(updated_cand)
+                                reused_members.add(member.filename)
+                        if reused_members:
+                            logger.info(
+                                "Collection %d/%d incremental discovery reused %d/%d unchanged ZIP members",
+                                number, len(collections), len(reused_members), xml_seen,
+                            )
+                todo_members = [m for m in members if m.filename not in reused_members]
+                todo_count = len(todo_members)
+                progress_step = max(1, (todo_count + 19) // 20)
                 next_progress = progress_step
-                if discovery_pool is None:
+                if todo_count and discovery_pool is None:
                     discovery_pool = discovery_stack.enter_context(ProcessPoolExecutor(
                         max_workers=DISCOVERY_WORKERS,
                         mp_context=worker_mp_context(allow_fork=True),
@@ -1742,13 +1879,14 @@ def publish_normattiva_snapshot(
                     ))
                 batch_size = max(DISCOVERY_WORKERS * 256, 1024)
                 chunksize = 32
-                for offset in range(0, xml_seen, batch_size):
+                for offset in range(0, todo_count, batch_size):
                     check_deadline("discovery")
-                    batch = members[offset:offset + batch_size]
+                    batch = todo_members[offset:offset + batch_size]
                     payloads = [
                         (name, source_format, archive_name, member.filename, dry_run)
                         for member in batch
                     ]
+                    assert discovery_pool is not None
                     results = discovery_pool.map(
                         _discover_archive_member, payloads, chunksize=chunksize
                     )
@@ -1779,11 +1917,11 @@ def publish_normattiva_snapshot(
                                     assert outcome.rejected_raw is not None
                                     reject(member, outcome.error, outcome.rejected_raw)
                     processed = offset + len(batch)
-                    if processed >= next_progress or processed == xml_seen:
+                    if processed >= next_progress or processed == todo_count:
                         logger.info(
                             "Collection %d/%d discovery=%d/%d (%.0f%%)",
-                            number, len(collections), processed, xml_seen,
-                            processed * 100 / xml_seen,
+                            number, len(collections), processed, todo_count,
+                            processed * 100 / todo_count,
                         )
                         next_progress = processed + progress_step
                 if pending_truncations:
@@ -1856,7 +1994,8 @@ def publish_normattiva_snapshot(
                     )
                 if not smoke_test:
                     _cache_discovery(discovery_cache, _DiscoveryCheckpoint(
-                        collection_candidates, collection_report, archive_sha256, source_format
+                        collection_candidates, collection_report, archive_sha256, source_format,
+                        member_meta=member_meta,
                     ))
                     saved_checkpoints += 1
                 completed_collections += 1

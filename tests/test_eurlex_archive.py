@@ -834,3 +834,58 @@ def test_sparql_retry_after_respects_deadline_and_leaves_year_queued(tmp_path, m
     assert summary["bounded_or_interrupted"] and summary["stopped_by_deadline"]
     with sqlite3.connect(tmp_path / "archive.sqlite") as db:
         assert db.execute("SELECT status FROM windows").fetchone() == ("queued",)
+
+
+def test_parse_eurlex_document_captures_recitals_annexes_strips_markers_and_legacy_variants():
+    assert el.PARSER_VERSION >= 2
+    rich_xhtml = """<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml">
+<body>
+  <div class="eli-container">
+    <div class="eli-subdivision" id="rct_1"><p>(1) ▼C2 Primo considerando ►M1 aggiornato ◄.</p></div>
+    <div class="eli-subdivision" id="rct_2"><p>(2) Secondo considerando.</p></div>
+    <div class="eli-subdivision" id="art_1">
+      <p class="oj-ti-art">Articolo 1</p>
+      <div id="001.001"><p>►M2 1. Oggetto del regolamento. ◄</p></div>
+    </div>
+    <div class="eli-subdivision" id="anx_I">
+      <p class="oj-doc-ti">ALLEGATO I</p>
+      <p>▼B Elenco dei sistemi ad alto rischio.</p>
+    </div>
+  </div>
+</body>
+</html>"""
+    articles, recitals, annexes = el.parse_eurlex_document(rich_xhtml)
+    assert len(recitals) == 2
+    assert "Primo considerando aggiornato" in recitals[0]
+    assert all(ch not in recitals[0] for ch in ("▼", "►", "◄", "C2", "M1"))
+    assert articles == [("1", "1. Oggetto del regolamento.")]
+    assert len(annexes) == 1
+    assert annexes[0][0] == "I"
+    assert "Elenco dei sistemi ad alto rischio." in annexes[0][1]
+    assert "▼" not in annexes[0][1]
+
+    meta = {
+        "celex": "32024R1689", "urn": "urn:eurlex:celex:32024R1689",
+        "type": "REGOLAMENTO UE", "number": "1689", "doc_date": "2024-06-13",
+        "publication_date": "2024-07-12", "entry_into_force": "2024-08-01",
+        "consolidated_date": "2024-08-01", "title": "AI Act",
+        "url": "http://data.europa.eu/eli/reg/2024/1689/oj",
+        "acquired_at": "2026-01-03T00:00:00+00:00",
+    }
+    root = el._build_eurlex_akn(meta, articles, recitals=recitals, annexes=annexes)
+    xml_str = el.ET.tostring(root, encoding="unicode")
+    _, md, stats = akn_xml_to_markdown(xml_str, {}, "atti/32024R1689.md", "V")
+    assert stats.unsupported_tags == set()
+    assert "Primo considerando" in md
+    assert "Oggetto del regolamento." in md
+    assert "Elenco dei sistemi ad alto rischio." in md
+    assert all(marker not in md for marker in ("▼C2", "►M1", "►M2", "▼B", "◄"))
+
+    legacy_abbr = (
+        "<html><body>"
+        "<p>Art. 1</p><p>Prima norma.</p>"
+        "<p>Articolo unico</p><p>Norma unica.</p>"
+        "</body></html>"
+    )
+    assert [num for num, _ in el.parse_eurlex_html(legacy_abbr)] == ["1", "unico"]

@@ -546,3 +546,39 @@ def test_penal_review_refreshed_archive_with_2026_12_10_consolidation(tmp_path: 
         assert future_active[-1][:4] == ("2027-01-15", "030U1398", "versione", digest(future_body))
         assert future_active[-2][:4] == ("2026-12-10", "030U1398", "nota editoriale", digest(dec_10))
         assert future_active[0][3] == digest(corrected)
+
+
+def test_history_db_markdown_blobs_deduplication_and_compact_legacy_migration(tmp_path: Path) -> None:
+    import zlib
+    from italia_corpus import history
+
+    archives(tmp_path)
+    build_history(tmp_path, CUTOFF, 1)
+    db_path = tmp_path / "history.sqlite"
+
+    # Fresh DB stores deduplicated zstd blobs in markdown_blobs with versions.markdown = NULL.
+    with sqlite3.connect(db_path) as db:
+        total_rows = db.execute("SELECT count(*) FROM versions").fetchone()[0]
+        inline_rows = db.execute("SELECT count(*) FROM versions WHERE markdown IS NOT NULL").fetchone()[0]
+        unique_blobs = db.execute("SELECT count(*) FROM markdown_blobs").fetchone()[0]
+        assert total_rows > unique_blobs > 0
+        assert inline_rows == 0
+        # Simulate a legacy DB: move blobs back to inline zlib and clear markdown_blobs.
+        samples: dict[int, bytes] = {}
+        for (rowid, sha) in db.execute("SELECT rowid, markdown_sha256 FROM versions").fetchall():
+            raw = history.read_version_markdown(db, rowid)
+            samples[rowid] = raw
+            db.execute("UPDATE versions SET markdown=? WHERE rowid=?", (zlib.compress(raw), rowid))
+        db.execute("DELETE FROM markdown_blobs")
+        db.commit()
+        # Dual-read still works on inline zlib rows.
+        for rowid, expected in samples.items():
+            assert history.read_version_markdown(db, rowid) == expected
+
+    result = history.compact_history_db(db_path)
+    assert result["migrated_rows"] == len(samples)
+    assert result["unique_blobs"] == unique_blobs
+    with sqlite3.connect(db_path) as db:
+        assert db.execute("SELECT count(*) FROM versions WHERE markdown IS NOT NULL").fetchone()[0] == 0
+        for rowid, expected in samples.items():
+            assert history.read_version_markdown(db, rowid) == expected

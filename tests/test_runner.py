@@ -1131,3 +1131,31 @@ def test_normattiva_loop_clears_stale_failures_from_previous_container_but_still
     assert healthcheck.read_failures(state) == 0
     assert healthcheck.is_healthy()
 
+
+def test_run_hf_publish_passes_normattiva_artifacts_when_present(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("HF_TOKEN", "secret-token")
+    snap = tmp_path / "snapshot"
+    snap.mkdir()
+    artifacts = tmp_path / "artifacts"
+    artifacts.mkdir()
+    for name in ("corpus.parquet", "chunks.parquet", "manifest.json"):
+        (artifacts / name).write_text("ok", encoding="utf-8")
+
+    commands: list[list[str]] = []
+    monkeypatch.setattr(
+        runner.subprocess,
+        "run",
+        lambda cmd, **kwargs: commands.append(cmd),
+    )
+
+    runner._run_hf_publish(tmp_path / "stage", "owner/ds", snap)
+    assert "--normattiva-artifacts" in commands[0]
+    assert str(artifacts) in commands[0]
+
+    # When artifacts are incomplete, omit --normattiva-artifacts cleanly.
+    (artifacts / "chunks.parquet").unlink()
+    runner._run_hf_publish(tmp_path / "stage", "owner/ds", snap)
+    assert "--normattiva-artifacts" not in commands[1]
+

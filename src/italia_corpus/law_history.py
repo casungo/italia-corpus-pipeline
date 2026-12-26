@@ -5,7 +5,6 @@ from __future__ import annotations
 import re
 import sqlite3
 import json
-import zlib
 import hashlib
 from contextlib import ExitStack, closing
 from collections.abc import Callable
@@ -71,6 +70,20 @@ def _body(markdown: str) -> str:
         body = re.sub(
             r'<a id="([^"]+)" data-akn-name="article" data-derived="true"></a>\n'
             r'#{2,6} Art\. ([A-Za-z0-9./ -]+)\n\n', derived_label, body,
+        )
+    if 'data-akn-num="' in body:
+        def rendered_num(match: re.Match[str]) -> str:
+            num, rest = match.groups()
+            if rest == num:
+                return ""
+            if rest.startswith(num + " "):
+                return rest[len(num) + 1:]
+            return match[0]
+
+        body = re.sub(
+            r'<a [^>]*data-akn-num="([^"]+)"[^>]*></a>\n([^\n]+)',
+            rendered_num,
+            body,
         )
     return re.sub(r"\]\([^)]+\)", "]", re.sub(r"<a [^>]+></a>", "", body)).strip()
 
@@ -268,14 +281,26 @@ def _verified_text(
     an act's original text (or an unchanged re-render of it) can have no event
     while the versions table still vouches for the same wording.
     """
+    from .history import decompress_markdown_blob, has_markdown_blobs_table
+
     plain = _plain(body)
-    rows = db.execute(
-        "SELECT markdown FROM versions WHERE urn=? AND code=? AND publication=? "
-        "OR (archive IN ('direct','Codici-M+586') AND urn=? AND code=?)",
-        (*identity, identity[0], identity[1]),
-    )
+    if has_markdown_blobs_table(db):
+        rows = db.execute(
+            "SELECT COALESCE(v.markdown, b.data) FROM versions v "
+            "LEFT JOIN markdown_blobs b ON b.sha256 = v.markdown_sha256 "
+            "WHERE (v.urn=? AND v.code=? AND v.publication=?) "
+            "OR (v.archive IN ('direct','Codici-M+586') AND v.urn=? AND v.code=?)",
+            (*identity, identity[0], identity[1]),
+        )
+    else:
+        rows = db.execute(
+            "SELECT markdown FROM versions WHERE urn=? AND code=? AND publication=? "
+            "OR (archive IN ('direct','Codici-M+586') AND urn=? AND code=?)",
+            (*identity, identity[0], identity[1]),
+        )
     return any(
-        _plain(_body(zlib.decompress(blob).decode())) == plain for (blob,) in rows
+        blob is not None and _plain(_body(decompress_markdown_blob(blob).decode())) == plain
+        for (blob,) in rows
     )
 
 
@@ -289,9 +314,10 @@ def _verified_revisions(
     until: date,
 ) -> list[ActRevision]:
     """Use only the suffix after the previous snapshot's verified text."""
-    from .history import event_time
+    from .history import decompress_markdown_blob, event_time, has_markdown_blobs_table
     from .history_review import BASELINE_EXCEPTIONS
 
+    use_blobs = has_markdown_blobs_table(db)
     plain_before = _plain(before_body) if before_body is not None else None
     plain_after = _plain(after_body)
     baseline_cutoff: date | None = None
@@ -308,14 +334,23 @@ def _verified_revisions(
         when = event_time(day)
         if when.date() > until:
             raise QualityGateError(f"{path}: history is newer than snapshot")
-        row = db.execute(
-            "SELECT markdown FROM versions WHERE markdown_sha256=? AND urn=? AND code=? "
-            "AND (publication=? OR archive IN ('direct','Codici-M+586'))",
-            (digest, *identity),
-        ).fetchone()
-        if not row:
+        if use_blobs:
+            row = db.execute(
+                "SELECT COALESCE(v.markdown, b.data) FROM versions v "
+                "LEFT JOIN markdown_blobs b ON b.sha256 = v.markdown_sha256 "
+                "WHERE v.markdown_sha256=? AND v.urn=? AND v.code=? "
+                "AND (v.publication=? OR v.archive IN ('direct','Codici-M+586'))",
+                (digest, *identity),
+            ).fetchone()
+        else:
+            row = db.execute(
+                "SELECT markdown FROM versions WHERE markdown_sha256=? AND urn=? AND code=? "
+                "AND (publication=? OR archive IN ('direct','Codici-M+586'))",
+                (digest, *identity),
+            ).fetchone()
+        if not row or row[0] is None:
             raise QualityGateError(f"{path}: missing verified version on {day}")
-        raw = zlib.decompress(row[0])
+        raw = decompress_markdown_blob(row[0])
         if hashlib.sha256(raw).hexdigest() != digest:
             raise QualityGateError(f"{path}: corrupted verified version on {day}")
         markdown = raw.decode()

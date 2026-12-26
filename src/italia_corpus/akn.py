@@ -8,13 +8,20 @@ from datetime import date
 from functools import lru_cache
 import xml.etree.ElementTree as ET
 
-from .refs import RefContext, resolve_ref
+from .refs import RefContext, normalize_fragment, resolve_ref
 
 AKN_NS = "http://docs.oasis-open.org/legaldocml/ns/akn/3.0"
 ELI_NS = "http://data.europa.eu/eli/ontology#"
 NS = {"akn": AKN_NS, "eli": ELI_NS}
 _DOCUMENT_TAGS = {f"{{{AKN_NS}}}act", f"{{{AKN_NS}}}doc"}
 _ATTACHED_ARTICLE = re.compile(r"^(?P<title>.+)-(?P<gap>\s*)art\.\s*(?P<number>.+)$", re.IGNORECASE)
+_PREFACE_ENTRY_RE = re.compile(
+    r"Entrata in vigore [^:]*:\s*(\d{1,2})[-/](\d{1,2})[-/](\d{4})",
+    re.IGNORECASE,
+)
+_SUB_PARA_EID = re.compile(r"__para_([a-z0-9-]+)", re.IGNORECASE)
+_SUB_POINT_EID = re.compile(r"\.?__point_([a-z0-9-]+)", re.IGNORECASE)
+_NUMBERED_CONTAINERS = frozenset({"paragraph", "point", "item", "subparagraph", "clause"})
 
 
 @dataclass(frozen=True)
@@ -131,6 +138,23 @@ def _event_date(meta: ET.Element | None, event_type: str) -> str | None:
     return event.get("date") if event is not None else None
 
 
+def _preface_entry_into_force(preface: ET.Element | None) -> str | None:
+    """Extract ISO entry-into-force date from Normattiva's preface authorialNote."""
+    if preface is None:
+        return None
+    for note in preface.findall(".//akn:authorialNote", NS):
+        text = _text(note)
+        if not text:
+            continue
+        match = _PREFACE_ENTRY_RE.search(text)
+        if match:
+            day, month, year = match.groups()
+            iso = _iso_date(f"{year}-{int(month):02d}-{int(day):02d}")
+            if iso:
+                return iso
+    return None
+
+
 def _repeal_notice(document: ET.Element) -> bool:
     """Only explicit whole-act notices replacing every article establish repeal."""
     body = document.find("akn:body", NS)
@@ -178,6 +202,8 @@ def extract_frontmatter(
     urn = urn_el.get("value") if urn_el is not None else None
     codice_redazionale = _text(_find_one(proprietary, ".//eli:id_local"))
     entrata = _event_date(meta, "entryIntoForce")
+    if entrata is None and not historical:
+        entrata = _preface_entry_into_force(preface)
     abrogazione = _event_date(meta, "repeal")
     versione_el = _find_one(identification, "akn:FRBRExpression/akn:FRBRdate")
     if versione_el is None:
@@ -249,14 +275,30 @@ def _slug(value: str) -> str:
     return _SLUG_CLEAN.sub("-", value).strip("-") or "x"
 
 
-def _anchor(el: ET.Element, ancestors: tuple[str, ...]) -> str:
+def _sub_anchor(eid: str) -> str | None:
+    """Map Normattiva paragraph/point eIds (art_1__para_2.__point_a) to ref fragments (art-1-com2-leta)."""
+    if "__para_" not in eid and "__point_" not in eid:
+        return None
+    mapped = _SUB_PARA_EID.sub(lambda m: f"-com{m.group(1)}", eid)
+    mapped = _SUB_POINT_EID.sub(
+        lambda m: f"-num{m.group(1)}" if m.group(1)[0].isdigit() else f"-let{m.group(1)}",
+        mapped,
+    )
+    return normalize_fragment(mapped) or None
+
+
+def _anchor(el: ET.Element, ancestors: tuple[str, ...], *, normalize_ordinals: bool = False) -> str:
     eid = el.get("eId") or el.get("id")
     if eid:
-        return _slug(eid.replace("__", "-"))
+        raw = eid.replace("__", "-")
+        return normalize_fragment(raw) if normalize_ordinals else _slug(raw)
     num = _text(el.find(_NUM_TAG)) or str(len(ancestors) + 1)
     names = {"article": "art", "paragraph": "comma", "point": "punto", "item": "item"}
     local = _LOCAL_CACHE.get(el.tag) or _local(el.tag)
-    return "-".join((*ancestors, names.get(local, local), _slug(num)))
+    slug = _slug(num)
+    if normalize_ordinals:
+        slug = normalize_fragment(slug)
+    return "-".join((*ancestors, names.get(local, local), slug))
 
 
 _ATTACHMENTS_TAG = f"{{{AKN_NS}}}attachments"
@@ -338,6 +380,7 @@ _CONTAINERS = {
     "component", "components", "attachment", "attachments", "container",
     "content", "intro", "wrapUp", "blockList", "list", "item", "point",
     "paragraph", "subparagraph", "clause", "quotedStructure", "mod",
+    "citation", "citations", "formula", "recital", "recitals", "authorialNote",
 }
 _HEADINGS = {"article", "section", "chapter", "part", "division", "title", "subtitle", "book", "tome"}
 _INLINE = {"ref", "span", "b", "i", "u", "ins", "del", "quotedText", "date", "term", "abbr", "sub", "sup"}
@@ -397,7 +440,8 @@ def _render_table(el: ET.Element, lines: list[str], ctx: RefContext, stats: Rend
 def _render_block(el: ET.Element, lines: list[str], ctx: RefContext, stats: RenderStats,
                   level: int = 2, ancestors: tuple[str, ...] = (),
                   intervals: dict[str, tuple[str | None, str | None]] | None = None,
-                  *, used_anchors: set[str] | None = None) -> None:
+                  *, used_anchors: set[str] | None = None,
+                  emitted_anchors: set[str] | None = None) -> None:
     tag = _LOCAL_CACHE.get(el.tag)
     if tag is None:
         tag = _local(el.tag)
@@ -406,12 +450,30 @@ def _render_block(el: ET.Element, lines: list[str], ctx: RefContext, stats: Rend
     if tag == "p":
         text = _render_inline(el, ctx, stats).strip()
         if text:
-            lines.extend([text, ""])
+            if used_anchors is not None:
+                if "\xa0" in text:
+                    text = text.replace("\xa0", " ")
+                if "\n" in text:
+                    text = "\n".join(line.strip() for line in text.splitlines()).strip()
+            if text:
+                lines.extend([text, ""])
         return
     if tag in _HEADINGS:
         if tag == "article" and used_anchors is not None and _editorial_note(el):
             tag = "note"
-        anchor = _anchor(el, ancestors)
+        anchor = _anchor(el, ancestors, normalize_ordinals=used_anchors is not None)
+        if tag == "article" and emitted_anchors is not None:
+            if anchor in emitted_anchors:
+                base = anchor
+                occurrence = 1
+                while anchor in emitted_anchors or (
+                    used_anchors is not None and anchor in used_anchors
+                ):
+                    occurrence += 1
+                    anchor = f"{base}-{occurrence}"
+            emitted_anchors.add(anchor)
+            if used_anchors is not None:
+                used_anchors.add(anchor)
         valid_from, valid_to = _validity(el, intervals or {})
         num = _text(el.find(_NUM_TAG))
         heading = _text(el.find(_HEADING_TAG))
@@ -428,14 +490,74 @@ def _render_block(el: ET.Element, lines: list[str], ctx: RefContext, stats: Rend
         for child in el:
             ctag = _LOCAL_CACHE.get(child.tag) or _local(child.tag)
             if ctag != "num" and ctag != "heading":
-                _render_block(child, lines, ctx, stats, next_level, next_ancestors, intervals, used_anchors=used_anchors)
+                _render_block(
+                    child, lines, ctx, stats, next_level, next_ancestors, intervals,
+                    used_anchors=used_anchors, emitted_anchors=emitted_anchors,
+                )
         return
     if tag == "table":
         _render_table(el, lines, ctx, stats)
         return
+    if tag in _NUMBERED_CONTAINERS and used_anchors is not None:
+        num = _text(el.find(_NUM_TAG))
+        sub_id = _sub_anchor(el.get("eId") or el.get("id") or "")
+        if sub_id and (
+            sub_id in used_anchors
+            or (emitted_anchors is not None and sub_id in emitted_anchors)
+        ):
+            sub_id = None
+        start_idx = len(lines)
+        for child in el:
+            ctag = _LOCAL_CACHE.get(child.tag) or _local(child.tag)
+            if ctag != "num":
+                _render_block(
+                    child, lines, ctx, stats, level, ancestors, intervals,
+                    used_anchors=used_anchors, emitted_anchors=emitted_anchors,
+                )
+        first_text_idx = next(
+            (
+                idx for idx in range(start_idx, len(lines))
+                if lines[idx] and not lines[idx].startswith("<a ")
+            ),
+            None,
+        )
+        safe_num = num if num and not any(ch in num for ch in ('"', "<", ">", "\n")) else None
+        if safe_num and first_text_idx is not None:
+            child_numbered = (
+                first_text_idx > start_idx and "data-akn-num=" in lines[first_text_idx - 1]
+            )
+            if child_numbered:
+                attrs: list[str] = []
+                if sub_id:
+                    attrs.append(f'id="{sub_id}"')
+                    used_anchors.add(sub_id)
+                    if emitted_anchors is not None:
+                        emitted_anchors.add(sub_id)
+                attrs.append(f'data-akn-num="{safe_num}"')
+                lines[start_idx:start_idx] = [f"<a {' '.join(attrs)}></a>", safe_num, ""]
+                return
+            if not lines[first_text_idx].startswith(f"{safe_num} "):
+                lines[first_text_idx] = f"{safe_num} {lines[first_text_idx]}"
+                attrs = []
+                if sub_id:
+                    attrs.append(f'id="{sub_id}"')
+                    used_anchors.add(sub_id)
+                    if emitted_anchors is not None:
+                        emitted_anchors.add(sub_id)
+                attrs.append(f'data-akn-num="{safe_num}"')
+                lines.insert(first_text_idx, f"<a {' '.join(attrs)}></a>")
+                return
+        if sub_id and first_text_idx is not None:
+            used_anchors.add(sub_id)
+            if emitted_anchors is not None:
+                emitted_anchors.add(sub_id)
+            lines.insert(first_text_idx, f'<a id="{sub_id}"></a>')
+        return
     if tag == "doc":
         if attached := attached_article(el, historical=used_anchors is None):
             anchor, title, derived = attached
+            if used_anchors is not None:
+                anchor = normalize_fragment(anchor)
             if derived and used_anchors is not None:
                 base = anchor
                 occurrence = 1
@@ -443,6 +565,18 @@ def _render_block(el: ET.Element, lines: list[str], ctx: RefContext, stats: Rend
                     occurrence += 1
                     anchor = f"{base}-{occurrence}"
                 used_anchors.add(anchor)
+            elif emitted_anchors is not None:
+                if anchor in emitted_anchors:
+                    base = anchor
+                    occurrence = 1
+                    while anchor in emitted_anchors or (
+                        used_anchors is not None and anchor in used_anchors
+                    ):
+                        occurrence += 1
+                        anchor = f"{base}-{occurrence}"
+                emitted_anchors.add(anchor)
+                if used_anchors is not None:
+                    used_anchors.add(anchor)
             lines.extend([
                 _anchor_tag(anchor, None, None, "article", derived=derived),
                 f"{'#' * min(level, 6)} {title}", "",
@@ -460,7 +594,10 @@ def _render_block(el: ET.Element, lines: list[str], ctx: RefContext, stats: Rend
         stats.unsupported_tags.add(tag)
     if len(el):
         for child in el:
-            _render_block(child, lines, ctx, stats, level, ancestors, intervals, used_anchors=used_anchors)
+            _render_block(
+                child, lines, ctx, stats, level, ancestors, intervals,
+                used_anchors=used_anchors, emitted_anchors=emitted_anchors,
+            )
     else:
         text = (el.text or "").strip()
         if text:
@@ -475,20 +612,26 @@ def body_to_markdown(
     stats = RenderStats()
     document = next((child for child in root if _local(child.tag) in {"act", "doc"}), root)
     intervals = _temporal_intervals(root, document)
-    used_anchors = None
+    used_anchors: set[str] | None = None
+    emitted_anchors: set[str] | None = None
     if not historical:
         # Keep published fragment IDs even if a new attachment precedes them.
         used_anchors = {
-            match[0] for doc in document.iter(f"{{{AKN_NS}}}doc")
+            normalize_fragment(match[0]) for doc in document.iter(f"{{{AKN_NS}}}doc")
             if (match := attached_article(doc, historical=True))
         }
         used_anchors.update(
-            _slug(eid) for article in document.iter(f"{{{AKN_NS}}}article")
+            normalize_fragment(eid.replace("__", "-"))
+            for article in document.iter(f"{{{AKN_NS}}}article")
             if (eid := article.get("eId") or article.get("id"))
         )
+        emitted_anchors = set()
     for child in document:
         if _local(child.tag) not in {"meta", "preface"}:
-            _render_block(child, lines, ctx, stats, intervals=intervals, used_anchors=used_anchors)
+            _render_block(
+                child, lines, ctx, stats, intervals=intervals,
+                used_anchors=used_anchors, emitted_anchors=emitted_anchors,
+            )
     while lines and not lines[-1].strip():
         lines.pop()
     return "\n".join(lines), stats
