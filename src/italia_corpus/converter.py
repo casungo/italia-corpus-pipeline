@@ -28,10 +28,16 @@ from .akn import (
     AKN_NS, AknFrontmatter, akn_xml_to_markdown, count_akn_articles, extract_frontmatter,
     parse_akn_xml,
 )
+from .supplemental import GAZZETTA_COLLECTION, NORMATTIVA_COLLECTION, OPENDATA_COLLECTION
 
 _ILLEGAL_XML10 = re.compile(rb"[\x00-\x08\x0B\x0C\x0E-\x1F]")
 _ILLEGAL_XML10_BYTES = bytes(range(0x00, 0x09)) + b"\x0b\x0c" + bytes(range(0x0e, 0x20))
 _FORMAT_RANK = {"V": 0, "M": 1, "O": 2}
+_GAP_FILLER_COLLECTIONS = frozenset({
+    OPENDATA_COLLECTION.casefold(),
+    NORMATTIVA_COLLECTION.casefold(),
+    GAZZETTA_COLLECTION.casefold(),
+})
 _UPSTREAM_TRUNCATION_SIZE = 1024 * 1024
 UPSTREAM_TRUNCATION_ERROR = "source payload is exactly 1 MiB and appears truncated"
 _NORMATTIVA_LINK_PREFIX = "https://www.normattiva.it/uri-res/N2Ls?"
@@ -115,10 +121,13 @@ class Candidate:
         if priorities is None:
             priorities = _collection_priorities(os.getenv("CANONICAL_COLLECTION_PRIORITY", "Codici"))
         collection = self.collection.casefold()
-        primary_rank = next(
-            (index for index, name in enumerate(priorities) if name in collection),
-            len(priorities),
-        )
+        if collection in _GAP_FILLER_COLLECTIONS:
+            primary_rank = len(priorities) + 1
+        else:
+            primary_rank = next(
+                (index for index, name in enumerate(priorities) if name in collection),
+                len(priorities),
+            )
         return (
             _FORMAT_RANK.get(self.source_format, 9),
             primary_rank,
@@ -291,12 +300,18 @@ def select_canonical(candidates: list[Candidate], report: ConversionReport,
     ]
     if existing_paths:
         occupied = set(existing_paths.values())
-        selected = [
-            replace(c, path_suffix=Path(existing_paths[c.metadata.urn or ""]).stem[
-                len(c.metadata.codice_redazionale or ""):
-            ]) if c.metadata.urn in existing_paths else c
-            for c in selected
-        ]
+
+        def _preserve_existing_suffix(c: Candidate) -> Candidate:
+            urn = c.metadata.urn or ""
+            code = c.metadata.codice_redazionale or ""
+            existing = existing_paths.get(urn)
+            if existing is not None:
+                stem = Path(existing).stem
+                if stem.startswith(code):
+                    return replace(c, path_suffix=stem[len(code):])
+            return c
+
+        selected = [_preserve_existing_suffix(c) for c in selected]
         if len({c.repo_path for c in selected}) != len(selected):
             raise ValueError("canonical paths collide with published paths")
         if any(c.repo_path in occupied and existing_paths.get(c.metadata.urn or "") != c.repo_path

@@ -3640,3 +3640,54 @@ def test_opendata_collection_promotion_to_predefined_does_not_trigger_fallback_o
         {"Testi Unici": {urn_promoted}, OPENDATA_COLLECTION: set()}, previous, tmp_path, published,
     )
     assert fallbacks_lost == [OPENDATA_COLLECTION]
+
+
+def test_select_canonical_ranks_predefined_above_opendata_same_format_but_keeps_v_over_o(
+    tmp_path: Path,
+) -> None:
+    from italia_corpus.akn import AknFrontmatter
+    from italia_corpus.supplemental import OPENDATA_COLLECTION
+
+    xml = tmp_path / "dummy.xml"
+    xml.write_text("<akomaNtoso/>", encoding="utf-8")
+
+    def _fm(urn: str, code: str) -> AknFrontmatter:
+        return AknFrontmatter(
+            tipo="REGIO DECRETO", numero="6", data="1901-01-06", titolo="Titolo", urn=urn,
+            codice_redazionale=code, stato_atto="vigente", versione_data=None,
+            entrata_in_vigore=None, abrogazione_data=None, fonte_versione="vigente",
+        )
+
+    urn_same = "urn:nir:stato:regio.decreto:1901-01-06;6"
+    urn_other = "urn:nir:stato:legge:1901-01-06;6"
+    # Predefined Regi decreti (V) beats OpenData alias (V) even though 'c' < 'r'.
+    cand_predef = converter.Candidate(xml, "Regi decreti", "V", _fm(urn_same, "0100006R"), None, 2, "a.xml")
+    cand_od_alias = converter.Candidate(xml, OPENDATA_COLLECTION, "V", _fm(urn_same, "001U0006"), None, 2, "b.xml")
+    cand_other = converter.Candidate(xml, "Regi decreti", "V", _fm(urn_other, "001U0006"), None, 2, "c.xml")
+
+    # OpenData (V) still beats Abrogati (O) for an act only present in originale.
+    urn_upgrade = "urn:nir:stato:legge:2025-09-23;132"
+    cand_abrogati = converter.Candidate(
+        xml, "Atti normativi abrogati (in originale)", "O", _fm(urn_upgrade, "25G00143"), None, 28, "d.xml",
+    )
+    cand_od_v = converter.Candidate(
+        xml, OPENDATA_COLLECTION, "V", _fm(urn_upgrade, "25G00143"), None, 28, "e.xml",
+    )
+
+    existing_paths = {
+        urn_same: "atti/0100006R.md",
+        urn_other: "atti/001U0006.md",
+        urn_upgrade: "atti/25G00143.md",
+    }
+    report = ConversionReport()
+    selected = select_canonical(
+        [cand_predef, cand_od_alias, cand_other, cand_abrogati, cand_od_v],
+        report,
+        existing_paths,
+    )
+    by_urn = {c.metadata.urn: c for c in selected}
+    assert by_urn[urn_same].collection == "Regi decreti"
+    assert by_urn[urn_same].repo_path == "atti/0100006R.md"
+    assert by_urn[urn_other].repo_path == "atti/001U0006.md"
+    assert by_urn[urn_upgrade].collection == OPENDATA_COLLECTION
+    assert by_urn[urn_upgrade].source_format == "V"
