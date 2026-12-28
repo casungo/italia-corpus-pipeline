@@ -790,6 +790,13 @@ def render_candidates(
     render_cache_path: Path | None = None,
     deadline_monotonic: float | None = None,
 ) -> dict[str, str]:
+    render_started = time.perf_counter()
+    cache_load_seconds = 0.0
+    cache_reuse_seconds = 0.0
+    local_render_seconds = 0.0
+    pool_render_seconds = 0.0
+    cache_save_seconds = 0.0
+
     urn_index = {candidate.metadata.urn or "": candidate.repo_path for candidate in candidates}
     urn_index.update(carried_index or {})
     _add_date_number_aliases(urn_index)
@@ -800,9 +807,11 @@ def render_candidates(
     moved_or_removed: set[str] = set()
     added_keys: set[str] = set()
     if reuse_source is not None and render_cache_path is not None:
+        t0 = time.perf_counter()
         cached_entries, moved_or_removed, added_keys = _load_render_cache(
             render_cache_path, urn_index
         )
+        cache_load_seconds = time.perf_counter() - t0
 
     reused_count = 0
     fresh_outcomes: list[_RenderOutcome] = []
@@ -822,6 +831,7 @@ def render_candidates(
     local_candidates: list[Candidate] = []
     archive_candidates: dict[str, list[Candidate]] = {}
     ordered_candidates = sorted(candidates, key=lambda c: c.repo_path)
+    reuse_started = time.perf_counter()
     if reuse_source is not None and cached_entries and len(ordered_candidates) >= 256:
         from itertools import batched
 
@@ -872,12 +882,14 @@ def render_candidates(
             else:
                 archive_candidates.setdefault(candidate.archive_name, []).append(candidate)
 
+    cache_reuse_seconds = time.perf_counter() - reuse_started
     if reused_count:
         logger.info(
             "Render cache reused %d/%d unchanged documents (%d to render)",
             reused_count, len(candidates), len(candidates) - reused_count,
         )
 
+    local_started = time.perf_counter()
     for index, candidate in enumerate(local_candidates):
         if index % 256 == 0:
             check_deadline()
@@ -885,7 +897,9 @@ def render_candidates(
             render(candidate, candidate.content)
         else:
             render(candidate, _read_xml(candidate.xml_path))
+    local_render_seconds = time.perf_counter() - local_started
 
+    pool_started = time.perf_counter()
     global _RENDER_URN_INDEX
     with ExitStack() as stack:
         pool = None
@@ -931,13 +945,28 @@ def render_candidates(
                     for outcome in pool.map(_render_archive_member, batch, chunksize=64):
                         apply_and_record(outcome)
 
+    pool_render_seconds = time.perf_counter() - pool_started
     if render_cache_path is not None:
+        t0 = time.perf_counter()
         _save_render_cache(
             render_cache_path,
             urn_index,
             {candidate.repo_path for candidate in candidates if candidate.repo_path in report.hashes},
             fresh_outcomes,
         )
+        cache_save_seconds = time.perf_counter() - t0
+    logger.info(
+        "Render timings total=%.2fs reused=%d rendered=%d cache_load=%.2fs "
+        "cache_reuse=%.2fs local=%.2fs pool=%.2fs cache_save=%.2fs",
+        time.perf_counter() - render_started,
+        reused_count,
+        len(candidates) - reused_count,
+        cache_load_seconds,
+        cache_reuse_seconds,
+        local_render_seconds,
+        pool_render_seconds,
+        cache_save_seconds,
+    )
     return urn_index
 
 

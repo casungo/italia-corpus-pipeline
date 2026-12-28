@@ -288,76 +288,99 @@ def run_normattiva_snapshot(
     """Run one complete snapshot for the configured publish target."""
     if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
         raise SnapshotDeadlineReached("startup")
+    run_started = time.perf_counter()
+    run_timings: dict[str, float] = {}
     history = _truthy_env("NORMATTIVA_HISTORY")
     history_root = download_cache / "history"
     options: dict = {}
     if deadline_monotonic is not None:
         options["deadline_monotonic"] = deadline_monotonic
     validated = history_root / "snapshot.json"
-    if history:
-        from .history_sync import sync_history
-        from .law_history import ROME
+    try:
+        if history:
+            from .history_sync import sync_history
+            from .law_history import ROME
 
-        selected = set(_csv_env("HISTORY_COLLECTIONS"))
-        if selected and PUBLISH_TARGET != "local":
-            raise QualityGateError("Filtered history requires PUBLISH_TARGET=local")
-        if deadline_monotonic is not None:
-            report = sync_history(
-                history_root,
-                datetime.now(ROME).date(),
-                selected=selected,
-                deadline_monotonic=deadline_monotonic,
-            )
-        else:
-            report = sync_history(history_root, datetime.now(ROME).date(), selected=selected)
-        if PUBLISH_TARGET == "local":
-            return
-        if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
-            raise SnapshotDeadlineReached("history")
-        options["history_report"] = report
-        from .config import GIT_TARGET_BRANCH, GIT_TARGET_URL, TARGET_REPO_NAME
+            selected = set(_csv_env("HISTORY_COLLECTIONS"))
+            if selected and PUBLISH_TARGET != "local":
+                raise QualityGateError("Filtered history requires PUBLISH_TARGET=local")
+            t_phase = time.perf_counter()
+            try:
+                if deadline_monotonic is not None:
+                    report = sync_history(
+                        history_root,
+                        datetime.now(ROME).date(),
+                        selected=selected,
+                        deadline_monotonic=deadline_monotonic,
+                    )
+                else:
+                    report = sync_history(history_root, datetime.now(ROME).date(), selected=selected)
+            finally:
+                run_timings["history_sync"] = time.perf_counter() - t_phase
+            if PUBLISH_TARGET == "local":
+                return
+            if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+                raise SnapshotDeadlineReached("history")
+            options["history_report"] = report
+            from .config import GIT_TARGET_BRANCH, GIT_TARGET_URL, TARGET_REPO_NAME
 
-        target = hashlib.sha256(
-            repr((
-                PUBLISH_TARGET,
-                TARGET_REPO_NAME,
-                GIT_TARGET_URL,
-                GIT_TARGET_BRANCH,
-                _truthy_env("NORMATTIVA_OPENDATA_CATALOG"),
-            )).encode()
-        ).hexdigest()
-        interval = _seconds("FULL_RUN_INTERVAL_SECONDS", str(DEFAULT_FULL_RUN_INTERVAL_SECONDS))
-        check_interval = _seconds("CHECK_INTERVAL_SECONDS", str(DEFAULT_CHECK_INTERVAL_SECONDS))
-        if (
-            validated.exists()
-            and time.time() - validated.stat().st_mtime < interval
-            and validated.read_text() == target + report["head"]
-            and _upstream_fresh(download_cache)
-            and _opendata_catalog_fresh(download_cache, check_interval)
-        ):
+            target = hashlib.sha256(
+                repr((
+                    PUBLISH_TARGET,
+                    TARGET_REPO_NAME,
+                    GIT_TARGET_URL,
+                    GIT_TARGET_BRANCH,
+                    _truthy_env("NORMATTIVA_OPENDATA_CATALOG"),
+                )).encode()
+            ).hexdigest()
+            interval = _seconds("FULL_RUN_INTERVAL_SECONDS", str(DEFAULT_FULL_RUN_INTERVAL_SECONDS))
+            check_interval = _seconds("CHECK_INTERVAL_SECONDS", str(DEFAULT_CHECK_INTERVAL_SECONDS))
+            if (
+                validated.exists()
+                and time.time() - validated.stat().st_mtime < interval
+                and validated.read_text() == target + report["head"]
+                and _upstream_fresh(download_cache)
+                and _opendata_catalog_fresh(download_cache, check_interval)
+            ):
+                if _truthy_env("PUBLISH_HISTORY"):
+                    t_phase = time.perf_counter()
+                    _publish_history(history_root)
+                    run_timings["history_publish"] = time.perf_counter() - t_phase
+                return
+        gh = None
+        if PUBLISH_TARGET == "github":
+            gh = github_client()
+            verify_github_session(gh)
+        t_phase = time.perf_counter()
+        try:
+            if repo_id := os.getenv("HF_DATASET_REPO", "").strip():
+                on_success = (
+                    partial(_publish_snapshot_to_hf, repo_id=repo_id, deadline_monotonic=deadline_monotonic)
+                    if deadline_monotonic is not None
+                    else partial(_publish_snapshot_to_hf, repo_id=repo_id)
+                )
+                publish_normattiva_snapshot(
+                    root_path, gh, download_cache=download_cache,
+                    on_success=on_success, **options,
+                )
+            else:
+                publish_normattiva_snapshot(root_path, gh, download_cache=download_cache, **options)
+        finally:
+            run_timings["snapshot"] = time.perf_counter() - t_phase
+        if history:
+            validated.write_text(target + report["head"])
             if _truthy_env("PUBLISH_HISTORY"):
+                t_phase = time.perf_counter()
                 _publish_history(history_root)
-            return
-    gh = None
-    if PUBLISH_TARGET == "github":
-        gh = github_client()
-        verify_github_session(gh)
-    if repo_id := os.getenv("HF_DATASET_REPO", "").strip():
-        on_success = (
-            partial(_publish_snapshot_to_hf, repo_id=repo_id, deadline_monotonic=deadline_monotonic)
-            if deadline_monotonic is not None
-            else partial(_publish_snapshot_to_hf, repo_id=repo_id)
-        )
-        publish_normattiva_snapshot(
-            root_path, gh, download_cache=download_cache,
-            on_success=on_success, **options,
-        )
-    else:
-        publish_normattiva_snapshot(root_path, gh, download_cache=download_cache, **options)
-    if history:
-        validated.write_text(target + report["head"])
-        if _truthy_env("PUBLISH_HISTORY"):
-            _publish_history(history_root)
+                run_timings["history_publish"] = time.perf_counter() - t_phase
+    finally:
+        if run_timings:
+            total = max(time.perf_counter() - run_started, 1e-9)
+            parts = " ".join(
+                f"{name}={elapsed:.2f}s({elapsed * 100 / total:.1f}%)"
+                for name, elapsed in run_timings.items()
+            )
+            logger.info("Normattiva run timings total=%.2fs %s", total, parts)
 
 
 def _read_hf_publication(path: Path, repo_id: str) -> HfPublication:

@@ -22,7 +22,7 @@ from typing import BinaryIO, cast
 from zipfile import ZipFile, ZipInfo
 
 from .source_conditions import SOURCE_CONDITIONS_BYTES
-from .config import WORKER_PROCESSES
+from .config import WORKER_PROCESSES, logger
 from .converter import Candidate, ConversionReport, SnapshotDeadlineReached, worker_mp_context
 
 SCHEMA_VERSION = 4
@@ -580,6 +580,8 @@ class _SqliteBatchWriter:
         self._art_rowid: int = connection.execute("SELECT COALESCE(MAX(rowid), 0) FROM articles").fetchone()[0]
         self._documents: list[tuple] = []
         self._articles: list[tuple] = []
+        self.main_write_seconds = 0.0
+        self.aux_write_seconds = 0.0
 
     def add_document(
         self,
@@ -726,6 +728,7 @@ class _SqliteBatchWriter:
         art_rows: list[tuple],
         afts_rows: list[tuple] | None,
     ) -> None:
+        started = time.perf_counter()
         if doc_rows:
             self._connection.executemany(
                 "INSERT INTO documents(rowid,urn,codice_redazionale,tipo,data,titolo,stato_atto,"
@@ -748,13 +751,16 @@ class _SqliteBatchWriter:
                     "INSERT INTO articles_fts(rowid, text) VALUES (?,?)",
                     afts_rows,
                 )
+        self.main_write_seconds += time.perf_counter() - started
 
     def _write_aux(self, afts_rows: list[tuple]) -> None:
         if afts_rows and self._aux_connection is not None:
+            started = time.perf_counter()
             self._aux_connection.executemany(
                 "INSERT INTO articles_fts(rowid, text) VALUES (?,?)",
                 afts_rows,
             )
+            self.aux_write_seconds += time.perf_counter() - started
 
 
 def _open_articles_fts_aux(path: Path) -> sqlite3.Connection:
@@ -814,6 +820,7 @@ def _snapshot_writer(destination: Path) -> Iterator[_SqliteBatchWriter]:
             aux_conn = None
             if db.in_transaction:
                 db.commit()
+            merge_started = time.perf_counter()
             db.execute("ATTACH DATABASE ? AS aux_fts", (str(aux_path),))
             try:
                 with db:
@@ -830,6 +837,13 @@ def _snapshot_writer(destination: Path) -> Iterator[_SqliteBatchWriter]:
                     db.execute("INSERT INTO articles_fts(articles_fts) VALUES('rebuild')")
             finally:
                 db.execute("DETACH DATABASE aux_fts")
+            logger.info(
+                "SQLite FTS5 timings target=%s main_write=%.2fs aux_write=%.2fs aux_merge=%.2fs",
+                destination.name,
+                writer.main_write_seconds,
+                writer.aux_write_seconds,
+                time.perf_counter() - merge_started,
+            )
     finally:
         if aux_conn is not None:
             aux_conn.close()
@@ -1352,6 +1366,15 @@ def build_artifacts(
 
     if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
         raise SnapshotDeadlineReached("artifacts")
+    artifacts_started = time.perf_counter()
+    scan_seconds = 0.0
+    worker_wait_seconds = 0.0
+    tar_seconds = 0.0
+    jsonl_seconds = 0.0
+    sqlite_submit_seconds = 0.0
+    sqlite_finalize_seconds = 0.0
+    doc_pq_seconds = 0.0
+    chunk_pq_seconds = 0.0
     artifacts.mkdir(parents=True, exist_ok=True)
     tar_path = artifacts / "markdown.tar.zst"
     jsonl_path = artifacts / "corpus.jsonl.zst"
@@ -1384,6 +1407,7 @@ def build_artifacts(
     text_doc_idx = doc_fields.index("text")
 
     # Group files in exact sorted order into non-md files and bounded md batches.
+    scan_started = time.perf_counter()
     segments: list[tuple[str, object]] = []
     md_batch: list[tuple[str, bool, bool]] = []
     md_batch_size = 64
@@ -1405,6 +1429,7 @@ def build_artifacts(
             segments.append(("other", path))
     if md_batch:
         segments.append(("md", md_batch))
+    scan_seconds = time.perf_counter() - scan_started
 
     initargs = (
         str(snapshot), memberships, preserved, frozen, aliases,
@@ -1477,12 +1502,18 @@ def build_artifacts(
                 chunk_pq_pending: Future[None] | None = None
 
                 def write_doc_table(cols: dict[str, list]) -> None:
+                    nonlocal doc_pq_seconds
+                    started = time.perf_counter()
                     doc_parquet.write_table(pyarrow.Table.from_pydict(cols, schema=doc_schema))
+                    doc_pq_seconds += time.perf_counter() - started
 
                 def write_chunk_table(cols: dict[str, list]) -> None:
+                    nonlocal chunk_pq_seconds
+                    started = time.perf_counter()
                     chunk_parquet_writer.write_table(
                         pyarrow.Table.from_pydict(cols, schema=chunk_schema)
                     )
+                    chunk_pq_seconds += time.perf_counter() - started
 
                 def flush_docs(*, wait: bool = False) -> None:
                     nonlocal doc_columns, doc_rows, doc_bytes, doc_pq_pending
@@ -1516,14 +1547,19 @@ def build_artifacts(
 
                 def consume_md_results(results: list[tuple]) -> None:
                     nonlocal doc_rows, doc_bytes, chunk_rows, chunk_bytes
+                    nonlocal tar_seconds, jsonl_seconds, sqlite_submit_seconds
                     for (
                         rel_posix, st_mode, content, canonical, urn, body_hash,
                         sqlite_payload, doc_jsonl, doc_vals, chunks_jsonl_b,
                         varying_cols, const_vals, n_chunks,
                     ) in results:
+                        t0 = time.perf_counter()
                         _add_tar_bytes(archive, rel_posix, st_mode, content)
+                        tar_seconds += time.perf_counter() - t0
                         if canonical and sqlite_payload is not None:
+                            t0 = time.perf_counter()
                             sqlite_writer.add_prebuilt(*sqlite_payload)
+                            sqlite_submit_seconds += time.perf_counter() - t0
                         if urn in seen:
                             if body_hash != seen[urn]:
                                 raise ValueError(
@@ -1534,7 +1570,9 @@ def build_artifacts(
                         if canonical and doc_vals is not None:
                             if sqlite_payload is not None:
                                 doc_vals[text_doc_idx] = sqlite_payload[0][9]
+                            t0 = time.perf_counter()
                             jsonl_stream.write(doc_jsonl)
+                            jsonl_seconds += time.perf_counter() - t0
                             if doc_rows and doc_bytes + len(doc_jsonl) > byte_limit:
                                 flush_docs()
                             for name, val in zip(doc_fields, doc_vals, strict=True):
@@ -1544,7 +1582,9 @@ def build_artifacts(
                             if doc_rows >= row_limit or doc_bytes >= byte_limit:
                                 flush_docs()
                         if n_chunks:
+                            t0 = time.perf_counter()
                             chunk_stream.write(chunks_jsonl_b)
+                            jsonl_seconds += time.perf_counter() - t0
                             if chunk_rows and chunk_bytes + len(chunks_jsonl_b) > byte_limit:
                                 flush_chunks()
                             for name, vals in zip(_VARYING_CHUNK_FIELDS, varying_cols, strict=True):
@@ -1576,14 +1616,19 @@ def build_artifacts(
                                 if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
                                     raise SnapshotDeadlineReached("artifacts")
                                 if kind == "other":
+                                    t0 = time.perf_counter()
                                     other_path = cast(Path, payload)
                                     with other_path.open("rb") as stream:
                                         _add_tar_file(archive, other_path, snapshot, stream)
+                                    tar_seconds += time.perf_counter() - t0
                                 else:
                                     expected_idx, future = in_flight.popleft()
                                     assert expected_idx == seg_idx
                                     refill()
-                                    consume_md_results(future.result())
+                                    t0 = time.perf_counter()
+                                    results = future.result()
+                                    worker_wait_seconds += time.perf_counter() - t0
+                                    consume_md_results(results)
                         except BaseException:
                             for _, future in in_flight:
                                 future.cancel()
@@ -1593,16 +1638,20 @@ def build_artifacts(
                             if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
                                 raise SnapshotDeadlineReached("artifacts")
                             if kind == "other":
+                                t0 = time.perf_counter()
                                 other_path = cast(Path, payload)
                                 with other_path.open("rb") as stream:
                                     _add_tar_file(archive, other_path, snapshot, stream)
+                                tar_seconds += time.perf_counter() - t0
                             else:
-                                consume_md_results(
-                                    _process_artifact_md_batch(cast(list[tuple[str, bool, bool]], payload))
-                                )
+                                t0 = time.perf_counter()
+                                results = _process_artifact_md_batch(cast(list[tuple[str, bool, bool]], payload))
+                                worker_wait_seconds += time.perf_counter() - t0
+                                consume_md_results(results)
 
                     flush_docs(wait=True)
                     flush_chunks(wait=True)
+                    sqlite_finalize_started = time.perf_counter()
                 except BaseException:
                     for pending in (doc_pq_pending, chunk_pq_pending):
                         if pending is not None:
@@ -1611,11 +1660,13 @@ def build_artifacts(
                             except BaseException:
                                 pass
                     raise
+            sqlite_finalize_seconds = time.perf_counter() - sqlite_finalize_started
             streamed_hashes = {
                 tar_path: tar_sink.hexdigest(),
                 jsonl_path: jsonl_sink.hexdigest(),
                 chunks_jsonl: chunk_sink.hexdigest(),
             }
+    hash_started = time.perf_counter()
     outputs = [tar_path, jsonl_path, parquet_path, chunks_parquet, chunks_jsonl, sqlite_path]
     for name in ("manifest.json", "urn-index.json", "delta.json", "SOURCE_CONDITIONS.md"):
         target = artifacts / name
@@ -1631,6 +1682,23 @@ def build_artifacts(
     sums.write_text("".join(
         f"{streamed_hashes.get(path) or computed_hashes[path]}  {path.name}\n" for path in outputs
     ), encoding="ascii")
+    hash_seconds = time.perf_counter() - hash_started
+    logger.info(
+        "Artifacts timings total=%.2fs md_files=%d scan=%.2fs workers=%.2fs tar=%.2fs "
+        "jsonl=%.2fs sqlite_submit=%.2fs sqlite_finalize=%.2fs parquet_docs=%.2fs "
+        "parquet_chunks=%.2fs hash=%.2fs",
+        time.perf_counter() - artifacts_started,
+        md_file_count,
+        scan_seconds,
+        worker_wait_seconds,
+        tar_seconds,
+        jsonl_seconds,
+        sqlite_submit_seconds,
+        sqlite_finalize_seconds,
+        doc_pq_seconds,
+        chunk_pq_seconds,
+        hash_seconds,
+    )
     return outputs + [sums]
 
 

@@ -276,7 +276,9 @@ def _download(
                             raise SnapshotDeadlineReached("download")
             if partial.stat().st_size == 0:
                 raise ValueError("empty download")
+            verify_started = time.perf_counter()
             digest, members = _verify_zip(partial)
+            verify_elapsed = time.perf_counter() - verify_started
             if cache:
                 _cache_zip(cache, partial, params, digest, members)
                 if cache != destination:
@@ -286,9 +288,9 @@ def _download(
             partial_metadata.unlink(missing_ok=True)
             logger.info(
                 "Download collection=%r format=%s cache_hit=false resumed=%s "
-                "attempt=%d elapsed=%.2fs",
+                "attempt=%d verify=%.2fs elapsed=%.2fs",
                 params.get("nome"), params.get("formatoRichiesta"), str(resumed).lower(),
-                attempt, time.perf_counter() - started,
+                attempt, verify_elapsed, time.perf_counter() - started,
             )
             return False
         except SnapshotDeadlineReached:
@@ -1595,6 +1597,32 @@ def reconcile_verified_history(
         )
 
 
+@contextmanager
+def _report_phase_timings(
+    phases: dict[str, float], started: float
+) -> Iterator[None]:
+    status = "ok"
+    try:
+        yield
+    except SnapshotDeadlineReached as exc:
+        status = f"deadline:{exc.phase}"
+        raise
+    except BaseException as exc:
+        status = f"error:{type(exc).__name__}"
+        raise
+    finally:
+        total = max(time.perf_counter() - started, 1e-9)
+        parts = " ".join(
+            f"{name}={elapsed:.2f}s({elapsed * 100 / total:.1f}%)"
+            for name, elapsed in sorted(phases.items(), key=lambda item: -item[1])
+            if elapsed > 0
+        )
+        logger.info(
+            "Normattiva phase timings status=%s total=%.2fs %s",
+            status, total, parts,
+        )
+
+
 def publish_normattiva_snapshot(
     root_path: str,
     gh: Github | None,
@@ -1623,6 +1651,13 @@ def publish_normattiva_snapshot(
         raise RuntimeError("GIT_TARGET_URL is required when PUBLISH_TARGET=git")
     if _deadline_reached(deadline_monotonic):
         raise SnapshotDeadlineReached("startup")
+    snapshot_started = time.perf_counter()
+    phase_timings: dict[str, float] = {}
+
+    def record_phase(name: str, started: float) -> None:
+        phase_timings[name] = phase_timings.get(name, 0.0) + (time.perf_counter() - started)
+
+    t_phase = time.perf_counter()
     collections = merge_collections_by_name(fetch_predefined_collections())
     # A package changed during the run must still trigger the next check.
     if dry_run:
@@ -1644,6 +1679,7 @@ def publish_normattiva_snapshot(
             run_fingerprints.update(_probe_upstream(missing_for_probe))
     else:
         run_fingerprints = _probe_upstream(collections)
+    record_phase("collections_and_probe", t_phase)
     repo = get_or_create_repo(gh, TARGET_REPO_NAME) if using_github and gh else None
     branch = (repo.default_branch or "main") if repo else GIT_TARGET_BRANCH
     if history_report is not None and branch == "history":
@@ -1667,7 +1703,7 @@ def publish_normattiva_snapshot(
         if dry_run
         else tempfile.TemporaryDirectory(prefix="italia-corpus-", dir=work_root)
     )
-    with workspace as temporary:
+    with _report_phase_timings(phase_timings, snapshot_started), workspace as temporary:
         root = Path(temporary)
         active_archives: set[str] = set()
         active_discovery: set[str] = set()
@@ -1676,6 +1712,7 @@ def publish_normattiva_snapshot(
         clone = root / "repo"
         if not dry_run:
             check_deadline("clone")
+            t_phase = time.perf_counter()
             git(
                 ["clone", "--depth=1", clone_url, str(clone)], str(root),
                 github_auth=using_github, auth_token=GIT_TARGET_TOKEN,
@@ -1683,6 +1720,7 @@ def publish_normattiva_snapshot(
             )
             git(["config", "user.email", str(GIT_AUTHOR_EMAIL)], str(clone))
             git(["config", "user.name", str(GIT_AUTHOR_NAME)], str(clone))
+            record_phase("git_clone", t_phase)
         source_dir = baseline or clone
         published = _load_published_documents(source_dir)
         previous = _load_previous_manifest(source_dir, published)
@@ -1749,6 +1787,7 @@ def publish_normattiva_snapshot(
                     ",".join(collection.get("formatiDisponibili") or []),
                 )
                 download: tuple[dict, bool] | None
+                t_download = time.perf_counter()
                 try:
                     if history_report is not None and run_fingerprints is not None:
                         from .history_sync import snapshot_archive
@@ -1783,6 +1822,8 @@ def publish_normattiva_snapshot(
                         total_collections=len(collections),
                         saved_checkpoints=saved_checkpoints,
                     ) from None
+                finally:
+                    record_phase("download_wait", t_download)
                 if download is None:
                     completed_collections += 1
                     continue
@@ -1799,6 +1840,7 @@ def publish_normattiva_snapshot(
                 archive_sha256 = _load_cache_inventory(cache_root)["archives"][archive_name]["sha256"]
                 discovery_cache = _discovery_cache_path(cache_root, collection, source_format)
                 if not smoke_test:
+                    t_dcache = time.perf_counter()
                     active_discovery.add(discovery_cache.name)
                     cached_discovery = _restore_discovery(discovery_cache)
                     if cached_discovery is not None:
@@ -1814,6 +1856,7 @@ def publish_normattiva_snapshot(
                                 ):
                                     active_recovery.add(candidate.xml_path.name)
                             completed_collections += 1
+                            record_phase("discovery_cache", t_dcache)
                             logger.info(
                                 "Collection %d/%d done name=%r discovery_cache_hit=true candidates=%d",
                                 number, len(collections), name, len(cached_discovery.candidates),
@@ -1821,6 +1864,7 @@ def publish_normattiva_snapshot(
                             continue
                         logger.warning("Discarding incoherent discovery cache %s", discovery_cache)
                         discovery_cache.unlink(missing_ok=True)
+                    record_phase("discovery_cache", t_dcache)
                 pending_truncations: list[tuple[ZipInfo, ConversionError]] = []
 
                 def reject(
@@ -1842,6 +1886,7 @@ def publish_normattiva_snapshot(
                         "error": error.message,
                     })
 
+                t_dzip = time.perf_counter()
                 with ZipFile(archive) as zf:
                     members = [
                         member for member in safe_zip_members(zf)
@@ -1940,7 +1985,9 @@ def publish_normattiva_snapshot(
                             processed * 100 / todo_count,
                         )
                         next_progress = processed + progress_step
+                record_phase("discovery_zip", t_dzip)
                 if pending_truncations:
+                    t_rec = time.perf_counter()
                     recovered_count = 0
                     recovery_step = max(1, (len(pending_truncations) + 19) // 20)
                     with requests.Session() as session, ZipFile(archive) as primary_archive:
@@ -2008,12 +2055,15 @@ def publish_normattiva_snapshot(
                         "Recovered %d/%d truncated payloads from direct AKN export for %r",
                         recovered_count, len(pending_truncations), name,
                     )
+                    record_phase("recovery_http", t_rec)
                 if not smoke_test:
+                    t_dcache = time.perf_counter()
                     _cache_discovery(discovery_cache, _DiscoveryCheckpoint(
                         collection_candidates, collection_report, archive_sha256, source_format,
                         member_meta=member_meta,
                     ))
                     saved_checkpoints += 1
+                    record_phase("discovery_cache", t_dcache)
                 completed_collections += 1
                 logger.info(
                     "Collection %d/%d done name=%r format=%s cache_hit=%s xml=%d elapsed=%.2fs",
@@ -2027,18 +2077,21 @@ def publish_normattiva_snapshot(
             )
 
         check_deadline("supplemental")
+        t_phase = time.perf_counter()
         supplemental = (
             []
             if smoke_test
             else fetch_missing_sources(article_counts, cache_root / "supplemental", set(candidates_by_urn))
         )
         retain(discover_candidates(supplemental, report))
+        record_phase("supplemental", t_phase)
         opendata_sources: list[tuple[str, str, Path]] = []
         if (
             not smoke_test
             and os.getenv("NORMATTIVA_OPENDATA_CATALOG", "").strip().lower() in {"1", "true", "yes", "on"}
         ):
             check_deadline("opendata")
+            t_phase = time.perf_counter()
             try:
                 opendata_sources = fetch_opendata_missing(
                     covered_v_pairs,
@@ -2055,6 +2108,8 @@ def publish_normattiva_snapshot(
                     saved_checkpoints=saved_checkpoints,
                 ) from None
             retain(discover_candidates(opendata_sources, report))
+            record_phase("opendata", t_phase)
+        t_phase = time.perf_counter()
         carried_index: dict[str, str] = {}
         fallbacks: list[dict] = []
         fallback_collections: list[str] = []
@@ -2103,7 +2158,9 @@ def publish_normattiva_snapshot(
                 rendered=False, previous=previous, published=published,
             )
             fallbacks.extend(path_fallbacks)
+        record_phase("select_and_fallback", t_phase)
         check_deadline("render")
+        t_phase = time.perf_counter()
         try:
             urn_index = render_candidates(
                 canonical,
@@ -2122,6 +2179,9 @@ def publish_normattiva_snapshot(
                 total_collections=len(collections),
                 saved_checkpoints=saved_checkpoints,
             ) from None
+        finally:
+            record_phase("render", t_phase)
+        t_phase = time.perf_counter()
         if history_report is not None:
             # Il testo pubblicato deve coincidere con la storia verificata: il membro
             # VIGENZA puo' restare indietro rispetto alla versione autorevole.
@@ -2144,6 +2204,8 @@ def publish_normattiva_snapshot(
         # prima la coerenza del report: un render error reale non deve essere sepolto dal gate di copertura.
         validate_report(report, previous, Path(__file__).parents[2] / "quality-exceptions.json")
         known_gaps = [] if smoke_test else validate_required_coverage(report, requirements, snapshot)
+        record_phase("reconcile_and_validate", t_phase)
+        t_phase = time.perf_counter()
         manifest = write_indexes(
             snapshot,
             canonical,
@@ -2157,7 +2219,9 @@ def publish_normattiva_snapshot(
             previous=previous,
             source_editions={c["nomeCollezione"]: str(c.get("dataCreazione") or "") for c in collections},
         )
+        record_phase("indexes_and_delta", t_phase)
         if series := os.getenv("GAZZETTA_SERIES", "").strip():
+            t_phase = time.perf_counter()
             from .dataset import write_json
             from .gazzetta import add_to_snapshot, collect
 
@@ -2166,7 +2230,9 @@ def publish_normattiva_snapshot(
                                 series=tuple(value.strip() for value in series.split(",")))
             manifest["gazzetta"] = add_to_snapshot(snapshot, gazzetta_dir, inventory, canonical)
             write_json(snapshot / "manifest.json", manifest)
+            record_phase("gazzetta", t_phase)
         elif previous and previous.get("gazzetta"):
+            t_phase = time.perf_counter()
             from .dataset import write_json
 
             source = baseline or clone
@@ -2179,14 +2245,19 @@ def publish_normattiva_snapshot(
                     raise QualityGateError(f"previous Gazzetta source missing: {name}")
             manifest["gazzetta"] = {**previous["gazzetta"], "refreshed": False}
             write_json(snapshot / "manifest.json", manifest)
+            record_phase("gazzetta", t_phase)
+        t_phase = time.perf_counter()
         write_delta(previous, manifest, snapshot)
+        record_phase("indexes_and_delta", t_phase)
         check_deadline("history_revisions")
+        t_phase = time.perf_counter()
         with requests.Session() as session:
             revisions = snapshot_revisions(
                 canonical, carried_index, source_dir, snapshot, previous, manifest,
                 lambda source, day: _fetch_direct_akn(session, source, day),
                 history_root=cache_root / "history" if history_report is not None else None,
             )
+        record_phase("history_revisions", t_phase)
         if dry_run and revisions:
             (root / "history.json").write_text(json.dumps([
                 {"date": r.stamp,
@@ -2196,6 +2267,7 @@ def publish_normattiva_snapshot(
 
         def release_artifacts() -> list[Path]:
             check_deadline("artifacts")
+            t_art = time.perf_counter()
             history_db = cache_root / "history" / "history.sqlite"
             try:
                 return build_artifacts(
@@ -2209,6 +2281,8 @@ def publish_normattiva_snapshot(
                     total_collections=len(collections),
                     saved_checkpoints=saved_checkpoints,
                 ) from None
+            finally:
+                record_phase("artifacts", t_art)
 
         if dry_run:
             release_artifacts()
@@ -2218,6 +2292,7 @@ def publish_normattiva_snapshot(
             logger.info("Dry-run output: %s", root)
             return root
         check_deadline("stage")
+        t_phase = time.perf_counter()
         legacy_dirs = sorted({collection_subdir_name(c["nomeCollezione"]) for c in collections})
         legacy_root = root / "legacy"
         if using_github:
@@ -2226,20 +2301,29 @@ def publish_normattiva_snapshot(
                     legacy_root.mkdir(exist_ok=True)
                     (clone / name).replace(legacy_root / name)
         staged = stage_snapshot(snapshot, clone, legacy_dirs, revisions)
+        record_phase("git_stage", t_phase)
         if staged:
             tag, previous_sha = staged
             if using_github:
                 assert repo is not None
                 artifacts = release_artifacts()
+                t_legacy = time.perf_counter()
                 if legacy_archive := build_legacy_archive(legacy_root, legacy_dirs, root / "artifacts"):
                     artifacts.append(legacy_archive)
+                    record_phase("artifacts", t_legacy)
                 check_deadline("release")
+                t_rel = time.perf_counter()
                 release = _stage_release(repo, tag, _release_assets(artifacts))
+                record_phase("release_upload", t_rel)
                 pushed = False
                 try:
+                    t_push = time.perf_counter()
                     push_snapshot(clone, branch, tag)
+                    record_phase("git_push", t_push)
                     pushed = True
+                    t_rel = time.perf_counter()
                     release.update_release(name=tag, message="Italia Corpus · Validated Normattiva snapshot", draft=False)
+                    record_phase("release_upload", t_rel)
                 except Exception:
                     try:
                         if pushed:
@@ -2248,12 +2332,15 @@ def publish_normattiva_snapshot(
                         release.delete_release()
                     raise
             else:
+                t_push = time.perf_counter()
                 push_snapshot(
                     clone, branch, tag, github_auth=False, auth_token=GIT_TARGET_TOKEN,
                     auth_username=GIT_TARGET_USERNAME,
                 )
+                record_phase("git_push", t_push)
         from .hf_publish import export_normattiva_identities
 
+        t_phase = time.perf_counter()
         artifacts_dir = root / "artifacts"
         reference_source = artifacts_dir if (artifacts_dir / "corpus.sqlite").is_file() else snapshot
         export_normattiva_identities(reference_source, cache_root.parent / "reference")
@@ -2264,7 +2351,10 @@ def publish_normattiva_snapshot(
             active_recovery,
         )
         store_upstream_fingerprints(cache_root, collections, run_fingerprints)
+        record_phase("cache_prune_and_refs", t_phase)
         logger.info("Published %s acts from %s XML files", report.converted, report.xml_received)
         if on_success is not None:
+            t_phase = time.perf_counter()
             on_success(snapshot)
+            record_phase("on_success", t_phase)
         return root
