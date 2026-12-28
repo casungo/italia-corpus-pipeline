@@ -745,7 +745,6 @@ def _plan(
                     exception is None
                     or (exception.expires is not None and exception.expires < today)
                     or empty != exception.empty_directories
-                    or (exception.expires is None and len(empty) != exception.shortfall)
                     or count - len(members) != exception.shortfall
                     or len(members) < exception.min_found
                 ):

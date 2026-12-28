@@ -640,7 +640,9 @@ def _confirm_latest(
         reviewed = CURRENT_EXCEPTIONS.get(
             (multi_source, current[4], next(iter(evidence.values())))
         )
-        if reviewed and reviewed["expires"] >= datetime.now(ROME).date().isoformat():
+        if reviewed and (
+            not reviewed.get("expires") or reviewed["expires"] >= datetime.now(ROME).date().isoformat()
+        ):
             if reviewed.get("selected") == "M":
                 return latest, {"selected": "M", "direct": evidence, "review": reviewed}
             return (day, code, event, current[1], current[2], current[3]), {
@@ -900,7 +902,7 @@ def _review_inventory(
     if (
         not base
         or exception is None
-        or exception.expires < today
+        or (exception.expires is not None and exception.expires < today)
         or "".join(sorted(inventories)) != exception.formats
         or differences != exception.differences
     ):
@@ -913,7 +915,7 @@ def _review_inventory(
             + (f" ({'; '.join(counts)}) without a matching unexpired review" if counts else "")
         )
 
-    return {
+    result: dict = {
         "formats": exception.formats,
         "differences": {
             kind: {
@@ -923,9 +925,11 @@ def _review_inventory(
             }
             for kind, delta in deltas.items()
         },
-        "expires": exception.expires.isoformat(),
         "reason": exception.reason,
     }
+    if exception.expires is not None:
+        result["expires"] = exception.expires.isoformat()
+    return result
 
 
 def _timeline(
@@ -1006,7 +1010,8 @@ def _timeline(
     review_expiries: list[str] = []
     if review:
         report["inventory_exception"] = review | {"excluded_v_only": sorted(current.keys() - acts)}
-        review_expiries.append(review["expires"])
+        if expiry := review.get("expires"):
+            review_expiries.append(expiry)
     for identity, group in groupby(dated, key=lambda row: row[1:4]):
         code = stems[identity]
         versions = [(v[0], code, *v[4:]) for v in group]
@@ -1094,8 +1099,8 @@ def _timeline(
                 db, sources, active, until, download, collection, identity, stems,
                 collection_name or collection,
             )
-            if review := resolution.get("review"):
-                review_expiries.append(review["expires"])
+            if (review := resolution.get("review")) and (expiry := review.get("expires")):
+                review_expiries.append(expiry)
         baseline = [v for v in active if v[0] <= START.isoformat()]
         previous = None
         for day, _, event, body, rowid, digest in active[max(0, len(baseline) - 1) :]:

@@ -2236,7 +2236,7 @@ def test_097g0273_december_2026_direct_export_review_is_pinned():
     direct_sha = "db7663b6a178bea91bcc8e1ae42d93ceb6a0ad12c0d10e9e1ff5d858fc13d39b"
     review = CURRENT_EXCEPTIONS[(m_sha, v_sha, direct_sha)]
     assert review["selected"] == "M"
-    assert review["expires"] >= "2027-03-13"
+    assert "expires" not in review
     assert "097G0273" in review["reason"]
 
 
@@ -2464,8 +2464,17 @@ def test_december_24_2026_direct_export_reviews_are_pinned():
             continue
         review = CURRENT_EXCEPTIONS[(m_sha, v_sha, direct_sha)]
         assert review["selected"] == "M"
-        assert review["expires"] >= "2027-03-13"
+        assert "expires" not in review
         assert code in review["reason"]
+
+
+def test_history_review_content_pins_have_no_calendar_expiry():
+    from italia_corpus import history_review as hr
+
+    for table in (hr.CATALOG_EXCEPTIONS, hr.INVENTORY_EXCEPTIONS, hr.REVIEWED_RENDITIONS, hr.OVERLAP_EXCEPTIONS):
+        assert all(entry.expires is None for entry in table.values())
+    for table in (hr.CURRENT_EXCEPTIONS, hr.REVIEWED_EXCEPTIONS):
+        assert all(not entry.get("expires") for entry in table.values())
 
 
 def test_history_sync_incremental_member_diff_and_compact_report(tmp_path, monkeypatch):

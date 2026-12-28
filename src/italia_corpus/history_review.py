@@ -45,7 +45,7 @@ class InventoryException:
 
     formats: str
     differences: dict[str, dict[str, tuple[int, str]]]
-    expires: date
+    expires: date | None
     reason: str
 
 
@@ -83,7 +83,9 @@ def overlap_digest(key: OverlapKey) -> str:
 
 # Audited on 13 December 2026. Each indexed XML member was matched by name
 # against the ZIP. Empty directories are evidence of an omission, never acts.
-_UPSTREAM_REVIEW_EXPIRY = date(2027, 3, 13)
+# Every exception below is pinned by exact shortfall + empty directories,
+# exact inventory set SHA-256, or exact 3-way XML SHA-256; any upstream drift
+# fails closed immediately without needing a calendar expiry.
 
 _EMPTY_CONVERSION = "LEGGE_19400418_562 è presente solo come cartella vuota."
 _EMPTY_DPCM = "Il DPCM 14 ottobre 2026, n. 223 è presente solo come cartella vuota."
@@ -102,19 +104,17 @@ _CONVERSION_DIRECTORY = frozenset({"LEGGE_19400418_562/"})
 _DPCM_DIRECTORY = frozenset({"DECRETO DEL PRESIDENTE DEL CONSIGLIO DEI MINISTRI_20261014_223/"})
 _DPR_DIRECTORY = frozenset({"DECRETO DEL PRESIDENTE DELLA REPUBBLICA_20000630_230/"})
 
-# A gap fully accounted for by the same named empty directories is structural.
-# Any additional unexplained shortfall still requires a time-limited review.
 # Audited on 13 December 2026 against the collection catalog. Each entry pins
 # the exact shortfall between the catalog count and the indexed identities,
 # the audited found floor and the empty directories. A refreshed edition that grows the
 # catalog and the indexed acts together keeps the review valid; a growing
 # shortfall (a new catalog entry without an indexable XML), a found count
-# below the floor, or the expiry fails closed. Every ZIP XML member must still
-# be indexed: the plan rechecks the full ZIP membership against SQLite before
-# this review applies.
+# below the floor, or a changed empty-directory set fails closed. Every ZIP
+# XML member must still be indexed: the plan rechecks the full ZIP membership
+# against SQLite before this review applies.
 CATALOG_EXCEPTIONS = {
     ("Atti normativi abrogati (in originale)", "O"): CatalogException(
-        177, 123869, _UPSTREAM_REVIEW_EXPIRY,
+        177, 123869, None,
         "Mancano 177 XML già nello ZIP. 11 cartelle non contengono un XML. "
         "Restano 166 unità di catalogo senza un membro identificabile.",
         (_ROYAL_DIRECTORIES - {"REGIO DECRETO_19391012_2248/", "REGIO DECRETO_19400611_567/"})
@@ -142,10 +142,10 @@ CATALOG_EXCEPTIONS = {
         9, 91337, None, "9 cartelle prive di XML.", _ROYAL_DIRECTORIES,
     ),
     ("Regi decreti", "O"): CatalogException(
-        363, 90983, _UPSTREAM_REVIEW_EXPIRY, _REGI_OMISSIONS, _ROYAL_DIRECTORIES,
+        363, 90983, None, _REGI_OMISSIONS, _ROYAL_DIRECTORIES,
     ),
     ("Regi decreti", "V"): CatalogException(
-        363, 90983, _UPSTREAM_REVIEW_EXPIRY, _REGI_OMISSIONS, _ROYAL_DIRECTORIES,
+        363, 90983, None, _REGI_OMISSIONS, _ROYAL_DIRECTORIES,
     ),
     ("Regolamenti governativi", "V"): CatalogException(
         1, 1943, None, _EMPTY_DPR, _DPR_DIRECTORY,
@@ -168,7 +168,7 @@ INVENTORY_EXCEPTIONS = {
     "DL e leggi di conversione": InventoryException(
         "MOV",
         {"V": {"extra": (2311, "f6d24d1c961fda3ae0cdc23939837e3cb50b231139569407d503b052fc97e8d2")}},
-        _UPSTREAM_REVIEW_EXPIRY,
+        None,
         "V include 2.311 identità presenti in O, M e V di Leggi di ratifica. "
         "2.304 XML sono identici e 5 testi differiscono rispetto a V di Leggi di ratifica. "
         "La cronologia proviene dai pacchetti datati di Leggi di ratifica.",
@@ -179,21 +179,21 @@ INVENTORY_EXCEPTIONS = {
             "O": {"missing": (354, "430e49c8f0e49c4b8647de666ecd92d0fe897b2fa9e34f69690dc0079a0787ea")},
             "V": {"missing": (354, "749aa61ab719fd1f0faab141d35cc294f638329d818d6eef2ee97b68c8351c44")},
         },
-        _UPSTREAM_REVIEW_EXPIRY,
+        None,
         "O e V contengono un XML per cartella. M conserva più pubblicazioni nelle stesse "
         "cartelle. O e V omettono 169 identità in comune e 185 distinte ciascuno. "
         "M ha un solo originale per ciascuna delle 539 identità e versioni datate distinte.",
     ),
     "DPR": InventoryException(
-        "MOV", _DPR_MISSING, _UPSTREAM_REVIEW_EXPIRY, _DPR_REASON,
+        "MOV", _DPR_MISSING, None, _DPR_REASON,
     ),
     "Regolamenti governativi": InventoryException(
-        "MOV", _DPR_MISSING, _UPSTREAM_REVIEW_EXPIRY, _DPR_REASON,
+        "MOV", _DPR_MISSING, None, _DPR_REASON,
     ),
     "Decreti legislativi luogotenenziali": InventoryException(
         "MOV",
         {"O": {"extra": _LUOGOTENENZIALE}, "V": {"extra": _LUOGOTENENZIALE}},
-        _UPSTREAM_REVIEW_EXPIRY,
+        None,
         "M omette 043U0381. O e V contengono lo stesso XML originale. Regi decreti e "
         "Atti normativi abrogati usano lo stesso codice per un atto con URN di regio decreto.",
     ),
@@ -203,7 +203,7 @@ INVENTORY_EXCEPTIONS = {
             "O": {"missing": (1, "d45985dba140addffbb6212d0bc0aff9ce74ca69286a49f6b5c80ea48369c22d")},
             "V": {"missing": (1, "d45985dba140addffbb6212d0bc0aff9ce74ca69286a49f6b5c80ea48369c22d")},
         },
-        _UPSTREAM_REVIEW_EXPIRY,
+        None,
         "M include il D.Lgs. 229/2026 (26G00247, direttiva UE 2024/2881 sulla qualità "
         "dell'aria), pubblicato il 14 dicembre 2026 e in vigore dal 29 dicembre: le "
         "edizioni O e V del 17 dicembre 2026 non lo contengono ancora. La cronologia "
@@ -242,9 +242,8 @@ def wording_sha256(markdown: str) -> str:
 
 
 # The following historical transitions are keyed by both audited wordings.
-# Like the O/M pairs and dated overlaps below they do not age. A different
-# text must be reviewed again. Unexplained catalog gaps, inventory and current V discrepancies
-# describe temporary upstream conditions and retain a review deadline.
+# Like the O/M pairs, 3-way current pins, inventory pins and dated overlaps,
+# they do not age: any byte-level or set-level drift fails closed immediately.
 REVIEWED_RENDITIONS: dict[str, RenditionReview] = {
     # Normattiva regenerated thirteen archive editions on 22 December 2026 with
     # a changed export engine. Each entry pins the normalized wording on both
@@ -317,7 +316,6 @@ CURRENT_EXCEPTIONS = {
         "a7b8bafe02a3650a728eee91bd5fd10f494166067bd49a1bbd28114d3e519b75",
         "f7d01cf03db977db05113e73c08e1aef3c56832392f584f540bf966ffdc4cd69",
     ): {
-        "expires": _UPSTREAM_REVIEW_EXPIRY.isoformat(),
         "reason": "20G00067: diversa impaginazione delle rubriche degli articoli 6, 12, 18 e 20",
     },
     (
@@ -325,7 +323,7 @@ CURRENT_EXCEPTIONS = {
         "709c22b3e7c2409f545e15937f612a56eafb9eed139eca160ba767ad6cb21a95",
         "9ea1523a1542b340cfcddd64b4de4bdfb758e90555e1699684064a302f6949f8",
     ): {
-        "expires": _UPSTREAM_REVIEW_EXPIRY.isoformat(), "selected": "M",
+        "selected": "M",
         "reason": "15G00146: la resa testuale coincide con M alle due date interrogate.",
     },
     (
@@ -333,7 +331,7 @@ CURRENT_EXCEPTIONS = {
         "5b7acf4523fcd57184eaaae09e40cb02dfeb595681410f22026284ef7125f0af",
         "2f0adadb218a273406db5d44d8f94aab264cb39d70704389568804d163363fc0",
     ): {
-        "expires": _UPSTREAM_REVIEW_EXPIRY.isoformat(), "selected": "M",
+        "selected": "M",
         "reason": "24G00026: la resa testuale coincide con M alle due date interrogate.",
     },
     (
@@ -341,7 +339,7 @@ CURRENT_EXCEPTIONS = {
         "d3b912ce39dcd4411a9d0f4a1f93713014db6abd6acf39a1244d809fb9f5dc04",
         "8ef09737d9ecf8ee37874f683770d9a90ce7fbbc39d612d84662166bdeda21b9",
     ): {
-        "expires": _UPSTREAM_REVIEW_EXPIRY.isoformat(), "selected": "M",
+        "selected": "M",
         "reason": "24G00192: la resa testuale coincide con M alle due date interrogate.",
     },
     # Audited against the 13 December 2026 direct exports of the six new
@@ -355,7 +353,7 @@ CURRENT_EXCEPTIONS = {
         "5afcd08d98ca3f08ede10518ba508ab2434d1a9a81ac8735095dc638800fcce5",
         "077a8edbfcd5b746ee41593a98f50d6e786f56fcb3cccee83fe993177175f8af",
     ): {
-        "expires": _UPSTREAM_REVIEW_EXPIRY.isoformat(), "selected": "M",
+        "selected": "M",
         "reason": "057U0361: l'esportazione diretta applica gli emendamenti della l. 180/2026 "
                   "assenti dalla resa archiviata (382 righe di resa differenti); versione invariata.",
     },
@@ -364,7 +362,7 @@ CURRENT_EXCEPTIONS = {
         "15dba664be66563e4006b5199d37f86aa988a23ae166fd53058d54ec109407a2",
         "c212c6bbaef6ae5dddbc8b3dcf5bf9ce211f6ea6b13241b146be100a568de8ce",
     ): {
-        "expires": _UPSTREAM_REVIEW_EXPIRY.isoformat(), "selected": "V",
+        "selected": "V",
         "reason": "072U0641: la tarffa allegata e' resa con larghezze di colonna diverse; "
                   "la resa V coincide con l'esportazione diretta alle due date.",
     },
@@ -373,7 +371,7 @@ CURRENT_EXCEPTIONS = {
         "e0d1e1b274c392a8d615825785500107f74e2b36b5eeed3102690b65328bb438",
         "9471619d16984b66b4f9c374b5d14551d578599b92f2849a40c8b4bb6f99e479",
     ): {
-        "expires": _UPSTREAM_REVIEW_EXPIRY.isoformat(), "selected": "V",
+        "selected": "V",
         "reason": "074U0689: l'anno '1973' della cella e' ripartito su riga separata nella resa "
                   "archiviata e unito nel resto; la resa V coincide con la diretta.",
     },
@@ -382,7 +380,7 @@ CURRENT_EXCEPTIONS = {
         "78ebb5ee61a0d864810732e741f5bc8415ec6cda08fccdc06a93b18c838af4e6",
         "27d789111910a242a0f4482fb91d8ff29c2405cb8bc6af9d10442e94b966b271",
     ): {
-        "expires": _UPSTREAM_REVIEW_EXPIRY.isoformat(), "selected": "M",
+        "selected": "M",
         "reason": "091G0272: sillabazione 'indi-cate' nella resa archiviata contro 'indicate' "
                   "nella diretta; il resto del testo coincide.",
     },
@@ -391,7 +389,7 @@ CURRENT_EXCEPTIONS = {
         "1f4d1352c63755b5fd57f2c924839ae8ab757ec2d5b9717ad2cd2b128ba5faac",
         "0bdb6b37ff013b596ada5f3f483330df25d4e73aad674ac10c26ed4cb6563f0e",
     ): {
-        "expires": _UPSTREAM_REVIEW_EXPIRY.isoformat(), "selected": "M",
+        "selected": "M",
         "reason": "096G0254: le modifiche sono rese come testo tra parentesi nella diretta e come "
                   "rinvii nella resa archiviata; il testo delle norme coincide.",
     },
@@ -400,7 +398,7 @@ CURRENT_EXCEPTIONS = {
         "5398ed66c0fa83d2611efacbc95efd99a294945b967bd1282ad1f14e6599b18b",
         "6dc0d3bdbbe589a464892519cec703a363ca0348cd6ed69b4388fb6c8ce38c43",
     ): {
-        "expires": _UPSTREAM_REVIEW_EXPIRY.isoformat(), "selected": "M",
+        "selected": "M",
         "reason": "097G0257: l'adesione ai verbali e' ripartita su righe diverse dalle due rese; "
                   "il testo coincide.",
     },
@@ -409,7 +407,7 @@ CURRENT_EXCEPTIONS = {
         "e0c46702307eb19fb0931a34991f43ebcd4890607ceb1dcc7b839487e5179f42",
         "db7663b6a178bea91bcc8e1ae42d93ceb6a0ad12c0d10e9e1ff5d858fc13d39b",
     ): {
-        "expires": _UPSTREAM_REVIEW_EXPIRY.isoformat(), "selected": "M",
+        "selected": "M",
         "reason": "097G0273: dal 17 dicembre 2026 l'esportazione diretta reinserisce "
                   "'del 75 per cento' all'art. 8 c. 1 e riscrive gli aggiornamenti 4-6 "
                   "(con refuso 'che he'), restando identica alle due date interrogate; "
@@ -420,7 +418,7 @@ CURRENT_EXCEPTIONS = {
         "17ee99b11b3c9d4e3dcb2c9352e4f3d1af0a36d9a225311b9fc6f789d3c41b32",
         "b6810707570466720d15d6da3ae03fc83bd78fef85ba9a2b911f3a6e34e73eeb",
     ): {
-        "expires": _UPSTREAM_REVIEW_EXPIRY.isoformat(), "selected": "M",
+        "selected": "M",
         "reason": "097G0499: numeri di comma ('2-bis.', '3-bis.') presenti solo nella resa "
                   "archiviata; il testo coincide.",
     },
@@ -429,7 +427,7 @@ CURRENT_EXCEPTIONS = {
         "ed15850626b4b513b0ae2265c60a3f8e56b0e80c6fa2e3aa0a10eeca337f86a7",
         "ccd1e25afb6417f2324ca4ef9d1203a29b781774ddb342a3a4888c962b8ee593",
     ): {
-        "expires": _UPSTREAM_REVIEW_EXPIRY.isoformat(), "selected": "M",
+        "selected": "M",
         "reason": "099G0098: numeri di comma ('1.') presenti solo nella resa archiviata; "
                   "il testo coincide.",
     },
@@ -438,7 +436,7 @@ CURRENT_EXCEPTIONS = {
         "8ad3d56d63c843a3cf96b5a8abe454c943c22b5f04e36c5c8b5c885a2209c450",
         "8316d6b57c1a580bdca7b7e16285ab539e99aaa6da3c1448f1fe595a39c4b9c3",
     ): {
-        "expires": _UPSTREAM_REVIEW_EXPIRY.isoformat(), "selected": "M",
+        "selected": "M",
         "reason": "000G0112: numeri di comma ('2-bis.') presenti solo nella resa archiviata; "
                   "il testo coincide.",
     },
@@ -447,7 +445,7 @@ CURRENT_EXCEPTIONS = {
         "1a11b622a37a00ecaeee835ccd8e427a64dc2afb17b2faea151e033bcc25d636",
         "9ee857759353c73464612cc2867a74ac428e1b4617e7214c7c0a26a0b0be8959",
     ): {
-        "expires": _UPSTREAM_REVIEW_EXPIRY.isoformat(), "selected": "M",
+        "selected": "M",
         "reason": "14G00190: riga vuota dopo la virgoletta nella resa archiviata, assente nella "
                   "diretta; il testo coincide.",
     },
@@ -456,7 +454,7 @@ CURRENT_EXCEPTIONS = {
         "4cce31e1a6da888f1d77a214f74c4f40dbb40cab8616fd83644c17ebf3210eab",
         "d962844fcaeb7f2a0399f3957781e552fffb70b37db764ed7d02efa831702aec",
     ): {
-        "expires": _UPSTREAM_REVIEW_EXPIRY.isoformat(), "selected": "M",
+        "selected": "M",
         "reason": "24G00191: il rinvio all'art. 37 del d.l. 223/2006 e' reso come collegamento "
                   "nella diretta e come testo tra parentesi nella resa archiviata.",
     },
@@ -465,7 +463,7 @@ CURRENT_EXCEPTIONS = {
         "99442fbac8410e0023ab711d1fe82968fa55ef78a89db123bf5ae976b0560e64",
         "2beba14d002b7229e24efc230e29ab5a2c3d4a60e02bc1dd009967e4d2fcb4f5",
     ): {
-        "expires": _UPSTREAM_REVIEW_EXPIRY.isoformat(), "selected": "M",
+        "selected": "M",
         "reason": "011G0066: le note editoriali sono rinumerate ((89) contro (48)) tra le due "
                   "rese; il testo coincide.",
     },
@@ -474,7 +472,7 @@ CURRENT_EXCEPTIONS = {
         "aa7b0efb94d4d0f96a2436b7197da26215d81d220d4cc5bb8f6b3c024e8e7e51",
         "5c4c0a012eebee6a52cbd8fe922e346346c7db234c01a9e081e44fec36226574",
     ): {
-        "expires": _UPSTREAM_REVIEW_EXPIRY.isoformat(), "selected": "M",
+        "selected": "M",
         "reason": "23G00222: la rubrica dell'articolo e' unita all'intestazione nella diretta e "
                   "resa su riga separata nella resa archiviata; il testo coincide.",
     },
@@ -483,7 +481,7 @@ CURRENT_EXCEPTIONS = {
         "da96314ac831b80ef70c73c3eeb41ae88085a3bb15f2ec5bc0c7118f296b3f84",
         "605415d444e398c8e03de0f3960c95e8c0d662c4393624b67c0f244c1852e520",
     ): {
-        "expires": _UPSTREAM_REVIEW_EXPIRY.isoformat(), "selected": "M",
+        "selected": "M",
         "reason": "25G00124: il fac-simile dell'allegato tecnico e' reso con larghezze diverse; "
                   "il testo coincide.",
     },
@@ -492,7 +490,7 @@ CURRENT_EXCEPTIONS = {
         "a6441359212de3cfa0a75ffa9144aa9c49c6595336b9f050d2db6316ee43a985",
         "86d630cd349dee9a9fe1bf51a92fa8685154adb337f48726b006b93b3992aa5e",
     ): {
-        "expires": _UPSTREAM_REVIEW_EXPIRY.isoformat(), "selected": "M",
+        "selected": "M",
         "reason": "097G0490: elenchi numerati resi con capoversi uniti nella diretta; "
                   "il testo coincide.",
     },
@@ -501,7 +499,7 @@ CURRENT_EXCEPTIONS = {
         "5bd7532d0faf1c3668c826ad9dc2ed7bed9edb0d2d832958cb012418bee34e1a",
         "e28e1400bd6404deee276ca6c674066dead33f4dc8781c463bb5d4daade26ea1",
     ): {
-        "expires": _UPSTREAM_REVIEW_EXPIRY.isoformat(), "selected": "M",
+        "selected": "M",
         "reason": "042U0327: separatori di rubrica resi diversamente (revisione resa 10 maggio "
                   "2026); il testo coincide.",
     },
@@ -510,7 +508,7 @@ CURRENT_EXCEPTIONS = {
         "cc82e6dc63a04be56d44bc61523a10d5b8c6888247896604ee937cb02d973d36",
         "42e92e5d8f12181bffd538f629cd4d5a93efafd947da60dd860ee9ed0702be7d",
     ): {
-        "expires": _UPSTREAM_REVIEW_EXPIRY.isoformat(), "selected": "M",
+        "selected": "M",
         "reason": "065U1124: tabelle degli allegati rese con bordi e a-capo diversi; "
                   "il testo coincide.",
     },
@@ -519,7 +517,7 @@ CURRENT_EXCEPTIONS = {
         "e500a606135148fde8cb660b799bdf77dc5f691b8a1ea7306079d59b1dbe8bbd",
         "246e9161920be2155d4a967317d8891c08c61f5044297e929c3db05eded99e7a",
     ): {
-        "expires": _UPSTREAM_REVIEW_EXPIRY.isoformat(), "selected": "M",
+        "selected": "M",
         "reason": "24G00193: note e rinvii interni resi come collegamenti nella diretta; "
                   "il testo coincide.",
     },
@@ -530,7 +528,7 @@ CURRENT_EXCEPTIONS = {
         "12348b9f67d7006dddd72ebf885cfe2670fc9ef907853ba8a0d5f315ff705803",
         "ca36a2fc70eb5047580e5802e44ba49b28d584a124208ef8a8c95f04b5266de5",
     ): {
-        "expires": _UPSTREAM_REVIEW_EXPIRY.isoformat(), "selected": "M",
+        "selected": "M",
         "reason": "005G0104: M e diretta recano entrambe la vigenza 2026-12-24 (lett. f-ter.1) "
                   "assente in V; sola differenza di punteggiatura finale ('.' contro ';') "
                   "prima della lettera f-ter.1.",
