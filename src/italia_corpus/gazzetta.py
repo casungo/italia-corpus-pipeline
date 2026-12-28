@@ -66,6 +66,10 @@ _ARTICLE_HEADING_RE = re.compile(
     r"^\s*Art(?:icolo|\.)\s+([0-9]+(?:-[A-Za-z0-9]+)?)\s*\.?\s*$",
     re.IGNORECASE,
 )
+_LOADING_PLACEHOLDER = re.compile(
+    r"<h2\b[^>]*>\s*Gazzetta\s+in\s+fase\s+di\s+caricamento\s*</h2>",
+    re.IGNORECASE,
+)
 
 
 def normalize_gazzetta_xml(content: bytes) -> bytes:
@@ -75,6 +79,10 @@ def normalize_gazzetta_xml(content: bytes) -> bytes:
 
 class DeadlineReached(RuntimeError):
     """Raised when an operation reaches the configured monotonic deadline."""
+
+
+class NonTextualPublication(ValueError):
+    """The official page exposes no extractable act text (graphical-only or loading stub)."""
 
 
 def act_url_identity(url: str) -> tuple[str, str] | None:
@@ -681,7 +689,8 @@ class Collector:
             if deadline_monotonic is not None
             else self.get(url)
         )
-        page = Page(raw.decode("utf-8"))
+        html_text = raw.decode("utf-8")
+        page = Page(html_text)
         metadata = page.metadata
         code = metadata.get("eli:id_local")
         publication = metadata.get("eli:date_publication")
@@ -697,6 +706,13 @@ class Collector:
             )
             if not (urlparse(url).path.startswith(f"/atto/{SERIES[series]}/caricaDettaglioAtto/")
                     and frames_agree and page.headings["h3"]):
+                if (
+                    not page.frames
+                    and not page.headings["h2"]
+                    and not page.headings["h3"]
+                    and _LOADING_PLACEHOLDER.search(html_text)
+                ):
+                    raise NonTextualPublication(f"official act page is a loading placeholder: {url}")
                 raise ValueError(f"missing verifiable Gazzetta identity: {url}")
             identity_source = "official URL and article frames"
         if not code or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]*", code) or not publication:

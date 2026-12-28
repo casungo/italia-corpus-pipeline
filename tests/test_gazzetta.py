@@ -395,3 +395,22 @@ def test_parse_gazzetta_header_normative_classification_and_frames_date_fallback
     assert source["date"] == "2025-02-14"
     assert source["number"] == "19"
     assert source["is_normative"] is True
+
+
+def test_loading_placeholder_raises_non_textual_while_other_empty_pages_fail(tmp_path, monkeypatch):
+    collector = Collector(tmp_path, cache_http=False, fast_full_act=False)
+    url = (
+        "/atto/serie_generale/caricaDettaglioAtto/originario"
+        "?atto.codiceRedazionale=039U2245&atto.dataPubblicazioneGazzetta=1940-06-15"
+    )
+    placeholder = (
+        '<div id="elenco_hp"><div class="colonna_ultima intestazione">Serie Generale</div>'
+        '<h2>Gazzetta in fase di caricamento</h2></div>'
+    ).encode("utf-8")
+    monkeypatch.setattr(collector, "get", lambda _url: placeholder)
+    with pytest.raises(gazzetta.NonTextualPublication, match="loading placeholder"):
+        collector.acquire_act(url, "sg")
+
+    monkeypatch.setattr(collector, "get", lambda _url: b"<html><body><div>Vuoto</div></body></html>")
+    with pytest.raises(ValueError, match="missing verifiable Gazzetta identity"):
+        collector.acquire_act(url, "sg")

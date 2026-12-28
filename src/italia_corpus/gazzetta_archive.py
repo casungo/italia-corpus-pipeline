@@ -35,6 +35,7 @@ from .gazzetta import (
     SERIES,
     Collector,
     DeadlineReached,
+    NonTextualPublication,
     Page,
     act_url_identity,
     official_url,
@@ -69,10 +70,6 @@ _act_url_identity = act_url_identity
 
 class MissingPublication(ValueError):
     """The official site reports that an individual publication or act is unavailable."""
-
-
-class NonTextualPublication(ValueError):
-    """The official fascicle is available in graphical form only."""
 
 
 class SearchForm(HTMLParser):
@@ -787,7 +784,12 @@ def _record_act_success(
 def _record_act_failure(
     db: sqlite3.Connection, url: str, series: str, source_id: str | None, exc: Exception,
 ) -> None:
-    status = "missing" if isinstance(exc, MissingPublication) else "failed"
+    if isinstance(exc, NonTextualPublication):
+        status = "non_textual"
+    elif isinstance(exc, MissingPublication):
+        status = "missing"
+    else:
+        status = "failed"
     db.execute(
         "INSERT OR REPLACE INTO acts(url,status,error,series,source_id) VALUES (?,?,?,?,?)",
         (url, status, str(exc), series, source_id),
@@ -978,7 +980,7 @@ def _parallel_act_fetches(
             for future in completed:
                 act_url = pending.pop(future)
                 record, error = future.result()
-                if error is not None and not isinstance(error, MissingPublication):
+                if error is not None and not isinstance(error, (MissingPublication, NonTextualPublication)):
                     abort = True
                 yield act_url, record, error
 
@@ -1035,6 +1037,8 @@ def acquire_issue(
                     _record_act_failure(db, act, series, source_id, error)
                     if isinstance(error, MissingPublication):
                         missing.append(str(error))
+                    elif isinstance(error, NonTextualPublication):
+                        logger.info("Skipping non-textual act in %s: %s", url, error)
                     elif first_failure is None:
                         first_failure = error
                 elif record is not None:
@@ -1057,6 +1061,8 @@ def acquire_issue(
                     break
                 except MissingPublication as exc:
                     missing.append(str(exc))
+                except NonTextualPublication as exc:
+                    logger.info("Skipping non-textual act in %s: %s", url, exc)
                 except Exception as exc:
                     raise ValueError(f"Act failed in {url}: {exc}") from exc
                 checkpoint.save()
@@ -1314,7 +1320,7 @@ def _acquire_issues_pipelined(
                             continue
                         if error is not None:
                             _record_act_failure(db, act_url, series, source_id, error)
-                            if not isinstance(error, MissingPublication):
+                            if not isinstance(error, (MissingPublication, NonTextualPublication)):
                                 abort_batch = True
                         elif record is not None:
                             _record_act_success(db, act_url, series, source_id, record)
@@ -1324,6 +1330,8 @@ def _acquire_issues_pipelined(
                             state["remaining"].discard(act_url)
                             if isinstance(error, MissingPublication):
                                 state["missing"].append(str(error))
+                            elif isinstance(error, NonTextualPublication):
+                                pass
                             elif error is not None and state["failed"] is None:
                                 state["failed"] = error
 
@@ -1668,7 +1676,7 @@ def archive(
                             except (MissingPublication, NonTextualPublication) as exc:
                                 if isinstance(exc, NonTextualPublication):
                                     status = "non_textual"
-                                    logger.info("Archive fascicle has graphical text only: %s", exc)
+                                    logger.info("Archive publication has no textual content: %s", exc)
                                 else:
                                     first_error = first_error or str(exc)
                                     status = "partial" if row["kind"] == "issue" else "missing"

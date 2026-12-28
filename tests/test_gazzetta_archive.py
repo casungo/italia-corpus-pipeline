@@ -540,6 +540,65 @@ def test_graphical_issues_do_not_block_older_windows_but_upstream_errors_do(tmp_
         assert counts == {"failed": 3}
 
 
+def test_loading_placeholder_normative_acts_mark_non_textual_and_do_not_block_older_years(
+    tmp_path, monkeypatch,
+):
+    source = setup_http_archive(monkeypatch, "text", "atto-serie_generale-originario", [1939, 1940])
+    source["mode"] = "acts"
+    stub_act = (
+        "/atto/serie_generale/caricaDettaglioAtto/originario"
+        "?atto.codiceRedazionale=039U2245&atto.dataPubblicazioneGazzetta=1940-06-15"
+    )
+    good_act = (
+        "/atto/serie_generale/caricaDettaglioAtto/originario"
+        "?atto.codiceRedazionale=039U0001&atto.dataPubblicazioneGazzetta=1939-01-10"
+    )
+    searched = []
+
+    def search(_collector, _source, year, **kwargs):
+        searched.append(year)
+        return {ga.BASE + (stub_act if year == 1940 else good_act): "act"}
+
+    def post(session, url, *, data=None, **kwargs):
+        return http_response(url, body=b"<html><body>non disponibile</body></html>")
+
+    def get(session, url, **kwargs):
+        if "039U2245" in url:
+            return http_response(
+                url,
+                body=b'<div id="elenco_hp"><h2>Gazzetta in fase di caricamento</h2></div>',
+            )
+        if "039U0001" in url:
+            return http_response(
+                url,
+                body=(
+                    b'<meta property="eli:id_local" content="039U0001">'
+                    b'<meta property="eli:date_publication" content="1939-01-10">'
+                    b'<iframe src="/caricaArticoloDefault"></iframe>'
+                ),
+            )
+        if url == ga.BASE + "/caricaArticoloDefault":
+            return http_response(url, body=b"<pre>Art. 1\nTesto del regio decreto.</pre>")
+        pytest.fail(f"unexpected GET {url}")
+
+    monkeypatch.setattr(ga, "normative_links", search)
+    monkeypatch.setattr(requests.Session, "post", post)
+    monkeypatch.setattr(requests.Session, "get", get)
+
+    result = ga.archive(tmp_path, since_year=1939, until_year=1940, source_filter=(source["id"],))
+    assert not result["bounded_or_interrupted"]
+    assert searched == [1940, 1939]
+    assert {row["status"]: row["count"] for row in result["publications"]} == {
+        "complete": 1, "non_textual": 1,
+    }
+    assert {row["status"]: row["count"] for row in result["acts"]} == {
+        "complete": 1, "non_textual": 1,
+    }
+    searched.clear()
+    ga.archive(tmp_path, since_year=1939, until_year=1940, source_filter=(source["id"],))
+    assert searched == []
+
+
 def test_database_migrates_and_backfills_indexed_act_columns(tmp_path):
     record = {"urn": "urn:gu:sg:2025-01-02;25A00001", "series": "sg", "articles": 4,
               "path": "act.xml", "resources": [{"url": "https://example.test"}]}
