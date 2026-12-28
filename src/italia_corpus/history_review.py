@@ -504,6 +504,17 @@ CURRENT_EXCEPTIONS = {
                   "2026); il testo coincide.",
     },
     (
+        "ba6ce93f73776dd31e2bf628ef995163d8c7bf7992f05cf885f2086d69bc87f6",
+        "5bd7532d0faf1c3668c826ad9dc2ed7bed9edb0d2d832958cb012418bee34e1a",
+        "ac10354b2c369dbc414329cad1dd9b89f301e46e96059c293a554e2a9b4e1dd6",
+    ): {
+        "selected": "M",
+        "reason": "042U0327: dal 28 dicembre 2026 l'esportazione diretta corregge due righe di "
+                  "intestazione ripetute ('Art. 116.' -> 'Art. 116-bis.', 'Art. 152.' -> 'Art. "
+                  "152-bis.') sotto '## Art. 116 bis' e '## Art. 152 bis'; il testo normativo "
+                  "coincide con M (revisione 10 maggio 2026).",
+    },
+    (
         "5e7d8e4fc5577c49639212fec87fd62cab5becffdd60aeb0cd51fad9a2b8293c",
         "cc82e6dc63a04be56d44bc61523a10d5b8c6888247896604ee937cb02d973d36",
         "42e92e5d8f12181bffd538f629cd4d5a93efafd947da60dd860ee9ed0702be7d",
