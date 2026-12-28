@@ -59,7 +59,7 @@ NORMATIVE_TEXT_SOURCES = (
 )
 
 NORMATIVE_SOURCE_SINCE_YEARS: dict[str, int] = {
-    "testuale-serie_generale": 2000,
+    "testuale-serie_generale": 1986,
     "testuale-corte_costituzionale": 1956,
     "testuale-regioni": 1988,
     "atto-serie_generale-originario": 1861,

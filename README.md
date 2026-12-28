@@ -16,20 +16,22 @@ le date e i testi della cronologia e conservare più fonti con la loro provenien
 
 - **Normattiva.** Il ramo `main` contiene uno snapshot con un file per atto,
   frontmatter v4, indici e manifest. Se una collezione perde copertura, il manifest
-  indica in `fallbacks` quali testi provengono dallo snapshot precedente. Errori di
+  indica in `fallbacks` quali testi provengono dallo snapshot precedente. Con
+  `NORMATTIVA_OPENDATA_CATALOG=1` il catalogo OpenData integra le leggi ordinarie e
+  i decreti-legge convertiti fuori dalle collezioni predefinite. Errori di
   conversione o regressioni complessive senza un’eccezione valida fermano la pubblicazione.
 - **Cronologia verificata.** Il ramo [history](https://github.com/casungo/italia-corpus/tree/history)
   parte dai testi documentati al 1° gennaio 1970 e arriva al 2026. Le date dei commit
   seguono la pubblicazione degli originali e la decorrenza delle versioni successive.
   La copertura dipende dalle versioni disponibili nelle fonti.
 - **Gazzetta Ufficiale.** L’archivio testuale raccoglie Serie Generale (`sg`) dal
-  2000, Corte costituzionale (`s1`) dal 1956, Regioni (`s3`) dal 1988 e gli atti
+  1986, Corte costituzionale (`s1`) dal 1956, Regioni (`s3`) dal 1988 e gli atti
   normativi numerati della Serie Generale (`atto-serie_generale-originario`) dal
-  1861. Il catalogo supporta anche la serie Unione europea (`s2`). La raccolta
-  riprende dal punto salvato in SQLite.
-- **EUR-Lex.** Da CELLAR arrivano regolamenti (`R`) e direttive (`L`) in italiano,
-  in versione consolidata o pubblicata nella Gazzetta ufficiale dell’Unione europea,
-  inclusi considerando e allegati.
+  1861 (la serie Unione europea `s2` su GU è solo grafica; la normativa UE è in
+  `eurlex`). La raccolta riprende dal punto salvato in SQLite.
+- **EUR-Lex.** Da CELLAR arrivano regolamenti (`R`), direttive (`L`), decisioni (`D`)
+  e trattati consolidati (`T`) in italiano, in versione consolidata o pubblicata nella
+  Gazzetta ufficiale dell’Unione europea, inclusi considerando e allegati.
 
 Su [Hugging Face](https://huggingface.co/datasets/casungo/italia-corpus) le configurazioni
 `normattiva`, `gazzetta` ed `eurlex` offrono documenti e passaggi in Parquet.

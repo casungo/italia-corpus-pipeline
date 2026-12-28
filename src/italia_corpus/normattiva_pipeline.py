@@ -15,6 +15,7 @@ from collections.abc import Callable, Iterator
 from concurrent.futures import Future, ProcessPoolExecutor, ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, replace
+from datetime import date
 from pathlib import Path, PurePosixPath
 from zipfile import BadZipFile, ZipFile, ZipInfo
 
@@ -41,7 +42,7 @@ from .snapshot import (
     QualityGateError, build_artifacts, build_legacy_archive, safe_zip_members, validate_report,
     validate_required_coverage, write_delta, write_indexes, sha256_file,
 )
-from .supplemental import fetch_missing_sources
+from .supplemental import OPENDATA_COLLECTION, fetch_missing_sources, fetch_opendata_missing
 
 HEADERS = {
     "User-Agent": (
@@ -954,6 +955,7 @@ def _detect_collection_fallbacks(
 ) -> tuple[list[str], dict[str, int]]:
     """Compare complete source memberships, before canonical deduplication."""
     per_collection = {name: len(urns) for name, urns in memberships.items()}
+    all_current_urns = set().union(*memberships.values()) if memberships else set()
     if published is None:
         published = _load_published_documents(source_dir)
     fallbacks = []
@@ -966,9 +968,18 @@ def _detect_collection_fallbacks(
             # Legacy lists included candidates that were never published.
             if published is not None:
                 published_urns.intersection_update(published)
-            regressed = bool(published_urns - memberships.get(collection, set()))
+            current_urns = (
+                all_current_urns
+                if collection == OPENDATA_COLLECTION
+                else memberships.get(collection, set())
+            )
+            regressed = bool(published_urns - current_urns)
         else:
-            regressed = per_collection.get(collection, 0) < prior
+            regressed = (
+                False
+                if collection == OPENDATA_COLLECTION and all_current_urns
+                else per_collection.get(collection, 0) < prior
+            )
         if prior > 0 and regressed:
             fallbacks.append(collection)
     return sorted(fallbacks), per_collection
@@ -1680,12 +1691,24 @@ def publish_normattiva_snapshot(
         candidates_by_urn: dict[str, Candidate] = {}
         memberships: dict[str, set[str]] = {}
         article_counts: dict[str, int] = {}
+        covered_v_pairs: set[tuple[str, str]] = set()
+        covered_all_pairs: set[tuple[str, str]] = set()
         rejected: list[dict[str, str]] = []
 
         def retain(candidates: list[Candidate]) -> None:
             for candidate in candidates:
                 urn = candidate.metadata.urn or ""
                 code = candidate.metadata.codice_redazionale or ""
+                pub_date = candidate.metadata.data_pubblicazione or ""
+                if not pub_date and candidate.member_name:
+                    match = _MEMBER_ID.match(PurePosixPath(candidate.member_name).name)
+                    if match:
+                        pub_date = match.group(1)
+                if code and pub_date:
+                    pair = (code, pub_date)
+                    covered_all_pairs.add(pair)
+                    if candidate.source_format == "V":
+                        covered_v_pairs.add(pair)
                 memberships.setdefault(candidate.collection, set()).add(urn)
                 article_counts[code] = max(article_counts.get(code, 0), candidate.source_articles)
                 previous_candidate = candidates_by_urn.get(urn)
@@ -2010,6 +2033,28 @@ def publish_normattiva_snapshot(
             else fetch_missing_sources(article_counts, cache_root / "supplemental", set(candidates_by_urn))
         )
         retain(discover_candidates(supplemental, report))
+        opendata_sources: list[tuple[str, str, Path]] = []
+        if (
+            not smoke_test
+            and os.getenv("NORMATTIVA_OPENDATA_CATALOG", "").strip().lower() in {"1", "true", "yes", "on"}
+        ):
+            check_deadline("opendata")
+            try:
+                opendata_sources = fetch_opendata_missing(
+                    covered_v_pairs,
+                    covered_all_pairs,
+                    cache_root / "opendata",
+                    date.today().isoformat(),
+                    deadline_monotonic=deadline_monotonic,
+                )
+            except SnapshotDeadlineReached as exc:
+                raise SnapshotDeadlineReached(
+                    exc.phase,
+                    completed_collections=completed_collections,
+                    total_collections=len(collections),
+                    saved_checkpoints=saved_checkpoints,
+                ) from None
+            retain(discover_candidates(opendata_sources, report))
         carried_index: dict[str, str] = {}
         fallbacks: list[dict] = []
         fallback_collections: list[str] = []
@@ -2104,7 +2149,7 @@ def publish_normattiva_snapshot(
             canonical,
             report,
             len(collections),
-            collections_downloaded + len(supplemental),
+            collections_downloaded + len(supplemental) + len(opendata_sources),
             known_gaps,
             memberships,
             fallbacks,

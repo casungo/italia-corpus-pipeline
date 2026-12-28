@@ -120,7 +120,7 @@ def test_default_normative_profile_applies_per_source_since_years_and_records_st
     sources = [
         {"id": "testuale-serie_generale", "kind": "text", "series": "sg", "mode": "issues",
          "url": ga.BASE + "/ricerca/testuale/serie_generale", "action": ga.BASE + "/do/sg",
-         "years": [1999, 2000, 2001]},
+         "years": [1985, 1986, 2001]},
         {"id": "testuale-corte_costituzionale", "kind": "text", "series": "s1", "mode": "issues",
          "url": ga.BASE + "/ricerca/testuale/corte_costituzionale", "action": ga.BASE + "/do/s1",
          "years": [1955, 1956, 2001]},
@@ -143,7 +143,7 @@ def test_default_normative_profile_applies_per_source_since_years_and_records_st
 
     result = ga.archive(tmp_path, until_year=2001, text_workers=1)
     expected_since = {
-        "testuale-serie_generale": 2000,
+        "testuale-serie_generale": 1986,
         "testuale-corte_costituzionale": 1956,
         "testuale-regioni": 1988,
         "atto-serie_generale-originario": 1861,
@@ -154,7 +154,7 @@ def test_default_normative_profile_applies_per_source_since_years_and_records_st
     status = json.loads((tmp_path / "archive-status.json").read_text())
     assert status["requested"]["source_since_years"] == expected_since
     assert sorted(discovered) == sorted([
-        ("testuale-serie_generale", 2000),
+        ("testuale-serie_generale", 1986),
         ("testuale-serie_generale", 2001),
         ("testuale-corte_costituzionale", 1956),
         ("testuale-corte_costituzionale", 2001),

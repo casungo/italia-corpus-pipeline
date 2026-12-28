@@ -3531,3 +3531,112 @@ def test_supplemental_coverage_uses_structural_minimums():
         # Keep the existing issue #3 checks for the two codes.
         if code not in {"030U1398", "042U0262"}:
             assert "required_anchors" not in row
+
+
+def test_write_indexes_by_year_does_not_truncate_ignoto(tmp_path: Path) -> None:
+    from italia_corpus.akn import AknFrontmatter
+
+    report = ConversionReport()
+    const_xml = tmp_path / "047U0001.xml"
+    const_xml.write_text("<akomaNtoso/>", encoding="utf-8")
+    def _fm(urn: str, code: str, data: str | None) -> AknFrontmatter:
+        return AknFrontmatter(
+            tipo="LEGGE", numero="1", data=data, titolo="Titolo", urn=urn,
+            codice_redazionale=code, stato_atto="vigente", versione_data=None,
+            entrata_in_vigore=None, abrogazione_data=None, fonte_versione="vigente",
+        )
+
+    cand_const = converter.Candidate(
+        const_xml, "Fonti supplementari Normattiva", "V",
+        _fm("urn:nir:stato:costituzione", "047U0001", None),
+        None, 139, "const.xml",
+    )
+    cand_null = converter.Candidate(
+        const_xml, "Fonti supplementari Normattiva", "V",
+        _fm("urn:nir:stato:legge:null", "000G0001", "null"),
+        None, 1, "null.xml",
+    )
+    cand_dated = converter.Candidate(
+        const_xml, "Leggi", "V",
+        _fm("urn:nir:stato:legge:2025-09-23;132", "25G00143", "2025-09-23"),
+        None, 28, "2025.xml",
+    )
+    manifest = write_indexes(tmp_path, [cand_const, cand_null, cand_dated], report, 1, 1)
+    assert manifest["by_year"] == {"2025": 1, "ignoto": 2}
+    assert "igno" not in manifest["by_year"]
+
+
+def test_publish_snapshot_wires_opendata_behind_env_flag(tmp_path: Path, monkeypatch) -> None:
+    calls: list[tuple[set, set]] = []
+
+    def fake_opendata(covered_v, covered_all, destination, coverage_date, **kwargs):
+        calls.append((set(covered_v), set(covered_all)))
+        return []
+
+    monkeypatch.setattr(pipeline, "fetch_predefined_collections", lambda: [])
+    monkeypatch.setattr(pipeline, "fetch_missing_sources", lambda *a, **kw: [])
+    monkeypatch.setattr(pipeline, "fetch_opendata_missing", fake_opendata)
+    def fake_render(canonical, snapshot, *a, **kw):
+        snapshot.mkdir(parents=True, exist_ok=True)
+        return {}
+
+    monkeypatch.setattr(pipeline, "render_candidates", fake_render)
+    monkeypatch.setattr(pipeline, "validate_report", lambda *a, **kw: None)
+    monkeypatch.setattr(pipeline, "validate_required_coverage", lambda *a, **kw: [])
+    monkeypatch.setattr(pipeline, "build_artifacts", lambda *a, **kw: [])
+    monkeypatch.setattr(pipeline, "PUBLISH_TARGET", "local")
+
+    monkeypatch.delenv("NORMATTIVA_OPENDATA_CATALOG", raising=False)
+    pipeline.publish_normattiva_snapshot(str(tmp_path / "off"), None, dry_run=True)
+    assert calls == []
+
+    monkeypatch.setenv("NORMATTIVA_OPENDATA_CATALOG", "1")
+    pipeline.publish_normattiva_snapshot(str(tmp_path / "on"), None, dry_run=True)
+    assert len(calls) == 1
+
+
+def test_opendata_collection_promotion_to_predefined_does_not_trigger_fallback_or_regression(
+    tmp_path: Path,
+) -> None:
+    from italia_corpus.supplemental import OPENDATA_COLLECTION
+
+    urn_promoted = "urn:nir:stato:legge:2025-09-23;132"
+    urn_remaining = "urn:nir:stato:legge:1970-05-20;300"
+    (tmp_path / "collections").mkdir()
+    slug = "-".join(OPENDATA_COLLECTION.casefold().split())
+    (tmp_path / "collections" / f"{slug}.json").write_text(
+        json.dumps({"name": OPENDATA_COLLECTION, "urns": [urn_promoted, urn_remaining]}),
+        encoding="utf-8",
+    )
+    published = {
+        urn_promoted: {"path": "atti/25G00143.md"},
+        urn_remaining: {"path": "atti/070U0300.md"},
+    }
+    previous = {
+        "counts": {"acts": 2, "articles": 40, "internal_links": 0, "external_links": 0},
+        "files": {"atti/25G00143.md": "a", "atti/070U0300.md": "b"},
+        "by_collection": {
+            OPENDATA_COLLECTION: {"xml_received": 2, "converted": 2, "articles": 40},
+        },
+    }
+    # urn_promoted moved from OPENDATA_COLLECTION into Testi Unici.
+    memberships = {
+        "Testi Unici": {urn_promoted},
+        OPENDATA_COLLECTION: {urn_remaining},
+    }
+    fallbacks, _ = pipeline._detect_collection_fallbacks(memberships, previous, tmp_path, published)
+    assert fallbacks == []
+
+    report = ConversionReport(converted=2, urns=2, editorial_codes=2, articles=40)
+    report.hashes = {"atti/25G00143.md": "a", "atti/070U0300.md": "b"}
+    report.collections = {
+        "Testi Unici": {"xml_received": 1, "converted": 1, "articles": 20},
+        OPENDATA_COLLECTION: {"xml_received": 1, "converted": 1, "articles": 20},
+    }
+    validate_report(report, previous)
+
+    # Actually losing urn_remaining still fails both fallback detection and global quality gate.
+    fallbacks_lost, _ = pipeline._detect_collection_fallbacks(
+        {"Testi Unici": {urn_promoted}, OPENDATA_COLLECTION: set()}, previous, tmp_path, published,
+    )
+    assert fallbacks_lost == [OPENDATA_COLLECTION]

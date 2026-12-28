@@ -18,14 +18,16 @@ from .config import logger
 from .converter import Candidate, ConversionReport, discover_candidate
 from .frontmatter import parse_frontmatter
 from .snapshot import QualityGateError
-from .supplemental import GAZZETTA_COLLECTION, NORMATTIVA_COLLECTION
+from .supplemental import GAZZETTA_COLLECTION, NORMATTIVA_COLLECTION, OPENDATA_COLLECTION
 
 ROME = ZoneInfo("Europe/Rome")
 
 # Acts imported by the supplemental channel are fail-closed at acquisition
 # (identity, wording source and article gates) and are deliberately outside
 # the dated verified history: the snapshot commit is their record.
-_SUPPLEMENTAL_COLLECTIONS = frozenset({NORMATTIVA_COLLECTION, GAZZETTA_COLLECTION})
+_SUPPLEMENTAL_COLLECTIONS = frozenset({
+    NORMATTIVA_COLLECTION, GAZZETTA_COLLECTION, OPENDATA_COLLECTION,
+})
 
 
 @dataclass(frozen=True)

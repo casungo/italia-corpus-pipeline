@@ -41,7 +41,14 @@ TYPE_LABELS = {
     "R": "REGOLAMENTO UE",
     "L": "DIRETTIVA UE",
     "D": "DECISIONE UE",
+    "T": "TRATTATO UE",
 }
+TREATY_YEAR = 2016
+TREATY_CELEXES = (
+    "12016M/TXT",
+    "12016E/TXT",
+    "12016P/TXT",
+)
 DEFAULT_WORKERS = 10
 DEFAULT_PACER_INTERVAL = 0.01
 MIN_YEAR = 1952
@@ -55,17 +62,33 @@ SPARQL_CHUNK_DIRECTIVE_YEARS = 25
 SPARQL_RECENT_CUTOFF_YEAR = 2005
 COMMIT_BATCH_SIZE = 100
 DISK_USAGE_CHECK_INTERVAL = 25
-PARSER_VERSION = 3
+PARSER_VERSION = 4
 
 ET.register_namespace("", AKN_NS)
 ET.register_namespace("eli", ELI_NS)
 
-_CELEX_RE = re.compile(r"^[0-9]{5}[A-Z][0-9A-Za-z()_-]+$")
+_CELEX_RE = re.compile(r"^[0-9]{5}[A-Z][0-9A-Za-z()/._-]+$")
 _LEGACY_ARTICLE_RE = re.compile(
     r"^(?:Articolo|Art\.)\s+(\d+(?:\s+[a-z]+)?|unico)\b(?:\s*[-–—:.]?\s*(.*))?$",
     re.IGNORECASE,
 )
 _ARTICLE_HEADING_RE = re.compile(r"Articolo\s+\S+", re.IGNORECASE)
+_PREAMBLE_START_RE = re.compile(r"considerando\s+quanto\s+segue", re.IGNORECASE)
+_PREAMBLE_END_RE = re.compile(
+    r"\b(?:ha(?:nno)?\s+adottato\s+(?:il|la|i|le)\s+present[ei]|ha(?:nno)?\s+deciso\s+quanto\s+segue)\b",
+    re.IGNORECASE,
+)
+_NUMBERED_RECITAL_RE = re.compile(r"^\(\d+\)(?:\s|$)")
+_RECITAL_PIPE_RE = re.compile(r"^(\(\d+\))\s*\|\s*")
+_RECITAL_WORD_RE = re.compile(r"[A-Za-zÀ-ÖØ-öø-ÿ]{3,}")
+_CLASSIC_RECITAL_RE = re.compile(r"^considerando\s+che\b", re.IGNORECASE)
+_CLX_ANNEX_RE = re.compile(r"^ALLEGAT[OI](?:\s+([A-Za-z0-9]+))?\b", re.IGNORECASE)
+_ANNEX_TOKEN_RE = re.compile(r"^(?:\d+[a-z]?|[IVXLCDM]+|[A-Z])$")
+_DOC_TI_ANNEX_RE = re.compile(
+    r"^(?:ALLEGAT[OI]|DICHIARAZION[EI]|TAVOL[AE])\b",
+    re.IGNORECASE,
+)
+_DOC_TI_BREAK_RE = re.compile(r"^PROTOCOLL[OI]\b", re.IGNORECASE)
 _ART_ID_RE = re.compile(r"^art_([0-9]+[a-z0-9_-]*)$", re.IGNORECASE)
 _RCT_ID_RE = re.compile(r"^rct_([0-9]+[a-z0-9_-]*)$", re.IGNORECASE)
 _ANX_ID_RE = re.compile(r"^anx(?:_([a-z0-9_-]+))?$", re.IGNORECASE)
@@ -86,9 +109,95 @@ class _DeadlineReached(Exception):
 
 def _safe_celex(celex: str) -> str:
     value = celex.strip()
-    if not _CELEX_RE.fullmatch(value):
+    if (
+        ".." in value
+        or value.startswith("/")
+        or value.endswith("/")
+        or not _CELEX_RE.fullmatch(value)
+    ):
         raise ValueError(f"invalid CELEX identifier: {celex!r}")
     return value
+
+
+def _today_iso() -> str:
+    return datetime.now(timezone.utc).date().isoformat()
+
+
+def _extract_clx_article_num(heading: str) -> str:
+    if match := _LEGACY_ARTICLE_RE.match(heading):
+        return _clean_text(match.group(1))
+    stripped = re.sub(r"^(?:Articolo|Art\.)\s*", "", heading, flags=re.IGNORECASE).strip()
+    return _clean_text(stripped) or "testo"
+
+
+def _extract_clx_annex_id(heading: str) -> str:
+    match = _CLX_ANNEX_RE.match(heading)
+    if match:
+        if match.group(1):
+            candidate = _clean_text(match.group(1))
+            if _ANNEX_TOKEN_RE.fullmatch(candidate):
+                return candidate
+        return "unico"
+    cleaned = _clean_text(re.sub(r"\s*\([^)]*\)\s*$", "", heading))
+    return cleaned or "unico"
+
+
+def _extract_legacy_recitals(lines: list[str]) -> list[str]:
+    """Extract numbered or 'considerando che' recitals from pre-2014 OJ preamble lines."""
+    preamble: list[str] = []
+    for line in lines:
+        if _LEGACY_ARTICLE_RE.match(line):
+            break
+        preamble.append(line)
+    if not preamble:
+        return []
+
+    def _flush_recital(parts: list[str], out: list[str]) -> None:
+        if not parts:
+            return
+        text = " ".join(parts).strip()
+        if _RECITAL_WORD_RE.search(text):
+            out.append(text)
+
+    start_idx: int | None = None
+    for idx, line in enumerate(preamble):
+        if _PREAMBLE_START_RE.search(line):
+            start_idx = idx + 1
+            break
+
+    if start_idx is not None:
+        recitals: list[str] = []
+        current: list[str] = []
+        for line in preamble[start_idx:]:
+            if _PREAMBLE_END_RE.search(line):
+                break
+            stripped = line.strip(" |").strip()
+            if not stripped:
+                continue
+            if _NUMBERED_RECITAL_RE.match(stripped):
+                _flush_recital(current, recitals)
+                cleaned = _RECITAL_PIPE_RE.sub(r"\1 ", stripped).strip()
+                current = [cleaned]
+            elif current:
+                current.append(stripped)
+        _flush_recital(current, recitals)
+        return recitals
+
+    recitals = []
+    current = []
+    for line in preamble:
+        if _PREAMBLE_END_RE.search(line):
+            break
+        stripped = line.strip(" |").strip()
+        if not stripped:
+            continue
+        if _CLASSIC_RECITAL_RE.match(stripped):
+            _flush_recital(current, recitals)
+            current = [stripped]
+        elif current:
+            current.append(stripped)
+    _flush_recital(current, recitals)
+    return recitals
 
 
 def _clean_text(value: str) -> str:
@@ -109,15 +218,41 @@ class _EliXhtmlParser(HTMLParser):
         self.articles: list[tuple[str, str]] = []
         self.recitals: list[str] = []
         self.annexes: list[tuple[str, str]] = []
+        self.clx_articles: list[tuple[str, str]] = []
+        self.clx_annexes: list[tuple[str, str]] = []
         self._in_ignored = 0
         self._block_kind: str = ""
         self._block_depth = 0
         self._block_id: str = ""
         self._block_parts: list[str] = []
+        self._clx_mode: str = ""
+        self._clx_id: str = ""
+        self._clx_parts: list[str] = []
+        self._in_clx_heading: str = ""
+        self._clx_heading_parts: list[str] = []
         self._body_parts: list[str] = []
         self._in_body = False
         self._collect_body = True
         self.feed(html)
+        self._flush_clx_block()
+
+    def _flush_clx_block(self) -> None:
+        if not self._clx_mode:
+            return
+        lines = [
+            cleaned
+            for line in "".join(self._clx_parts).splitlines()
+            if (cleaned := _clean_text(line))
+        ]
+        text = "\n".join(lines).strip()
+        if text:
+            if self._clx_mode == "art":
+                self.clx_articles.append((self._clx_id, text))
+            elif self._clx_mode == "anx":
+                self.clx_annexes.append((self._clx_id, text))
+        self._clx_mode = ""
+        self._clx_id = ""
+        self._clx_parts = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         if tag in _IGNORED_TAGS:
@@ -144,6 +279,7 @@ class _EliXhtmlParser(HTMLParser):
             stripped_id = element_id.strip()
             if "eli-subdivision" in classes:
                 if match := _ART_ID_RE.match(stripped_id):
+                    self._flush_clx_block()
                     self._block_kind = "art"
                     self._block_depth = 1
                     self._block_id = match.group(1)
@@ -156,11 +292,14 @@ class _EliXhtmlParser(HTMLParser):
                     self._block_parts = []
                     return
             if match := _ANX_ID_RE.match(stripped_id):
+                self._flush_clx_block()
                 self._block_kind = "anx"
                 self._block_depth = 1
                 self._block_id = match.group(1) or "unico"
                 self._block_parts = []
                 return
+            if self._clx_mode:
+                self._clx_parts.append("\n")
             if self._in_body and self._collect_body:
                 self._body_parts.append("\n")
             return
@@ -169,11 +308,44 @@ class _EliXhtmlParser(HTMLParser):
                 self._block_parts.append("\n")
             elif tag in _TABLE_CELL_TAGS:
                 self._block_parts.append(" | ")
-        elif self._in_body and self._collect_body:
-            if tag in _BODY_BLOCK_TAGS:
-                self._body_parts.append("\n")
-            elif tag in _TABLE_CELL_TAGS:
-                self._body_parts.append(" | ")
+        else:
+            if tag == "p":
+                cls = ""
+                for name, value in attrs:
+                    if name == "class" and value:
+                        cls = value
+                        break
+                classes = cls.split() if cls else []
+                if "title-article-norm" in classes or "ti-art" in classes:
+                    self._flush_clx_block()
+                    self._in_clx_heading = "art"
+                    self._clx_heading_parts = []
+                    if self._in_body and self._collect_body:
+                        self._body_parts.append("\n")
+                    return
+                if "title-annex-1" in classes:
+                    self._flush_clx_block()
+                    self._in_clx_heading = "anx"
+                    self._clx_heading_parts = []
+                    if self._in_body and self._collect_body:
+                        self._body_parts.append("\n")
+                    return
+                if "doc-ti" in classes and (self._clx_mode or self.clx_articles):
+                    self._in_clx_heading = "doc_ti"
+                    self._clx_heading_parts = []
+                    if self._in_body and self._collect_body:
+                        self._body_parts.append("\n")
+                    return
+            if self._clx_mode:
+                if tag in _ART_BLOCK_TAGS:
+                    self._clx_parts.append("\n")
+                elif tag in _TABLE_CELL_TAGS:
+                    self._clx_parts.append(" | ")
+            if self._in_body and self._collect_body:
+                if tag in _BODY_BLOCK_TAGS:
+                    self._body_parts.append("\n")
+                elif tag in _TABLE_CELL_TAGS:
+                    self._body_parts.append(" | ")
 
     def handle_endtag(self, tag: str) -> None:
         if tag in _IGNORED_TAGS and self._in_ignored:
@@ -182,7 +354,32 @@ class _EliXhtmlParser(HTMLParser):
         if self._in_ignored:
             return
         if tag == "body":
+            self._flush_clx_block()
             self._in_body = False
+            return
+        if self._in_clx_heading and tag == "p" and not self._block_depth:
+            heading_text = _clean_text("".join(self._clx_heading_parts))
+            kind = self._in_clx_heading
+            self._in_clx_heading = ""
+            self._clx_heading_parts = []
+            if kind == "art":
+                self._clx_mode = "art"
+                self._clx_id = _extract_clx_article_num(heading_text)
+                self._clx_parts = []
+            elif kind == "anx":
+                self._clx_mode = "anx"
+                self._clx_id = _extract_clx_annex_id(heading_text)
+                self._clx_parts = []
+            elif kind == "doc_ti":
+                if _DOC_TI_ANNEX_RE.match(heading_text):
+                    self._flush_clx_block()
+                    self._clx_mode = "anx"
+                    self._clx_id = _extract_clx_annex_id(heading_text)
+                    self._clx_parts = []
+                elif _DOC_TI_BREAK_RE.match(heading_text):
+                    self._flush_clx_block()
+                elif self._clx_mode and heading_text:
+                    self._clx_parts.append("\n" + heading_text)
             return
         if self._block_depth and tag == "div":
             self._block_depth -= 1
@@ -218,8 +415,13 @@ class _EliXhtmlParser(HTMLParser):
             return
         if self._block_depth:
             self._block_parts.append(data)
-        elif self._in_body and self._collect_body:
-            self._body_parts.append(data)
+        else:
+            if self._in_clx_heading:
+                self._clx_heading_parts.append(data)
+            elif self._clx_mode:
+                self._clx_parts.append(data)
+            if self._in_body and self._collect_body:
+                self._body_parts.append(data)
 
     def body_lines(self) -> list[str]:
         return [
@@ -242,9 +444,13 @@ def parse_eurlex_document(
     if parser.articles:
         return parser.articles, parser.recitals, parser.annexes
     lines = parser.body_lines()
+    recitals = parser.recitals or _extract_legacy_recitals(lines)
+    if parser.clx_articles:
+        return parser.clx_articles, recitals, parser.annexes or parser.clx_annexes
     if not lines:
-        if parser.annexes:
-            return parser.annexes, parser.recitals, []
+        annexes = parser.annexes or parser.clx_annexes
+        if annexes:
+            return annexes, recitals, []
         raise ValueError("EUR-Lex HTML contains no extractable text")
     articles: list[tuple[str, str]] = []
     current_num: str | None = None
@@ -262,8 +468,8 @@ def parse_eurlex_document(
     if current_num is not None and current_lines:
         articles.append((current_num, "\n".join(current_lines)))
     if articles:
-        return articles, parser.recitals, parser.annexes
-    return [("testo", "\n".join(lines))], parser.recitals, parser.annexes
+        return articles, recitals, parser.annexes or parser.clx_annexes
+    return [("testo", "\n".join(lines))], recitals, parser.annexes or parser.clx_annexes
 
 
 def parse_eurlex_html(html: str) -> list[tuple[str, str]]:
@@ -351,7 +557,42 @@ def _build_eurlex_akn(
     return root
 
 
-def _sparql_year_query(doc_type: str, year: int, limit: int, offset: int) -> str:
+def _sparql_treaties_query() -> str:
+    values = " ".join(f'"{celex}"^^xsd:string' for celex in TREATY_CELEXES)
+    return f"""
+PREFIX cdm: <http://publications.europa.eu/ontology/cdm#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+SELECT ?celex ?work
+       (SAMPLE(?date) AS ?doc_date)
+       (SAMPLE(?pub_date) AS ?pub_date)
+       (SAMPLE(?entry_date) AS ?entry_date)
+       (SAMPLE(?eli) AS ?eli)
+       (SAMPLE(?title) AS ?title)
+WHERE {{
+  VALUES ?celex {{ {values} }}
+  ?work cdm:resource_legal_id_celex ?celex .
+  ?expr cdm:expression_belongs_to_work ?work ;
+        cdm:expression_uses_language <http://publications.europa.eu/resource/authority/language/ITA> .
+  OPTIONAL {{ ?expr cdm:expression_title ?title . }}
+  OPTIONAL {{ ?work cdm:work_date_document ?date . }}
+  OPTIONAL {{ ?work cdm:work_date_creation_legacy ?pub_date . }}
+  OPTIONAL {{ ?work cdm:resource_legal_date_entry-into-force ?entry_date . }}
+  OPTIONAL {{ ?work cdm:resource_legal_eli ?eli . }}
+}}
+GROUP BY ?celex ?work
+ORDER BY ?celex
+"""
+
+
+def _sparql_year_query(
+    doc_type: str,
+    year: int,
+    limit: int,
+    offset: int,
+    *,
+    as_of: str | None = None,
+) -> str:
+    cutoff = as_of or _today_iso()
     return f"""
 PREFIX cdm: <http://publications.europa.eu/ontology/cdm#>
 PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
@@ -364,14 +605,15 @@ SELECT ?celex
        (SAMPLE(?title) AS ?title)
        (MAX(?cons_pair) AS ?latest_cons)
 WHERE {{
+  VALUES ?ltype {{ "{doc_type}" "{doc_type}"^^xsd:string }}
   ?work cdm:resource_legal_year "{year}"^^xsd:gYear ;
-        cdm:resource_legal_type "{doc_type}"^^xsd:string ;
+        cdm:resource_legal_type ?ltype ;
         cdm:resource_legal_in-force "true"^^xsd:boolean ;
         cdm:resource_legal_id_celex ?celex .
   FILTER(STRSTARTS(STR(?celex), "3"))
   ?expr cdm:expression_belongs_to_work ?work ;
-        cdm:expression_uses_language <http://publications.europa.eu/resource/authority/language/ITA> ;
-        cdm:expression_title ?title .
+        cdm:expression_uses_language <http://publications.europa.eu/resource/authority/language/ITA> .
+  OPTIONAL {{ ?expr cdm:expression_title ?title . }}
   OPTIONAL {{ ?work cdm:work_date_document ?date . }}
   OPTIONAL {{ ?work cdm:work_date_creation_legacy ?pub_date . }}
   OPTIONAL {{ ?work cdm:resource_legal_date_entry-into-force ?entry_date . }}
@@ -381,6 +623,7 @@ WHERE {{
     ?cons cdm:act_consolidated_based_on_resource_legal ?work ;
           cdm:resource_legal_id_celex ?cons_celex ;
           cdm:act_consolidated_date ?cons_date .
+    FILTER(?cons_date <= "{cutoff}"^^xsd:date)
     ?cons_expr cdm:expression_belongs_to_work ?cons ;
                cdm:expression_uses_language <http://publications.europa.eu/resource/authority/language/ITA> .
     BIND(CONCAT(STR(?cons_date), "|", STR(?cons_celex)) AS ?cons_pair)
@@ -399,6 +642,61 @@ def _sparql_year_range_query(
     end_year: int,
     limit: int,
     offset: int,
+    *,
+    as_of: str | None = None,
+) -> str:
+    cutoff = as_of or _today_iso()
+    return f"""
+PREFIX cdm: <http://publications.europa.eu/ontology/cdm#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+SELECT ?celex ?year
+       (SAMPLE(?date) AS ?doc_date)
+       (SAMPLE(?pub_date) AS ?pub_date)
+       (SAMPLE(?entry_date) AS ?entry_date)
+       (SAMPLE(?eli) AS ?eli)
+       (SAMPLE(?num) AS ?number)
+       (SAMPLE(?title) AS ?title)
+       (MAX(?cons_pair) AS ?latest_cons)
+WHERE {{
+  VALUES ?ltype {{ "{doc_type}" "{doc_type}"^^xsd:string }}
+  ?work cdm:resource_legal_year ?year ;
+        cdm:resource_legal_type ?ltype ;
+        cdm:resource_legal_in-force "true"^^xsd:boolean ;
+        cdm:resource_legal_id_celex ?celex .
+  FILTER(?year >= "{start_year}"^^xsd:gYear && ?year <= "{end_year}"^^xsd:gYear)
+  FILTER(STRSTARTS(STR(?celex), "3"))
+  ?expr cdm:expression_belongs_to_work ?work ;
+        cdm:expression_uses_language <http://publications.europa.eu/resource/authority/language/ITA> .
+  OPTIONAL {{ ?expr cdm:expression_title ?title . }}
+  OPTIONAL {{ ?work cdm:work_date_document ?date . }}
+  OPTIONAL {{ ?work cdm:work_date_creation_legacy ?pub_date . }}
+  OPTIONAL {{ ?work cdm:resource_legal_date_entry-into-force ?entry_date . }}
+  OPTIONAL {{ ?work cdm:resource_legal_eli ?eli . }}
+  OPTIONAL {{ ?work cdm:resource_legal_number_natural_celex ?num . }}
+  OPTIONAL {{
+    ?cons cdm:act_consolidated_based_on_resource_legal ?work ;
+          cdm:resource_legal_id_celex ?cons_celex ;
+          cdm:act_consolidated_date ?cons_date .
+    FILTER(?cons_date <= "{cutoff}"^^xsd:date)
+    ?cons_expr cdm:expression_belongs_to_work ?cons ;
+               cdm:expression_uses_language <http://publications.europa.eu/resource/authority/language/ITA> .
+    BIND(CONCAT(STR(?cons_date), "|", STR(?cons_celex)) AS ?cons_pair)
+  }}
+}}
+GROUP BY ?celex ?year
+ORDER BY ?year ?celex
+LIMIT {limit}
+OFFSET {offset}
+"""
+
+
+def _sparql_recent_unbound_inforce_query(
+    doc_type: str,
+    start_year: int,
+    end_year: int,
+    as_of: str,
+    limit: int,
+    offset: int,
 ) -> str:
     return f"""
 PREFIX cdm: <http://publications.europa.eu/ontology/cdm#>
@@ -412,15 +710,18 @@ SELECT ?celex ?year
        (SAMPLE(?title) AS ?title)
        (MAX(?cons_pair) AS ?latest_cons)
 WHERE {{
+  VALUES ?ltype {{ "{doc_type}" "{doc_type}"^^xsd:string }}
   ?work cdm:resource_legal_year ?year ;
-        cdm:resource_legal_type "{doc_type}"^^xsd:string ;
-        cdm:resource_legal_in-force "true"^^xsd:boolean ;
+        cdm:resource_legal_type ?ltype ;
         cdm:resource_legal_id_celex ?celex .
   FILTER(?year >= "{start_year}"^^xsd:gYear && ?year <= "{end_year}"^^xsd:gYear)
   FILTER(STRSTARTS(STR(?celex), "3"))
+  FILTER(!CONTAINS(STR(?celex), "R("))
+  FILTER NOT EXISTS {{ ?work cdm:resource_legal_in-force ?any_inf . }}
+  FILTER NOT EXISTS {{ ?work cdm:resource_legal_date_end-of-validity ?end . FILTER(?end < "{as_of}"^^xsd:date) }}
   ?expr cdm:expression_belongs_to_work ?work ;
-        cdm:expression_uses_language <http://publications.europa.eu/resource/authority/language/ITA> ;
-        cdm:expression_title ?title .
+        cdm:expression_uses_language <http://publications.europa.eu/resource/authority/language/ITA> .
+  OPTIONAL {{ ?expr cdm:expression_title ?title . }}
   OPTIONAL {{ ?work cdm:work_date_document ?date . }}
   OPTIONAL {{ ?work cdm:work_date_creation_legacy ?pub_date . }}
   OPTIONAL {{ ?work cdm:resource_legal_date_entry-into-force ?entry_date . }}
@@ -430,6 +731,7 @@ WHERE {{
     ?cons cdm:act_consolidated_based_on_resource_legal ?work ;
           cdm:resource_legal_id_celex ?cons_celex ;
           cdm:act_consolidated_date ?cons_date .
+    FILTER(?cons_date <= "{as_of}"^^xsd:date)
     ?cons_expr cdm:expression_belongs_to_work ?cons ;
                cdm:expression_uses_language <http://publications.europa.eu/resource/authority/language/ITA> .
     BIND(CONCAT(STR(?cons_date), "|", STR(?cons_celex)) AS ?cons_pair)
@@ -453,7 +755,7 @@ def _parse_sparql_binding(row: dict, doc_type: str, year: int) -> dict:
             cons_date = _iso_date(raw_date)
             cons_celex = raw_celex.strip()
     target_celex = cons_celex or celex
-    return {
+    entry = {
         "celex": celex,
         "doc_type": doc_type,
         "year": year,
@@ -468,6 +770,9 @@ def _parse_sparql_binding(row: dict, doc_type: str, year: int) -> dict:
         "target_celex": target_celex,
         "source_format": "V" if cons_celex else "O",
     }
+    if work_uri := (row.get("work") or {}).get("value"):
+        entry["work_uri"] = work_uri
+    return entry
 
 
 def _stale_year_chunks(
@@ -618,19 +923,50 @@ class EurlexClient:
             self.pacer.record_success()
         return bindings
 
-    def discover_year(self, doc_type: str, year: int) -> list[dict]:
+    def discover_year(
+        self,
+        doc_type: str,
+        year: int,
+        *,
+        as_of: str | None = None,
+    ) -> list[dict]:
         if doc_type not in TYPE_LABELS:
             raise ValueError(f"unsupported EUR-Lex document type: {doc_type!r}")
+        if doc_type == "T":
+            if year != TREATY_YEAR:
+                return []
+            bindings = self._sparql_bindings(_sparql_treaties_query())
+            return [_parse_sparql_binding(row, doc_type, year) for row in bindings]
+        cutoff = as_of or _today_iso()
+        current_year = int(cutoff[:4])
         entries: list[dict] = []
+        seen: set[str] = set()
         offset = 0
         while True:
-            query = _sparql_year_query(doc_type, year, SPARQL_PAGE_SIZE, offset)
+            query = _sparql_year_query(doc_type, year, SPARQL_PAGE_SIZE, offset, as_of=cutoff)
             bindings = self._sparql_bindings(query)
             for row in bindings:
-                entries.append(_parse_sparql_binding(row, doc_type, year))
+                entry = _parse_sparql_binding(row, doc_type, year)
+                seen.add(entry["celex"])
+                entries.append(entry)
             if len(bindings) < SPARQL_PAGE_SIZE:
                 break
             offset += SPARQL_PAGE_SIZE
+        if doc_type in ("R", "L", "D") and year >= current_year - 1:
+            offset = 0
+            while True:
+                query = _sparql_recent_unbound_inforce_query(
+                    doc_type, year, year, cutoff, SPARQL_PAGE_SIZE, offset,
+                )
+                bindings = self._sparql_bindings(query)
+                for row in bindings:
+                    entry = _parse_sparql_binding(row, doc_type, year)
+                    if entry["celex"] not in seen:
+                        seen.add(entry["celex"])
+                        entries.append(entry)
+                if len(bindings) < SPARQL_PAGE_SIZE:
+                    break
+                offset += SPARQL_PAGE_SIZE
         return entries
 
     def discover_year_range(
@@ -638,23 +974,35 @@ class EurlexClient:
         doc_type: str,
         start_year: int,
         end_year: int,
+        *,
+        as_of: str | None = None,
     ) -> dict[int, list[dict]]:
         if doc_type not in TYPE_LABELS:
             raise ValueError(f"unsupported EUR-Lex document type: {doc_type!r}")
         if end_year < start_year:
             raise ValueError("end_year must be >= start_year")
+        if doc_type == "T":
+            return {
+                year: self.discover_year(doc_type, year, as_of=as_of)
+                for year in range(end_year, start_year - 1, -1)
+            }
         if start_year == end_year or type(self).discover_year is not _DEFAULT_DISCOVER_YEAR:
             return {
                 year: self.discover_year(doc_type, year)
+                if as_of is None
+                else self.discover_year(doc_type, year, as_of=as_of)
                 for year in range(end_year, start_year - 1, -1)
             }
+        cutoff = as_of or _today_iso()
+        current_year = int(cutoff[:4])
         grouped: dict[int, list[dict]] = {
             year: [] for year in range(end_year, start_year - 1, -1)
         }
+        seen_by_year: dict[int, set[str]] = {year: set() for year in grouped}
         offset = 0
         while True:
             query = _sparql_year_range_query(
-                doc_type, start_year, end_year, SPARQL_PAGE_SIZE, offset,
+                doc_type, start_year, end_year, SPARQL_PAGE_SIZE, offset, as_of=cutoff,
             )
             bindings = self._sparql_bindings(query)
             for row in bindings:
@@ -662,10 +1010,32 @@ class EurlexClient:
                 if not raw_year[:4].isdigit() or int(raw_year[:4]) not in grouped:
                     raise ValueError(f"Unexpected EUR-Lex year in SPARQL result: {raw_year!r}")
                 row_year = int(raw_year[:4])
-                grouped[row_year].append(_parse_sparql_binding(row, doc_type, row_year))
+                entry = _parse_sparql_binding(row, doc_type, row_year)
+                seen_by_year[row_year].add(entry["celex"])
+                grouped[row_year].append(entry)
             if len(bindings) < SPARQL_PAGE_SIZE:
                 break
             offset += SPARQL_PAGE_SIZE
+        if doc_type in ("R", "L", "D") and end_year >= current_year - 1:
+            recent_start = max(start_year, current_year - 1)
+            offset = 0
+            while True:
+                query = _sparql_recent_unbound_inforce_query(
+                    doc_type, recent_start, end_year, cutoff, SPARQL_PAGE_SIZE, offset,
+                )
+                bindings = self._sparql_bindings(query)
+                for row in bindings:
+                    raw_year = (row.get("year") or {}).get("value", "")
+                    if not raw_year[:4].isdigit() or int(raw_year[:4]) not in grouped:
+                        raise ValueError(f"Unexpected EUR-Lex year in SPARQL result: {raw_year!r}")
+                    row_year = int(raw_year[:4])
+                    entry = _parse_sparql_binding(row, doc_type, row_year)
+                    if entry["celex"] not in seen_by_year[row_year]:
+                        seen_by_year[row_year].add(entry["celex"])
+                        grouped[row_year].append(entry)
+                if len(bindings) < SPARQL_PAGE_SIZE:
+                    break
+                offset += SPARQL_PAGE_SIZE
         return grouped
 
     def _discover_windows(
@@ -704,10 +1074,11 @@ class EurlexClient:
         self,
         celex: str,
         *,
+        work_uri: str | None = None,
         pacer: EurlexRequestPacer | None = None,
     ) -> bytes:
         safe = _safe_celex(celex)
-        url = f"{CELLAR_CELEX_BASE}/{quote(safe, safe='')}"
+        url = work_uri if work_uri else f"{CELLAR_CELEX_BASE}/{quote(safe, safe='')}"
         active_pacer = pacer if pacer is not None else self.pacer
         max_attempts = 3 if active_pacer is not None else 1
         for attempt in range(max_attempts):
@@ -749,6 +1120,21 @@ class EurlexClient:
             return response.content
         raise AssertionError("EUR-Lex fetch retries exhausted without a result")
 
+    def _call_fetch(
+        self,
+        celex: str,
+        *,
+        pacer: EurlexRequestPacer | None = None,
+        work_uri: str | None = None,
+    ) -> bytes:
+        if work_uri is not None and pacer is not None:
+            return self.fetch_xhtml(celex, work_uri=work_uri, pacer=pacer)
+        if work_uri is not None:
+            return self.fetch_xhtml(celex, work_uri=work_uri)
+        if pacer is not None:
+            return self.fetch_xhtml(celex, pacer=pacer)
+        return self.fetch_xhtml(celex)
+
     def acquire_act(
         self,
         entry: dict,
@@ -759,35 +1145,38 @@ class EurlexClient:
         target_celex = _safe_celex(entry["target_celex"])
         source_format = entry["source_format"]
         consolidated_date = entry.get("consolidated_date")
+        work_uri = entry.get("work_uri")
         try:
-            raw = (
-                self.fetch_xhtml(target_celex)
-                if pacer is None
-                else self.fetch_xhtml(target_celex, pacer=pacer)
-            )
+            raw = self._call_fetch(target_celex, pacer=pacer, work_uri=work_uri)
         except NonTextualEurlexAct:
             if target_celex == celex:
                 raise
             target_celex = celex
             source_format = "O"
             consolidated_date = None
-            raw = (
-                self.fetch_xhtml(celex)
-                if pacer is None
-                else self.fetch_xhtml(celex, pacer=pacer)
-            )
+            raw = self._call_fetch(celex, pacer=pacer, work_uri=work_uri)
         articles, recitals, annexes = parse_eurlex_document(raw.decode("utf-8", errors="replace"))
-        if source_format == "V" and not recitals and target_celex != celex:
+        is_stub = len(articles) == 1 and articles[0][0] == "testo" and not annexes
+        if source_format == "V" and target_celex != celex and (is_stub or not recitals):
             try:
-                base_raw = (
-                    self.fetch_xhtml(celex)
-                    if pacer is None
-                    else self.fetch_xhtml(celex, pacer=pacer)
-                )
-                _, base_recitals, _ = parse_eurlex_document(
+                base_raw = self._call_fetch(celex, pacer=pacer)
+                base_articles, base_recitals, base_annexes = parse_eurlex_document(
                     base_raw.decode("utf-8", errors="replace")
                 )
-                recitals = base_recitals
+                base_is_stub = (
+                    len(base_articles) == 1
+                    and base_articles[0][0] == "testo"
+                    and not base_annexes
+                )
+                if is_stub and not base_is_stub:
+                    target_celex = celex
+                    source_format = "O"
+                    consolidated_date = None
+                    articles = base_articles
+                    recitals = base_recitals
+                    annexes = base_annexes
+                elif not recitals and base_recitals:
+                    recitals = base_recitals
             except (NonTextualEurlexAct, requests.RequestException, ValueError):
                 pass
         urn = f"urn:eurlex:celex:{celex}"
@@ -807,7 +1196,8 @@ class EurlexClient:
         }
         root = _build_eurlex_akn(metadata, articles, recitals=recitals, annexes=annexes)
         xml_bytes = ET.tostring(root, encoding="utf-8", xml_declaration=True)
-        target = self.destination / "xml" / entry["doc_type"] / str(entry["year"]) / f"{celex}.xml"
+        filename = f"{celex.replace('/', '_')}.xml"
+        target = self.destination / "xml" / entry["doc_type"] / str(entry["year"]) / filename
         target.parent.mkdir(parents=True, exist_ok=True)
         temporary = target.with_name(f"{target.name}.{threading.get_ident()}.tmp")
         try:
@@ -1196,6 +1586,31 @@ def archive(
                                 (doc_type, year, datetime.now(timezone.utc).isoformat()),
                             )
                             db.commit()
+                            live_celexes = {entry["celex"] for entry in entries}
+                            existing_window_rows = db.execute(
+                                "SELECT celex FROM acts WHERE doc_type=? AND year=? "
+                                "AND status IN ('complete', 'non_textual')",
+                                (doc_type, year),
+                            ).fetchall()
+                            repealed = [
+                                (row["celex"],)
+                                for row in existing_window_rows
+                                if row["celex"] not in live_celexes
+                            ]
+                            if repealed:
+                                if not live_celexes and len(existing_window_rows) >= 20:
+                                    logger.warning(
+                                        "EUR-Lex discovery %s %s returned 0 acts vs %d archived; "
+                                        "skipping mass repeal marking",
+                                        doc_type, year, len(existing_window_rows),
+                                    )
+                                else:
+                                    db.executemany(
+                                        "UPDATE acts SET status='repealed', "
+                                        "error='no longer in force in CELLAR' WHERE celex=?",
+                                        repealed,
+                                    )
+                                    db.commit()
                             existing_map = _load_existing_acts(
                                 db, [entry["celex"] for entry in entries],
                             )

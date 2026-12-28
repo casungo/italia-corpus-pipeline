@@ -36,6 +36,7 @@ def _configure_git_target(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> No
     monkeypatch.delenv("CHECK_INTERVAL_SECONDS", raising=False)
     monkeypatch.delenv("HF_UPLOAD_TIMEOUT_SECONDS", raising=False)
     monkeypatch.delenv("NORMATTIVA_HISTORY", raising=False)
+    monkeypatch.delenv("NORMATTIVA_OPENDATA_CATALOG", raising=False)
     monkeypatch.delenv("NORMATTIVA_STOP_AT", raising=False)
     monkeypatch.setenv("RUN_AT", "")
     monkeypatch.setenv("RUN_DAYS", "")
@@ -1201,6 +1202,88 @@ def test_gazzetta_watermark_tracks_reference_and_parser(monkeypatch, tmp_path):
     assert parser != updated
     (tmp_path / "dataset.py").write_text("new chunking")
     assert watermark() != parser
+
+
+def test_eurlex_watermark_tracks_code_modules_and_treaties(monkeypatch, tmp_path):
+    from italia_corpus import eurlex_archive
+
+    with eurlex_archive._database(tmp_path) as db:
+        db.execute(
+            "INSERT INTO acts VALUES ('12016E/TXT','T',2016,'02016E/TXT-20160901',NULL,'complete',?,NULL)",
+            (json.dumps({"xml_sha256": "c" * 64}),),
+        )
+        db.commit()
+
+    monkeypatch.setattr(runner, "__file__", str(tmp_path / "runner.py"))
+    for name in ("eurlex_archive.py", "dataset.py", "hf_publish.py"):
+        (tmp_path / name).write_text(name)
+
+    initial = runner._archive_hf_watermark(tmp_path, "eurlex")
+    assert initial is not None
+    assert runner._archive_hf_watermark(tmp_path, "eurlex") == initial
+
+    (tmp_path / "dataset.py").write_text("temporal v3")
+    after_dataset = runner._archive_hf_watermark(tmp_path, "eurlex")
+    assert after_dataset is not None and after_dataset != initial
+
+    (tmp_path / "eurlex_archive.py").write_text("treaty support")
+    after_eurlex = runner._archive_hf_watermark(tmp_path, "eurlex")
+    assert after_eurlex is not None and after_eurlex != after_dataset
+
+    (tmp_path / "hf_publish.py").write_text("card update")
+    after_publish = runner._archive_hf_watermark(tmp_path, "eurlex")
+    assert after_publish is not None and after_publish != after_eurlex
+
+
+def test_opendata_catalog_fresh_controls_normattiva_short_circuit(monkeypatch, tmp_path):
+    from datetime import datetime, timedelta, timezone
+
+    _configure_git_target(monkeypatch, tmp_path)
+    cache = tmp_path / "cache"
+    status_file = cache / "opendata" / "status.json"
+
+    monkeypatch.delenv("NORMATTIVA_OPENDATA_CATALOG", raising=False)
+    assert runner._opendata_catalog_fresh(cache, 3600) is True
+
+    monkeypatch.setenv("NORMATTIVA_OPENDATA_CATALOG", "1")
+    assert runner._opendata_catalog_fresh(cache, 3600) is False
+
+    status_file.parent.mkdir(parents=True)
+    status_file.write_text(json.dumps({"complete": False, "checked_at": datetime.now(timezone.utc).isoformat()}))
+    assert runner._opendata_catalog_fresh(cache, 3600) is False
+
+    stale = (datetime.now(timezone.utc) - timedelta(seconds=7200)).isoformat()
+    status_file.write_text(json.dumps({"complete": True, "checked_at": stale}))
+    assert runner._opendata_catalog_fresh(cache, 3600) is False
+
+    status_file.write_text(json.dumps({"complete": True, "checked_at": "not-a-timestamp"}))
+    assert runner._opendata_catalog_fresh(cache, 3600) is False
+
+    fresh = datetime.now(timezone.utc).isoformat()
+    status_file.write_text(json.dumps({"complete": True, "checked_at": fresh}))
+    assert runner._opendata_catalog_fresh(cache, 3600) is True
+
+    # Loop does NOT short-circuit when NORMATTIVA_OPENDATA_CATALOG=1 and status is stale.
+    monkeypatch.setenv("CHECK_INTERVAL_SECONDS", "3600")
+    state = tmp_path / "state" / "last-full-run"
+    state.parent.mkdir(parents=True)
+    state.write_text(f"{int(time.time()) - 60}\n", encoding="ascii")
+    status_file.write_text(json.dumps({"complete": True, "checked_at": stale}))
+    monkeypatch.setattr(runner, "upstream_collections_are_cached", lambda _cache: True)
+    calls: list[str] = []
+    monkeypatch.setattr(runner, "run_normattiva_snapshot", lambda root, _cache: calls.append(root))
+    _interrupt_on_sleep(monkeypatch)
+    with pytest.raises(KeyboardInterrupt):
+        runner.run_normattiva_loop(str(tmp_path / "work"), cache)
+    assert calls == [str(tmp_path / "work")]
+
+    # Loop DOES short-circuit once status.json is complete and fresh.
+    status_file.write_text(json.dumps({"complete": True, "checked_at": fresh}))
+    calls.clear()
+    _interrupt_on_sleep(monkeypatch)
+    with pytest.raises(KeyboardInterrupt):
+        runner.run_normattiva_loop(str(tmp_path / "work"), cache)
+    assert calls == []
 
 
 def test_gazzetta_source_since_years_env_and_cli_parsing(

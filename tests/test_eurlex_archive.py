@@ -947,3 +947,271 @@ def test_archive_reacquires_complete_acts_when_parser_version_is_older(
     steady = el.archive(tmp_path, since_year=year, until_year=year, doc_types=("R",))
     assert steady["downloaded_this_run"] == 0
     assert len(fetches) == 2
+
+
+def test_clx_consolidated_html_uses_title_article_norm_and_title_annex_1_without_fake_table_articles():
+    clx_html = """<html><body>
+    <p>considerando quanto segue:</p>
+    <p>(1) Primo considerando consolidato</p>
+    <p>che continua sulla riga seguente.</p>
+    <p>(2) Secondo considerando consolidato.</p>
+    <p>HA ADOTTATO IL PRESENTE REGOLAMENTO:</p>
+    <p class="title-article-norm">Articolo 1</p>
+    <p class="sti-art">Oggetto</p>
+    <p class="norm">1. Il presente regolamento si applica in materia civile.</p>
+    <p class="title-article-norm">Articolo 2</p>
+    <p class="norm">1. Ai fini del presente regolamento si intende per decisione.</p>
+    <p class="title-annex-1">ALLEGATO I</p>
+    <p class="title-annex-2">Tavola di concordanza</p>
+    <table><tr><td>Articolo 75</td><td>Articolo 81</td></tr></table>
+    <p class="title-annex-1">ALLEGATO II</p>
+    <p class="norm">Attestato relativo alla decisione.</p>
+    </body></html>"""
+    articles, recitals, annexes = el.parse_eurlex_document(clx_html)
+    assert [num for num, _ in articles] == ["1", "2"]
+    assert "in materia civile" in articles[0][1]
+    assert "decisione" in articles[1][1]
+    assert recitals == [
+        "(1) Primo considerando consolidato che continua sulla riga seguente.",
+        "(2) Secondo considerando consolidato.",
+    ]
+    assert [anx_id for anx_id, _ in annexes] == ["I", "II"]
+    assert "Articolo 75" in annexes[0][1]
+    assert "Attestato relativo alla decisione." in annexes[1][1]
+
+
+def test_pre2014_legacy_recitals_extract_numbered_and_considerando_che():
+    numbered_html = """<html><body><div id="TexteOnly">
+    <p>Visto il trattato,</p>
+    <p>considerando quanto segue:</p>
+    <p>(1) Il mercato interno comporta uno spazio senza frontiere.</p>
+    <p>Prosegue la frase del primo considerando.</p>
+    <p>(2) La direttiva garantisce la certezza del diritto.</p>
+    <p>HANNO ADOTTATO LA PRESENTE DIRETTIVA:</p>
+    <p>Articolo 1</p>
+    <p>Scopo della direttiva.</p>
+    </div></body></html>"""
+    articles, recitals, _ = el.parse_eurlex_document(numbered_html)
+    assert [num for num, _ in articles] == ["1"]
+    assert recitals == [
+        "(1) Il mercato interno comporta uno spazio senza frontiere. Prosegue la frase del primo considerando.",
+        "(2) La direttiva garantisce la certezza del diritto.",
+    ]
+
+    classic_html = """<html><body><div id="TexteOnly">
+    <p>Considerando che occorre armonizzare le norme nazionali</p>
+    <p>per evitare distorsioni;</p>
+    <p>considerando che la cooperazione è necessaria;</p>
+    <p>HA ADOTTATO LA PRESENTE DIRETTIVA:</p>
+    <p>Articolo 1</p>
+    <p>Disposizioni generali.</p>
+    </div></body></html>"""
+    articles2, recitals2, _ = el.parse_eurlex_document(classic_html)
+    assert [num for num, _ in articles2] == ["1"]
+    assert recitals2 == [
+        "Considerando che occorre armonizzare le norme nazionali per evitare distorsioni;",
+        "considerando che la cooperazione è necessaria;",
+    ]
+
+
+def test_acquire_act_falls_back_from_consolidated_repeal_stub_to_base_oj(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    client = el.EurlexClient(tmp_path)
+    requested: list[str] = []
+
+    def fake_fetch(celex: str) -> bytes:
+        requested.append(celex)
+        if celex == "02013R1306-20230101":
+            return b"<html><body><p>Atto abrogato dal regolamento (UE) 2021/2116.</p></body></html>"
+        if celex == "32013R1306":
+            return LEGACY_HTML.encode("utf-8")
+        raise el.NonTextualEurlexAct("missing")
+
+    monkeypatch.setattr(client, "fetch_xhtml", fake_fetch)
+    entry = {
+        "celex": "32013R1306", "doc_type": "R", "year": 2013,
+        "doc_date": "2013-12-17", "publication_date": "2013-12-20",
+        "entry_into_force": "2013-12-20", "eli": None, "number": "1306",
+        "title": "Regolamento (UE) n. 1306/2013",
+        "consolidated_celex": "02013R1306-20230101", "consolidated_date": "2023-01-01",
+        "target_celex": "02013R1306-20230101", "source_format": "V",
+    }
+    rec = client.acquire_act(entry)
+    assert requested == ["02013R1306-20230101", "32013R1306"]
+    assert rec["source_format"] == "O"
+    assert rec["target_celex"] == "32013R1306"
+    assert rec["consolidated_date"] is None
+    assert rec["articles"] == 2
+    assert rec["parser_version"] == el.PARSER_VERSION == 4
+
+
+def test_sparql_queries_filter_future_consolidations_accept_plain_ltype_and_merge_recent_unbound(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    q_year = el._sparql_year_query("R", 2026, 5000, 0, as_of="2026-12-28")
+    assert 'VALUES ?ltype { "R" "R"^^xsd:string }' in q_year
+    assert "OPTIONAL { ?expr cdm:expression_title ?title . }" in q_year
+    assert 'FILTER(?cons_date <= "2026-12-28"^^xsd:date)' in q_year
+
+    q_range = el._sparql_year_range_query("L", 2020, 2026, 5000, 0, as_of="2026-12-28")
+    assert 'VALUES ?ltype { "L" "L"^^xsd:string }' in q_range
+    assert "OPTIONAL { ?expr cdm:expression_title ?title . }" in q_range
+    assert 'FILTER(?cons_date <= "2026-12-28"^^xsd:date)' in q_range
+
+    client = el.EurlexClient(tmp_path)
+    seen_queries: list[str] = []
+
+    def fake_bindings(query: str) -> list[dict]:
+        seen_queries.append(query)
+        if "FILTER NOT EXISTS { ?work cdm:resource_legal_in-force" in query:
+            return [
+                {"celex": {"value": "32026R0001"}, "year": {"value": "2026"}},
+                {"celex": {"value": "32026R0002"}, "year": {"value": "2026"}},
+            ]
+        return [{"celex": {"value": "32026R0001"}, "year": {"value": "2026"}}]
+
+    monkeypatch.setattr(client, "_sparql_bindings", fake_bindings)
+    entries = client.discover_year("R", 2026, as_of="2026-12-28")
+    assert len(seen_queries) == 2
+    assert [e["celex"] for e in entries] == ["32026R0001", "32026R0002"]
+    assert entries[1]["title"] == "32026R0002"
+
+    seen_queries.clear()
+    grouped = client.discover_year_range("R", 2024, 2026, as_of="2026-12-28")
+    assert len(seen_queries) == 2
+    assert 'FILTER(?year >= "2025"^^xsd:gYear && ?year <= "2026"^^xsd:gYear)' in seen_queries[1]
+    assert [e["celex"] for e in grouped[2026]] == ["32026R0001", "32026R0002"]
+
+
+def test_treaties_type_discovery_work_uri_fetch_and_filename_sanitization(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    assert el.TYPE_LABELS["T"] == "TRATTATO UE"
+    assert el.DEFAULT_TYPES == ("R", "L")
+    assert el._safe_celex("12016M/TXT") == "12016M/TXT"
+    for bad in ("12016M/../TXT", "/12016M/TXT", "12016M/TXT/"):
+        with pytest.raises(ValueError):
+            el._safe_celex(bad)
+
+    client = el.EurlexClient(tmp_path)
+    sparql_queries: list[str] = []
+
+    def fake_bindings(query: str) -> list[dict]:
+        sparql_queries.append(query)
+        return [
+            {
+                "celex": {"value": "12016M/TXT"},
+                "work": {"value": "http://publications.europa.eu/resource/cellar/tue-work"},
+                "title": {"value": "Versione consolidata del trattato sull'Unione europea"},
+                "doc_date": {"value": "2016-06-07"},
+            },
+        ]
+
+    monkeypatch.setattr(client, "_sparql_bindings", fake_bindings)
+    assert client.discover_year("T", 2015) == []
+    assert client.discover_year_range("T", 2014, 2015) == {2015: [], 2014: []}
+    assert sparql_queries == []
+
+    found = client.discover_year("T", 2016)
+    assert len(sparql_queries) == 1
+    assert '"12016M/TXT"^^xsd:string' in sparql_queries[0]
+    assert '"12016E/TXT"^^xsd:string' in sparql_queries[0]
+    assert '"12016P/TXT"^^xsd:string' in sparql_queries[0]
+    assert found[0]["work_uri"] == "http://publications.europa.eu/resource/cellar/tue-work"
+
+    fetched_urls: list[str] = []
+
+    def fake_get(url, headers=None, timeout=None):
+        fetched_urls.append(url)
+        return _http_response(
+            url, 200, ELI_XHTML.encode("utf-8"), headers={"Content-Type": "application/xhtml+xml"},
+        )
+
+    monkeypatch.setattr(client.session, "get", fake_get)
+    rec = client.acquire_act(found[0])
+    assert fetched_urls == ["http://publications.europa.eu/resource/cellar/tue-work"]
+    assert rec["path"] == "xml/T/2016/12016M_TXT.xml"
+    assert (tmp_path / rec["path"]).is_file()
+
+
+def test_archive_marks_acts_missing_from_clean_discovery_as_repealed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    year = datetime.now(timezone.utc).year
+    entry_keep = _make_entry("R", year, 1)
+    entry_gone = _make_entry("R", year, 2)
+    entry_nt = _make_entry("R", year, 3)
+    discovered = [entry_keep, entry_gone, entry_nt]
+
+    monkeypatch.setattr(el.EurlexClient, "discover_year", lambda self, dt, y: list(discovered))
+
+    def fake_fetch(self, celex: str) -> bytes:
+        if celex == entry_nt["celex"]:
+            raise el.NonTextualEurlexAct("pdf only")
+        return ELI_XHTML.encode("utf-8")
+
+    monkeypatch.setattr(el.EurlexClient, "fetch_xhtml", fake_fetch)
+    monkeypatch.setattr(el.shutil, "disk_usage", lambda _: SimpleNamespace(free=50 * 1024 ** 3))
+
+    first = el.archive(tmp_path, since_year=year, until_year=year, doc_types=("R",))
+    assert first["downloaded_this_run"] == 2
+
+    discovered[:] = [entry_keep]
+    second = el.archive(tmp_path, since_year=year, until_year=year, doc_types=("R",))
+    assert second["downloaded_this_run"] == 0
+    with sqlite3.connect(tmp_path / "archive.sqlite") as db:
+        rows = dict(db.execute("SELECT celex, status FROM acts").fetchall())
+        errors = dict(db.execute("SELECT celex, error FROM acts").fetchall())
+    assert rows == {
+        entry_keep["celex"]: "complete",
+        entry_gone["celex"]: "repealed",
+        entry_nt["celex"]: "repealed",
+    }
+    assert errors[entry_gone["celex"]] == "no longer in force in CELLAR"
+    assert errors[entry_nt["celex"]] == "no longer in force in CELLAR"
+
+
+def test_legacy_recitals_ignore_prose_ha_adottato_and_strip_table_pipes():
+    html = """<html><body>
+    <p>considerando quanto segue:</p>
+    <table>
+      <tr><td>(1)</td><td>Il 21 aprile 2009 la Commissione ha adottato una relazione sull'applicazione.</td></tr>
+      <tr><td>(2)</td><td>Occorre garantire la certezza del diritto.</td></tr>
+    </table>
+    <p>HANNO ADOTTATO IL PRESENTE REGOLAMENTO:</p>
+    <p class="title-article-norm">Articolo 1</p>
+    <p class="norm">Oggetto del regolamento.</p>
+    </body></html>"""
+    articles, recitals, _ = el.parse_eurlex_document(html)
+    assert [num for num, _ in articles] == ["1"]
+    assert recitals == [
+        "(1) Il 21 aprile 2009 la Commissione ha adottato una relazione sull'applicazione.",
+        "(2) Occorre garantire la certezza del diritto.",
+    ]
+
+
+def test_oj_ti_art_and_doc_ti_separate_treaty_articles_from_correspondence_tables():
+    treaty_html = """<html><body>
+    <p class="doc-ti">TRATTATO SULL'UNIONE EUROPEA</p>
+    <p class="ti-art">Articolo 1</p>
+    <p class="normal">Con il presente trattato le parti istituiscono l'Unione.</p>
+    <p class="doc-ti">PROTOCOLLO (N. 1)</p>
+    <p class="ti-art">Articolo 1</p>
+    <p class="normal">I documenti sono trasmessi ai parlamenti nazionali.</p>
+    <p class="doc-ti">ALLEGATO AL PROTOCOLLO</p>
+    <p class="normal">Disposizione allegata al protocollo.</p>
+    <p class="doc-ti">DICHIARAZIONI</p>
+    <p class="doc-ti">ALLEGATE ALL'ATTO FINALE</p>
+    <p class="normal">Dichiarazione sulla Carta.</p>
+    <p class="doc-ti">TAVOLE DI CORRISPONDENZA (*1)</p>
+    <table><tr><td>Articolo 1</td><td>Articolo 1</td></tr><tr><td>Articolo 2</td><td>Articolo 3</td></tr></table>
+    </body></html>"""
+    articles, _, annexes = el.parse_eurlex_document(treaty_html)
+    assert [num for num, _ in articles] == ["1", "1"]
+    assert "PROTOCOLLO" not in articles[0][1]
+    assert [anx_id for anx_id, _ in annexes] == [
+        "unico", "DICHIARAZIONI", "TAVOLE DI CORRISPONDENZA",
+    ]
+    assert "Dichiarazione sulla Carta." in annexes[1][1]
+    assert "Articolo 2" in annexes[2][1]

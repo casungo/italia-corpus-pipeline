@@ -15,7 +15,7 @@ import time
 from collections.abc import Iterator, Mapping
 from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass, fields
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from functools import partial
 from importlib import import_module
 from pathlib import Path
@@ -318,11 +318,23 @@ def run_normattiva_snapshot(
         from .config import GIT_TARGET_BRANCH, GIT_TARGET_URL, TARGET_REPO_NAME
 
         target = hashlib.sha256(
-            repr((PUBLISH_TARGET, TARGET_REPO_NAME, GIT_TARGET_URL, GIT_TARGET_BRANCH)).encode()
+            repr((
+                PUBLISH_TARGET,
+                TARGET_REPO_NAME,
+                GIT_TARGET_URL,
+                GIT_TARGET_BRANCH,
+                _truthy_env("NORMATTIVA_OPENDATA_CATALOG"),
+            )).encode()
         ).hexdigest()
         interval = _seconds("FULL_RUN_INTERVAL_SECONDS", str(DEFAULT_FULL_RUN_INTERVAL_SECONDS))
-        if (validated.exists() and time.time() - validated.stat().st_mtime < interval
-                and validated.read_text() == target + report["head"] and _upstream_fresh(download_cache)):
+        check_interval = _seconds("CHECK_INTERVAL_SECONDS", str(DEFAULT_CHECK_INTERVAL_SECONDS))
+        if (
+            validated.exists()
+            and time.time() - validated.stat().st_mtime < interval
+            and validated.read_text() == target + report["head"]
+            and _upstream_fresh(download_cache)
+            and _opendata_catalog_fresh(download_cache, check_interval)
+        ):
             if _truthy_env("PUBLISH_HISTORY"):
                 _publish_history(history_root)
             return
@@ -597,6 +609,28 @@ def _snapshot_attempt(
         _touch_heartbeat(heartbeat)
 
 
+def _opendata_catalog_fresh(download_cache: Path, max_age_seconds: int) -> bool:
+    if not _truthy_env("NORMATTIVA_OPENDATA_CATALOG"):
+        return True
+    status_path = download_cache / "opendata" / "status.json"
+    try:
+        data = load_json(status_path)
+    except (OSError, TypeError, ValueError):
+        return False
+    if not isinstance(data, dict) or data.get("complete") is not True:
+        return False
+    checked_at = data.get("checked_at")
+    if not isinstance(checked_at, str) or not checked_at.strip():
+        return False
+    try:
+        parsed = datetime.fromisoformat(checked_at.strip())
+    except ValueError:
+        return False
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return (datetime.now(timezone.utc) - parsed).total_seconds() < max_age_seconds
+
+
 def _upstream_fresh(download_cache: Path) -> bool:
     """Treat a failed upstream check as needing a full snapshot, like the shell did."""
     try:
@@ -689,7 +723,12 @@ def run_normattiva_loop(root_path: str, download_cache: Path) -> None:
         _touch_heartbeat(heartbeat)
         last = _read_last_full_run(last_full_run)
         fresh_window = last > 0 and int(time.time()) - last < full_run_interval
-        if not history and fresh_window and _upstream_fresh(download_cache):
+        if (
+            not history
+            and fresh_window
+            and _upstream_fresh(download_cache)
+            and _opendata_catalog_fresh(download_cache, check_interval)
+        ):
             wait_for_next_check()
             continue
         try:
@@ -901,11 +940,14 @@ def _archive_hf_watermark(
                 digest.update(f"{urn}\0{url}\0{sha}\n".encode("utf-8"))
                 count += 1
         elif config_name == "eurlex":
+            # Bind the stage to the EUR-Lex metadata, chunking and publisher implementation.
+            for module in ("eurlex_archive.py", "dataset.py", "hf_publish.py"):
+                digest.update(Path(__file__).with_name(module).read_bytes())
             rows = db.execute(
                 """
                 SELECT celex, target_celex, json_extract(record, '$.xml_sha256')
                 FROM acts
-                WHERE status='complete' AND doc_type IN ('R','L','D')
+                WHERE status='complete' AND doc_type IN ('R','L','D','T')
                 ORDER BY celex
                 """
             )

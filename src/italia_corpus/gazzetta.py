@@ -37,15 +37,19 @@ _ITALIAN_MONTHS = {
     "settembre": 9, "ottobre": 10, "novembre": 11, "dicembre": 12,
 }
 _MONTH_PATTERN = "|".join(_ITALIAN_MONTHS)
+_LATIN_ORDINAL_PATTERN = (
+    r"bis|ter|quater|quinquies|sexies|septies|octies|novies|decies|undecies|duodecies"
+)
+_NUMBER_PATTERN = rf"(?P<number>\S+(?:\s+(?:{_LATIN_ORDINAL_PATTERN})\b)?)"
 _HEADER_DATE_RE = re.compile(
     rf"^(?P<kind>.+?)\s+(?P<day>\d{{1,2}})[°º]?\s+(?P<month>{_MONTH_PATTERN})\s+(?P<year>\d{{4}})"
-    r"(?:\s*,\s*n\.\s*(?P<number>\S+))?$",
+    rf"(?:\s*,\s*n\.\s*{_NUMBER_PATTERN})?(?:\s*\([^)]*\))?$",
     re.IGNORECASE,
 )
 _HEADER_RANGE_RE = re.compile(
     rf"^(?P<kind>.+?)\s+\d{{1,2}}[°º]?(?:\s+(?:{_MONTH_PATTERN}))?\s*-\s*"
     rf"(?P<day>\d{{1,2}})[°º]?\s+(?P<month>{_MONTH_PATTERN})\s+(?P<year>\d{{4}})"
-    r"(?:\s*,\s*n\.\s*(?P<number>\S+))?$",
+    rf"(?:\s*,\s*n\.\s*{_NUMBER_PATTERN})?(?:\s*\([^)]*\))?$",
     re.IGNORECASE,
 )
 _HEADER_TRUNCATED_DATE_RE = re.compile(
@@ -54,7 +58,7 @@ _HEADER_TRUNCATED_DATE_RE = re.compile(
 )
 _INLINE_DATE_RE = re.compile(
     rf"\b(?:del\s+|il\s+)?(?P<day>\d{{1,2}})[°º]?\s+(?P<month>{_MONTH_PATTERN})\s+(?P<year>\d{{4}})\b"
-    r"(?:\s*,?\s*n\.\s*(?P<number>[0-9A-Za-z/-]+))?",
+    rf"(?:\s*,?\s*n\.\s*(?P<number>[0-9A-Za-z/-]+(?:\s+(?:{_LATIN_ORDINAL_PATTERN})\b)?))?",
     re.IGNORECASE,
 )
 _NON_NORMATIVE_TYPE_PREFIXES = (
@@ -770,21 +774,30 @@ class Collector:
                          for frame in page.frames if "caricaArticoloDefault" in frame), "ATTO")
         doc_date = metadata.get("eli:date_document", "")
         doc_number = metadata.get("eli:number", "")
-        if not doc_date:
-            heading_text = " ".join(page.headings["h2"] or page.headings["h3"])
-            parsed_kind, parsed_date, parsed_number = parse_gazzetta_header(heading_text)
-            if parsed_date:
-                doc_date = parsed_date
-                if not doc_number and parsed_number:
-                    doc_number = parsed_number
-                if not kind or kind == "ATTO":
-                    kind = parsed_kind
-            elif match := _INLINE_DATE_RE.search(heading_text):
-                doc_date = _parse_italian_date(
-                    match.group("day"), match.group("month"), match.group("year")
-                )
-                if not doc_number and match.group("number"):
-                    doc_number = match.group("number").strip().rstrip(",")
+        if not doc_date or not doc_number or not kind or kind == "ATTO":
+            for heading_parts in (page.headings["h2"], page.headings["h3"]):
+                if not heading_parts:
+                    continue
+                heading_text = " ".join(heading_parts)
+                parsed_kind, parsed_date, parsed_number = parse_gazzetta_header(heading_text)
+                if parsed_date:
+                    if not doc_date:
+                        doc_date = parsed_date
+                    if not doc_number and parsed_number:
+                        doc_number = parsed_number
+                    if (not kind or kind == "ATTO") and parsed_kind:
+                        kind = parsed_kind
+                    break
+                if match := _INLINE_DATE_RE.search(heading_text):
+                    inline_date = _parse_italian_date(
+                        match.group("day"), match.group("month"), match.group("year")
+                    )
+                    if not doc_date:
+                        doc_date = inline_date
+                    if not doc_number and match.group("number") and inline_date == doc_date:
+                        doc_number = match.group("number").strip().rstrip(",")
+                    if inline_date == doc_date:
+                        break
         cached_detail = self.cache / hashlib.sha256(url.encode()).hexdigest() if self.cache_http else None
         acquired = datetime.fromtimestamp(cached_detail.stat().st_mtime, timezone.utc).isoformat() \
             if cached_detail and cached_detail.is_file() else datetime.now(timezone.utc).isoformat()

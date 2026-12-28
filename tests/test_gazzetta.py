@@ -414,3 +414,127 @@ def test_loading_placeholder_raises_non_textual_while_other_empty_pages_fail(tmp
     monkeypatch.setattr(collector, "get", lambda _url: b"<html><body><div>Vuoto</div></body></html>")
     with pytest.raises(ValueError, match="missing verifiable Gazzetta identity"):
         collector.acquire_act(url, "sg")
+
+
+@pytest.mark.parametrize(
+    ("header", "expected"),
+    [
+        ("LEGGE 7 gennaio 2014, n. 1 (Raccolta 2014)", ("LEGGE", "2014-01-07", "1")),
+        (
+            "DECRETO-LEGGE 24 gennaio 2012, n. 1 (Raccolta 2012)",
+            ("DECRETO-LEGGE", "2012-01-24", "1"),
+        ),
+        (
+            "REGIO DECRETO 29 dicembre 1861, n. 408 sexies",
+            ("REGIO DECRETO", "1861-12-29", "408 sexies"),
+        ),
+        (
+            "REGIO DECRETO 23 dicembre 1865, n. 2753 quinquies",
+            ("REGIO DECRETO", "1865-12-23", "2753 quinquies"),
+        ),
+        (
+            "REGIO DECRETO 30 dicembre 1872, n. 1210 ter",
+            ("REGIO DECRETO", "1872-12-30", "1210 ter"),
+        ),
+        (
+            "REGIO DECRETO 30 dicembre 1888, n. 5888 octies",
+            ("REGIO DECRETO", "1888-12-30", "5888 octies"),
+        ),
+        (
+            "REGIO DECRETO 1 gennaio 1900, n. 1177 bis",
+            ("REGIO DECRETO", "1900-01-01", "1177 bis"),
+        ),
+        (
+            "REGIO DECRETO 2 gennaio 1900, n. 5888 quater",
+            ("REGIO DECRETO", "1900-01-02", "5888 quater"),
+        ),
+        (
+            "REGIO DECRETO 3 gennaio 1900, n. 639 decies",
+            ("REGIO DECRETO", "1900-01-03", "639 decies"),
+        ),
+    ],
+)
+def test_parse_gazzetta_header_raccolta_and_latin_ordinals(header, expected):
+    assert gazzetta.parse_gazzetta_header(header) == expected
+
+
+def test_acquire_act_extracts_missing_number_from_heading_when_eli_date_present(
+    tmp_path, monkeypatch,
+):
+    collector = Collector(tmp_path, cache_http=False, fast_full_act=False)
+    detail = (
+        '<meta property="eli:id_local" content="24G00001">'
+        '<meta property="eli:date_publication" content="2024-01-10">'
+        '<meta property="eli:date_document" content="2024-01-07">'
+        '<meta property="eli:type_document" resource="gu:tables/resource-type#LEGGE">'
+        '<h2 class="consultazione">LEGGE 6 gennaio 2024, n. 1 (Raccolta 2024)</h2>'
+        '<h3 class="consultazione">Disposizioni di prova</h3>'
+        '<iframe src="/atto/serie_generale/caricaAlberoArticoli/originario?code=24G00001"></iframe>'
+    ).encode("utf-8")
+
+    def fetch(url):
+        if "caricaAlbero" in url:
+            return TREE.encode("utf-8")
+        if "caricaArticolo?" in url:
+            return b"<pre>Art. 1\nTesto della legge.</pre>"
+        return detail
+
+    monkeypatch.setattr(collector, "get", fetch)
+    source = collector.acquire_act("/eli/id/2024/01/10/24G00001/sg", "sg")
+    assert source["date"] == "2024-01-07"
+    assert source["type"] == "LEGGE"
+    assert source["number"] == "1"
+
+
+def test_acquire_act_checks_h3_for_missing_number_when_h2_has_no_header(tmp_path, monkeypatch):
+    collector = Collector(tmp_path, cache_http=False, fast_full_act=False)
+    detail = (
+        '<meta property="eli:id_local" content="24G00002">'
+        '<meta property="eli:date_publication" content="2024-01-10">'
+        '<meta property="eli:date_document" content="2024-01-07">'
+        '<meta property="eli:type_document" resource="gu:tables/resource-type#DECRETO">'
+        '<h2 class="consultazione">MINISTERO DELL\'INTERNO</h2>'
+        '<h3 class="consultazione">DECRETO 7 gennaio 2024, n. 42 bis</h3>'
+        '<iframe src="/atto/serie_generale/caricaAlberoArticoli/originario?code=24G00002"></iframe>'
+    ).encode("utf-8")
+
+    def fetch(url):
+        if "caricaAlbero" in url:
+            return TREE.encode("utf-8")
+        if "caricaArticolo?" in url:
+            return b"<pre>Art. 1\nTesto del decreto.</pre>"
+        return detail
+
+    monkeypatch.setattr(collector, "get", fetch)
+    source = collector.acquire_act("/eli/id/2024/01/10/24G00002/sg", "sg")
+    assert source["date"] == "2024-01-07"
+    assert source["type"] == "DECRETO"
+    assert source["number"] == "42 bis"
+
+
+def test_acquire_act_does_not_steal_cited_law_number_from_h3_for_numberless_decree(
+    tmp_path, monkeypatch,
+):
+    collector = Collector(tmp_path, cache_http=False, fast_full_act=False)
+    detail = (
+        '<meta property="eli:id_local" content="99A11263">'
+        '<meta property="eli:date_publication" content="2000-01-05">'
+        '<meta property="eli:date_document" content="1999-12-16">'
+        '<meta property="eli:type_document" resource="gu:tables/resource-type#DECRETO">'
+        '<h2 class="consultazione">DECRETO 16 dicembre 1999</h2>'
+        '<h3 class="consultazione">Autorizzazione di cui alla legge 4 gennaio 1968, n. 15.</h3>'
+        '<iframe src="/atto/serie_generale/caricaAlberoArticoli/originario?code=99A11263"></iframe>'
+    ).encode("utf-8")
+
+    def fetch(url):
+        if "caricaAlbero" in url:
+            return TREE.encode("utf-8")
+        if "caricaArticolo?" in url:
+            return b"<pre>Art. 1\nTesto del decreto.</pre>"
+        return detail
+
+    monkeypatch.setattr(collector, "get", fetch)
+    source = collector.acquire_act("/eli/id/2000/01/05/99A11263/sg", "sg")
+    assert source["date"] == "1999-12-16"
+    assert source["type"] == "DECRETO"
+    assert source["number"] == ""

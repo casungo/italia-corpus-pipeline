@@ -196,7 +196,13 @@ def validate_report(report: ConversionReport, previous: dict | None = None,
         if missing and not _is_allowed(allowed, "removed_files", "*", len(missing)):
             for path in missing:
                 failures.append(f"previous document disappeared: {path} ({previous_files[path][:12]})")
+        from .supplemental import OPENDATA_COLLECTION
+
         for collection, counts in previous.get("by_collection", {}).items():
+            # Residual gap-filler naturally shrinks whenever predefined collections absorb an act;
+            # global acts, articles and removed_files gates still fail closed on any lost act.
+            if collection == OPENDATA_COLLECTION:
+                continue
             current = report.collections.get(collection, {})
             for metric in ("xml_received", "converted", "articles"):
                 old_value = int(counts.get(metric, 0))
@@ -269,7 +275,8 @@ def write_indexes(output: Path, candidates: list[Candidate], report: ConversionR
         urn = candidate.metadata.urn or ""
         memberships.setdefault(candidate.collection, set()).add(urn)
         type_counts[candidate.metadata.tipo or "ignoto"] += 1
-        year_counts[(candidate.metadata.data or "ignoto")[:4]] += 1
+        year = candidate.metadata.data
+        year_counts[year[:4] if year and year != "null" else "ignoto"] += 1
         urn_index[urn] = {
             "path": candidate.repo_path,
             "codice_redazionale": candidate.metadata.codice_redazionale or "",
@@ -287,7 +294,7 @@ def write_indexes(output: Path, candidates: list[Candidate], report: ConversionR
         metadata = read_frontmatter(output / entry["path"])
         type_counts[metadata.get("tipo") or "ignoto"] += 1
         year = metadata.get("data")
-        year_counts[(year if year and year != "null" else "ignoto")[:4]] += 1
+        year_counts[year[:4] if year and year != "null" else "ignoto"] += 1
         codice = re.sub(r"-[0-9a-f]{12}$", "", Path(entry["path"]).stem)
         urn_index.setdefault(urn, {"path": entry["path"], "codice_redazionale": codice})
         code_index.setdefault(codice, []).append({"path": entry["path"], "urn": urn})

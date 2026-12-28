@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import hashlib
 import html
+import json
 import re
+import sqlite3
+import time
 import xml.etree.ElementTree as ET
 from datetime import date, datetime, timezone
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from html.parser import HTMLParser
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -23,6 +27,10 @@ GAZZETTA_PDF = "https://www.gazzettaufficiale.it/eli/gu/2018/02/20/42/so/8/sg/pd
 NTC_AMENDMENT_URL = "https://www.gazzettaufficiale.it/eli/id/2023/03/22/23A01847/sg"
 NORMATTIVA_COLLECTION = "Fonti supplementari Normattiva"
 GAZZETTA_COLLECTION = "Fonti supplementari Gazzetta"
+OPENDATA_COLLECTION = "Catalogo integrativo Normattiva"
+_CATALOG_CACHE_MAX_AGE_SECONDS = 86_400
+_OPENDATA_COMMIT_BATCH = 50
+_MAX_CONSECUTIVE_NETWORK_ERRORS = 5
 
 SOURCES = (
     {"code": "047U0001", "date": "1947-12-27", "publication_date": "1947-12-27", "number": "Costituzione", "min_articles": "139", "type": "COSTITUZIONE", "title": "Costituzione della Repubblica italiana", "urn": "urn:nir:stato:costituzione"},
@@ -35,8 +43,8 @@ SOURCES = (
     {"code": "088G0458", "date": "1988-08-23", "publication_date": "1988-09-12", "number": "400", "min_articles": "20", "type": "LEGGE", "title": "Disciplina dell'attività di Governo", "urn": "urn:nir:stato:legge:1988-08-23;400"},
     {"code": "090G0294", "date": "1990-08-07", "publication_date": "1990-08-18", "number": "241", "min_articles": "20", "type": "LEGGE", "title": "Nuove norme sul procedimento amministrativo", "urn": "urn:nir:stato:legge:1990-08-07;241"},
     {"code": "009G0201", "date": "2009-12-31", "publication_date": "2009-12-31", "number": "196", "min_articles": "30", "type": "LEGGE", "title": "Legge di contabilità e finanza pubblica", "urn": "urn:nir:stato:legge:2009-12-31;196"},
-    {"code": "001G0429", "date": "2001-06-06", "publication_date": "2001-10-20", "number": "380", "min_articles": "1", "type": "DECRETO DEL PRESIDENTE DELLA REPUBBLICA", "title": "Testo unico delle disposizioni legislative e regolamentari in materia edilizia", "urn": "urn:nir:stato:decreto.presidente.repubblica:2001-06-06;380"},
-    {"code": "011G0193", "date": "2011-08-01", "publication_date": "2011-09-22", "number": "151", "min_articles": "1", "type": "DECRETO DEL PRESIDENTE DELLA REPUBBLICA", "title": "Regolamento recante semplificazione della disciplina dei procedimenti relativi alla prevenzione degli incendi", "urn": "urn:nir:stato:decreto.presidente.repubblica:2011-08-01;151"},
+    {"code": "001G0429", "date": "2001-06-06", "publication_date": "2001-10-20", "number": "380", "min_articles": "1", "type": "DECRETO DEL PRESIDENTE DELLA REPUBBLICA", "title": "Testo unico delle disposizioni legislative e regolamentari in materia edilizia", "urn": "urn:nir:stato:decreto.del.presidente.della.repubblica:2001-06-06;380"},
+    {"code": "011G0193", "date": "2011-08-01", "publication_date": "2011-09-22", "number": "151", "min_articles": "1", "type": "DECRETO DEL PRESIDENTE DELLA REPUBBLICA", "title": "Regolamento recante semplificazione della disciplina dei procedimenti relativi alla prevenzione degli incendi", "urn": "urn:nir:stato:decreto.del.presidente.della.repubblica:2011-08-01;151"},
     {"code": "006G0171", "date": "2006-04-03", "publication_date": "2006-04-14", "number": "152", "min_articles": "1", "type": "DECRETO LEGISLATIVO", "title": "Norme in materia ambientale", "urn": "urn:nir:stato:decreto.legislativo:2006-04-03;152"},
     {"code": "005G0271", "date": "2005-11-28", "publication_date": "2005-12-01", "number": "246", "min_articles": "10", "type": "LEGGE", "title": "Semplificazione e riassetto normativo per l'anno 2005", "urn": "urn:nir:stato:legge:2005-11-28;246"},
     {"code": "008G0135", "date": "2008-06-25", "publication_date": "2008-06-25", "number": "112", "min_articles": "20", "type": "DECRETO-LEGGE", "title": "Disposizioni urgenti per lo sviluppo economico, la semplificazione, la competitività, la stabilizzazione della finanza pubblica e la perequazione tributaria", "urn": "urn:nir:stato:decreto.legge:2008-06-25;112"},
@@ -284,3 +292,349 @@ def fetch_missing_sources(
     if any(originale.iterdir()):
         output.append((GAZZETTA_COLLECTION, "O", originale))
     return output
+
+
+def _write_json_atomic(path: Path, payload: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(
+        dir=path.parent, suffix=".tmp", mode="w", encoding="utf-8", delete=False,
+    ) as stream:
+        temporary = Path(stream.name)
+        try:
+            json.dump(payload, stream, ensure_ascii=False)
+            stream.close()
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def _write_bytes_atomic(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(dir=path.parent, suffix=".tmp", delete=False) as stream:
+        temporary = Path(stream.name)
+        try:
+            stream.write(data)
+            stream.close()
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def _load_or_fetch_catalog(
+    destination: Path,
+    since_year: int,
+    deadline_monotonic: float | None,
+) -> list[dict]:
+    from .normattiva import fetch_opendata_catalog
+
+    cache_path = destination / "catalog.json"
+    now = datetime.now(timezone.utc)
+    if cache_path.is_file():
+        try:
+            cached = json.loads(cache_path.read_text(encoding="utf-8"))
+            fetched_at = datetime.fromisoformat(str(cached["fetched_at"]))
+            cached_since = int(cached["since_year"])
+            acts = cached["acts"]
+            if (
+                isinstance(acts, list)
+                and cached_since <= since_year
+                and (now - fetched_at).total_seconds() < _CATALOG_CACHE_MAX_AGE_SECONDS
+            ):
+                logger.info("Reusing cached OpenData catalog (%d acts)", len(acts))
+                return [entry for entry in acts if int(entry.get("year", 0)) >= since_year]
+        except (OSError, ValueError, KeyError, TypeError):
+            logger.warning("Discarding invalid OpenData catalog cache %s", cache_path)
+    acts = fetch_opendata_catalog(since_year=since_year, deadline_monotonic=deadline_monotonic)
+    _write_json_atomic(cache_path, {
+        "fetched_at": now.isoformat(),
+        "since_year": since_year,
+        "acts": acts,
+    })
+    return acts
+
+
+def _init_opendata_db(db_path: Path) -> sqlite3.Connection:
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    connection = sqlite3.connect(db_path)
+    connection.execute("PRAGMA journal_mode=WAL")
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS acts (
+            code TEXT NOT NULL,
+            publication_date TEXT NOT NULL,
+            year INTEGER NOT NULL,
+            act_type TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL,
+            checked_at TEXT NOT NULL,
+            xml_path TEXT,
+            xml_sha256 TEXT,
+            error TEXT,
+            PRIMARY KEY (code, publication_date)
+        )
+        """
+    )
+    connection.commit()
+    return connection
+
+
+def _sha256_file(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def _parse_checked_at(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        stamp = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return stamp if stamp.tzinfo else stamp.replace(tzinfo=timezone.utc)
+
+
+def _write_opendata_status(
+    destination: Path, *, complete: bool, pending: int | None = None, acts: int | None = None,
+) -> None:
+    payload: dict[str, object] = {
+        "complete": complete,
+        "checked_at": datetime.now(timezone.utc).isoformat(),
+    }
+    if pending is not None:
+        payload["pending"] = pending
+    if acts is not None:
+        payload["acts"] = acts
+    _write_json_atomic(destination / "status.json", payload)
+
+
+def fetch_opendata_missing(
+    covered_v_pairs: set[tuple[str, str]],
+    covered_all_pairs: set[tuple[str, str]],
+    destination: Path,
+    coverage_date: str,
+    *,
+    since_year: int = 1861,
+    upgrade_abrogati_since_year: int = 2020,
+    refresh_days: int = 7,
+    workers: int = 4,
+    deadline_monotonic: float | None = None,
+) -> list[tuple[str, str, Path]]:
+    """Acquire acts missing from predefined collections or trapped in Abrogati (in originale)."""
+    from .akn import count_akn_articles, extract_frontmatter, parse_akn_xml
+    from .converter import SnapshotDeadlineReached, _source_xml_text
+    from .normattiva_pipeline import _fetch_direct_akn
+
+    destination.mkdir(parents=True, exist_ok=True)
+    vigente = destination / "vigente"
+    vigente.mkdir(parents=True, exist_ok=True)
+
+    catalog = _load_or_fetch_catalog(destination, since_year, deadline_monotonic)
+
+    targets: dict[tuple[str, str], tuple[dict, bool]] = {}
+    for entry in catalog:
+        code = str(entry.get("code") or "").strip()
+        pub = str(entry.get("publication_date") or "").strip()
+        year = int(entry.get("year") or 0)
+        if not code or not pub:
+            continue
+        key = (code, pub)
+        if key not in covered_all_pairs:
+            targets[key] = (entry, False)
+        elif year >= upgrade_abrogati_since_year and key not in covered_v_pairs:
+            targets[key] = (entry, True)
+
+    now = datetime.now(timezone.utc)
+    current_year = date.today().year
+    pending: list[tuple[dict, bool]] = []
+    complete_xml_names: set[str] = set()
+
+    with closing(_init_opendata_db(destination / "opendata.sqlite")) as db:
+        existing_rows = {
+            (row[0], row[1]): row
+            for row in db.execute(
+                "SELECT code, publication_date, status, checked_at, xml_path, xml_sha256 FROM acts"
+            ).fetchall()
+        }
+        for key, (entry, is_abrogati_only) in targets.items():
+            code, pub = key
+            xml_name = f"{pub}_{code}.xml"
+            target_xml = vigente / xml_name
+            row = existing_rows.get(key)
+            if row is not None:
+                _, _, status, checked_at_raw, _, xml_sha256 = row
+                checked_at = _parse_checked_at(checked_at_raw)
+                age_days = (now - checked_at).total_seconds() / 86_400 if checked_at else float("inf")
+                if status == "complete":
+                    max_age = 1 if int(entry.get("year") or 0) >= current_year - 1 else refresh_days
+                    if (
+                        age_days < max_age
+                        and xml_sha256
+                        and target_xml.is_file()
+                        and _sha256_file(target_xml) == xml_sha256
+                    ):
+                        complete_xml_names.add(xml_name)
+                        continue
+                elif status in {"non_akn", "repealed_only"} and age_days < refresh_days:
+                    continue
+            pending.append((entry, is_abrogati_only))
+
+        logger.info(
+            "OpenData catalog targets=%d cached_complete=%d pending=%d",
+            len(targets), len(complete_xml_names), len(pending),
+        )
+
+        worker_local = local()
+        session_lock = Lock()
+        session_stack = ExitStack()
+
+        def init_worker() -> None:
+            with session_lock:
+                worker_local.session = session_stack.enter_context(requests.Session())
+
+        def fetch_one(item: tuple[dict, bool]) -> tuple[dict, str, str | None, str | None, str | None]:
+            entry, is_abrogati_only = item
+            code = str(entry["code"])
+            pub = str(entry["publication_date"])
+            session = worker_local.session
+            raw: bytes | None = None
+            for attempt in range(1, 3):
+                try:
+                    raw = _fetch_direct_akn(session, f"{pub}_{code}_V.xml", coverage_date)
+                    break
+                except requests.HTTPError as exc:
+                    status_code = exc.response.status_code if exc.response is not None else None
+                    if status_code in {400, 404, 410}:
+                        return entry, "non_akn", None, None, f"HTTP {status_code}"
+                    if attempt == 2:
+                        return entry, "network_error", None, None, str(exc)
+                    time.sleep(1.0 * attempt)
+                except requests.RequestException as exc:
+                    if attempt == 2:
+                        return entry, "network_error", None, None, str(exc)
+                    time.sleep(1.0 * attempt)
+            assert raw is not None
+            try:
+                text = _source_xml_text(raw)
+                root = parse_akn_xml(text)
+            except (ET.ParseError, ValueError) as exc:
+                return entry, "non_akn", None, None, str(exc)
+            if root.tag.split("}")[-1] != "akomaNtoso":
+                return entry, "non_akn", None, None, f"unexpected root tag: {root.tag}"
+            fm = extract_frontmatter(root, "V")
+            if not fm.urn:
+                return entry, "non_akn", None, None, "missing URN"
+            if fm.codice_redazionale != code:
+                return entry, "non_akn", None, None, f"code mismatch: {fm.codice_redazionale}"
+            if count_akn_articles(root) < 1:
+                return entry, "non_akn", None, None, "no articles"
+            if is_abrogati_only and fm.stato_atto == "abrogato":
+                return (
+                    entry,
+                    "repealed_only",
+                    None,
+                    None,
+                    "repealed in V export; keeping Abrogati original",
+                )
+            encoded = text.encode("utf-8")
+            xml_name = f"{pub}_{code}.xml"
+            target_path = vigente / xml_name
+            _write_bytes_atomic(target_path, encoded)
+            digest = hashlib.sha256(encoded).hexdigest()
+            return entry, "complete", str(target_path), digest, None
+
+        consecutive_network_errors = 0
+        network_errors = 0
+        uncommitted = 0
+        processed = 0
+        batch_size = max(workers * 4, 20)
+
+        with session_stack, ThreadPoolExecutor(
+            max_workers=max(1, workers), initializer=init_worker,
+        ) as executor:
+            for offset in range(0, len(pending), batch_size):
+                if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+                    db.commit()
+                    _write_opendata_status(
+                        destination, complete=False, pending=len(pending) - processed + network_errors,
+                    )
+                    raise SnapshotDeadlineReached("opendata")
+                chunk = pending[offset:offset + batch_size]
+                for entry, status, xml_path, xml_sha256, error in executor.map(fetch_one, chunk):
+                    processed += 1
+                    if status == "network_error":
+                        consecutive_network_errors += 1
+                        network_errors += 1
+                        key = (str(entry["code"]), str(entry["publication_date"]))
+                        xml_name = f"{key[1]}_{key[0]}.xml"
+                        prior = existing_rows.get(key)
+                        if (
+                            prior is not None
+                            and prior[2] == "complete"
+                            and prior[5]
+                            and (vigente / xml_name).is_file()
+                            and _sha256_file(vigente / xml_name) == prior[5]
+                        ):
+                            complete_xml_names.add(xml_name)
+                        logger.warning(
+                            "OpenData fetch network error for %s/%s: %s (%d/%d consecutive)",
+                            entry["publication_date"], entry["code"], error,
+                            consecutive_network_errors, _MAX_CONSECUTIVE_NETWORK_ERRORS,
+                        )
+                        if consecutive_network_errors >= _MAX_CONSECUTIVE_NETWORK_ERRORS:
+                            db.commit()
+                            _write_opendata_status(
+                                destination,
+                                complete=False,
+                                pending=len(pending) - processed + network_errors,
+                            )
+                            raise RuntimeError(
+                                f"OpenData fetch aborted after {consecutive_network_errors} "
+                                f"consecutive network errors: {error}"
+                            )
+                        continue
+                    consecutive_network_errors = 0
+                    code = str(entry["code"])
+                    pub = str(entry["publication_date"])
+                    checked_at_iso = datetime.now(timezone.utc).isoformat()
+                    db.execute(
+                        """
+                        INSERT INTO acts(code, publication_date, year, act_type, status, checked_at,
+                                         xml_path, xml_sha256, error)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(code, publication_date) DO UPDATE SET
+                            year=excluded.year,
+                            act_type=excluded.act_type,
+                            status=excluded.status,
+                            checked_at=excluded.checked_at,
+                            xml_path=excluded.xml_path,
+                            xml_sha256=excluded.xml_sha256,
+                            error=excluded.error
+                        """,
+                        (
+                            code, pub, int(entry.get("year") or 0),
+                            str(entry.get("type") or ""),
+                            status, checked_at_iso, xml_path, xml_sha256, error,
+                        ),
+                    )
+                    uncommitted += 1
+                    if status == "complete":
+                        complete_xml_names.add(f"{pub}_{code}.xml")
+                    if uncommitted >= _OPENDATA_COMMIT_BATCH:
+                        db.commit()
+                        uncommitted = 0
+            if uncommitted:
+                db.commit()
+
+    for stale in vigente.glob("*.xml"):
+        if stale.name not in complete_xml_names:
+            stale.unlink()
+            logger.info("Removed stale OpenData XML %s", stale.name)
+
+    _write_opendata_status(
+        destination,
+        complete=(network_errors == 0),
+        pending=network_errors or None,
+        acts=len(complete_xml_names),
+    )
+    if any(vigente.glob("*.xml")):
+        return [(OPENDATA_COLLECTION, "V", vigente)]
+    return []

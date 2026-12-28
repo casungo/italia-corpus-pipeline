@@ -127,6 +127,8 @@ def test_dry_run_stages_two_loadable_configs_without_touching_hub(
             assert all(row["valid_from"] is None for row in chunks)
         assert all(f"path: {config}/{split}.parquet" in card for split in ("documents", "chunks"))
     assert "license: other" in card and "non-authentic" in card
+    assert "Unione europea issues on Gazzetta Ufficiale are graphical-only" in card
+    assert "EU legislation is in the `eurlex` config" in card
 
 
 def test_corrupt_archive_never_yields_a_partial_stage(snapshot, archive, tmp_path):
@@ -534,7 +536,7 @@ def test_normattiva_identity_index_uses_sqlite_fast_path(tmp_path):
         hf_publish.normattiva_identity_index(reference)
 
 
-@pytest.mark.parametrize("codes", [["R", "L"], ["R", "L", "D"]])
+@pytest.mark.parametrize("codes", [["R", "L"], ["R", "L", "D"], ["R", "L", "D", "T"]])
 def test_eurlex_coverage_survives_later_publication(tmp_path, snapshot, hub, codes):
     archive = tmp_path / "archive"
     for code in codes:
@@ -546,6 +548,7 @@ def test_eurlex_coverage_survives_later_publication(tmp_path, snapshot, hub, cod
     card = (stage / "README.md").read_text()
     assert "Regulations `R`, Directives `L`" in card
     assert ("Decisions `D`" in card) == ("D" in codes)
+    assert ("Treaties `T`" in card) == ("T" in codes)
     hf_publish._verify_stage(stage)
 
     api = hub[0].return_value
@@ -573,12 +576,12 @@ def test_reuse_legacy_eurlex_corrects_upload_without_changing_stage(tmp_path, hu
     stage = tmp_path / "stage"
     configs = hf_publish.stage_hf(stage, eurlex_archive=archive)
     metadata = configs["eurlex"]
-    metadata["provenance"]["doc_types"] = ["R", "L", "D"]
+    metadata["provenance"]["doc_types"] = ["R", "L", "D", "T"]
     manifest = stage / "eurlex/dataset.json"
     manifest.write_text(json.dumps(metadata))
     card = stage / "README.md"
     legacy = card.read_text().replace(
-        "(Regulations `R`)", "(Regulations `R`, Directives `L`, Decisions `D`)",
+        "(Regulations `R`)", "(Regulations `R`, Directives `L`, Decisions `D`, Treaties `T`)",
     )
     card.write_text(legacy)
     api = hub[0].return_value

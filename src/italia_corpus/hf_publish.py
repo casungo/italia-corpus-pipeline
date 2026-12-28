@@ -31,7 +31,7 @@ CONFIGS = ("normattiva", "gazzetta", "eurlex")
 IDENTITY_FILE = "normattiva-identities.json"
 SPLITS = ("documents", "chunks")
 GAZZETTA_SERIES = ("sg", "s1", "s2", "s3")  # The two Serie Generale catalogs share sg.
-EURLEX_TYPES = ("R", "L", "D")
+EURLEX_TYPES = ("R", "L", "D", "T")
 SOURCE_CONDITIONS = "SOURCE_CONDITIONS.md"
 BATCH_TEXT_BYTES = 64 * 1024 * 1024
 PARALLEL_XML_BATCH = 32
@@ -403,7 +403,7 @@ def eurlex_records(archive: Path) -> Iterator[dict]:
         rows = db.execute(
             """
             SELECT record FROM acts
-            WHERE status='complete' AND doc_type IN (?, ?, ?)
+            WHERE status='complete' AND doc_type IN (?, ?, ?, ?)
             ORDER BY celex
             """,
             EURLEX_TYPES,
@@ -490,7 +490,7 @@ def _eurlex_columnar_batches(
         rows = db.execute(
             """
             SELECT record FROM acts
-            WHERE status='complete' AND doc_type IN (?, ?, ?)
+            WHERE status='complete' AND doc_type IN (?, ?, ?, ?)
             ORDER BY celex
             """,
             EURLEX_TYPES,
@@ -825,15 +825,16 @@ def _card(
     if "gazzetta" in configs:
         lines += [
             "- `gazzetta` contains original act texts from the numbered Serie Generale search "
-            "and the four text catalogs for Serie Generale, Corte costituzionale, Unione europea "
-            "and Regioni. The [manifest summary](gazzetta/dataset.json) describes the export. "
-            "Rows reflect acts available in the archive and can have incomplete text. "
+            "and the textual catalogs for Serie Generale, Corte costituzionale and Regioni "
+            "(Unione europea issues on Gazzetta Ufficiale are graphical-only; EU legislation "
+            "is in the `eurlex` config). The [manifest summary](gazzetta/dataset.json) describes "
+            "the export. Rows reflect acts available in the archive and can have incomplete text. "
             "When reconciled against a Normattiva snapshot, `covered_by_normattiva` flags overlap "
             "and `canonical_urn` links unique `(codice_redazionale, data_pubblicazione)` matches "
             "to their `urn:nir:` act. The archive and snapshot can be updated independently.",
         ]
     if "eurlex" in configs:
-        names = {"R": "Regulations", "L": "Directives", "D": "Decisions"}
+        names = {"R": "Regulations", "L": "Directives", "D": "Decisions", "T": "Treaties"}
         if not eurlex_types:
             raise ValueError("Missing EUR-Lex document types")
         coverage = ", ".join(f"{names[code]} `{code}`" for code in eurlex_types)

@@ -356,7 +356,7 @@ def build_parser() -> argparse.ArgumentParser:
     eurlex.add_argument("destination", type=Path)
     eurlex.add_argument("--since-year", type=int, default=1952)
     eurlex.add_argument("--until-year", type=int)
-    eurlex.add_argument("--types", nargs="+", choices=["R", "L", "D"], default=["R", "L"])
+    eurlex.add_argument("--types", nargs="+", choices=["R", "L", "D", "T"], default=["R", "L"])
     eurlex.add_argument("--workers", type=int, default=10)
     eurlex.add_argument("--max-downloads", type=int)
     eurlex.add_argument("--verify", action="store_true", help="check archived XML hashes and requeue damaged acts")
