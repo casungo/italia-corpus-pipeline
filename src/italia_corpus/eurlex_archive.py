@@ -17,7 +17,6 @@ from collections.abc import Callable, Iterator
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
-from importlib.resources import files
 from pathlib import Path
 from urllib.parse import quote
 
@@ -26,6 +25,7 @@ from requests.adapters import HTTPAdapter
 from urllib3.exceptions import InvalidHeader
 from urllib3.util.retry import Retry
 
+from .source_conditions import SOURCE_CONDITIONS_BYTES
 from .akn import AKN_NS, ELI_NS, _iso_date
 from .archive_files import archive_sha256, matches_archive_size
 from .dataset import write_json
@@ -1051,10 +1051,7 @@ def archive(
     destination.mkdir(parents=True, exist_ok=True)
     with (destination / ".archive.lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        (destination / "SOURCE_CONDITIONS.md").write_text(
-            files("italia_corpus").joinpath("SOURCE_CONDITIONS.md").read_text(encoding="utf-8"),
-            encoding="utf-8",
-        )
+        (destination / "SOURCE_CONDITIONS.md").write_bytes(SOURCE_CONDITIONS_BYTES)
         downloaded = 0
 
         def progress(phase: str, **window: str | int) -> float:

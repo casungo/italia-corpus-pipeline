@@ -13,7 +13,7 @@ import threading
 import time
 import xml.etree.ElementTree as ET
 from array import array
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import ExitStack
 from datetime import date, datetime, timedelta, timezone
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
@@ -27,6 +27,7 @@ from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 from urllib3.exceptions import InvalidHeader
 
+from .source_conditions import SOURCE_CONDITIONS_BYTES
 from .archive_files import archive_sha256, matches_archive_size
 from .dataset import load_json, write_json
 from .gazzetta import (
@@ -42,6 +43,7 @@ from .gazzetta import (
 
 logger = logging.getLogger(__name__)
 
+MIN_YEAR = 1861
 DEFAULT_SINCE_YEAR = 2000
 DEFAULT_TEXT_WORKERS = 24
 MAX_TEXT_WORKERS = 24
@@ -52,7 +54,15 @@ NORMATIVE_TEXT_SOURCES = (
     "testuale-serie_generale",
     "testuale-corte_costituzionale",
     "testuale-regioni",
+    "atto-serie_generale-originario",
 )
+
+NORMATIVE_SOURCE_SINCE_YEARS: dict[str, int] = {
+    "testuale-serie_generale": 2000,
+    "testuale-corte_costituzionale": 1956,
+    "testuale-regioni": 1988,
+    "atto-serie_generale-originario": 1861,
+}
 
 _act_url_identity = act_url_identity
 
@@ -154,6 +164,14 @@ def rss_updates(collector: Collector, *, series: tuple[str, ...] = tuple(SERIES)
     return feeds
 
 
+def _signed_publication(url: str) -> bool:
+    parsed = urlparse(url)
+    return parsed.path.lower().endswith(".p7m") or any(
+        value.lower().endswith(".p7m")
+        for value in parse_qs(parsed.query).get("estensione", [])
+    )
+
+
 def result_links(html: str, kind: str, year: int) -> dict[str, str]:
     links = {}
     page = Page(html)
@@ -161,7 +179,7 @@ def result_links(html: str, kind: str, year: int) -> dict[str, str]:
         path = urlparse(raw).path
         query = parse_qs(urlparse(raw).query)
         if kind == "pdf" and path in {"/do/gazzetta/downloadPdf", "/do/ruan/downloadPdf"}:
-            if query.get("estensione") == ["pdf.p7m"]:
+            if _signed_publication(raw):
                 continue
             published = query.get("dataPubblicazioneGazzetta", query.get("anno", [""]))[0]
             if not published.startswith(str(year)):
@@ -609,13 +627,15 @@ class PDFRequestPacer:
 
 def download_publication(collector: Collector, url: str, kind: str,
                          *, pacer: PDFRequestPacer | None = None) -> dict:
-    if kind != "pdf" or parse_qs(urlparse(url).query).get("estensione") == ["pdf.p7m"]:
+    if kind != "pdf" or _signed_publication(url):
         raise ValueError("only unsigned PDF publications are downloaded")
     url = official_url(url)
     target = collector.destination / "publications" / (hashlib.sha256(url.encode()).hexdigest() + "." + kind)
     target.parent.mkdir(exist_ok=True)
     # A stopped process may have completed the atomic file write before its SQLite commit.
     if target.is_file():
+        if target.stat().st_size > 1024 ** 3:
+            raise ValueError(f"publication exceeds 1 GiB safety limit: {url}")
         digest = hashlib.sha256()
         with target.open("rb") as stream:
             header = stream.read(5)
@@ -644,6 +664,8 @@ def download_publication(collector: Collector, url: str, kind: str,
                     if urlparse(redirect).path == "/gazzetta/pdf/notFound":
                         canonical_url(redirect)  # The official missing-PDF redirect can use HTTP.
                         raise MissingPublication(f"PDF not found: {url} redirects to {redirect}")
+                    if _signed_publication(redirect):
+                        raise ValueError("only unsigned PDF publications are downloaded")
                     current = official_url(redirect)
                     continue
                 if pacer and response.status_code in {429, 500, 502, 503, 504}:
@@ -1060,9 +1082,10 @@ def _load_normattiva_skip_set(
     """Load Normattiva (code, publication_date) skip set with on-disk fingerprint caching."""
     if normattiva_reference is None:
         return set()
-    from .hf_publish import normattiva_identity_index
+    from .hf_publish import IDENTITY_FILE, normattiva_identity_index
 
-    if (normattiva_reference / "corpus.sqlite").is_file():
+    if (normattiva_reference.is_file() or (normattiva_reference / IDENTITY_FILE).is_file()
+            or (normattiva_reference / "corpus.sqlite").is_file()):
         # The release already has a covering index. Avoid a second, possibly stale cache.
         return set(normattiva_identity_index(normattiva_reference))
     if not (normattiva_reference / "atti").is_dir():
@@ -1350,13 +1373,30 @@ def _acquire_issues_pipelined(
     return downloaded, failures, first_error, deadline_hit
 
 
+def _validate_source_since_years(
+    source_since_years: Mapping[str, int] | None,
+) -> dict[str, int] | None:
+    if source_since_years is None:
+        return None
+    validated: dict[str, int] = {}
+    for source_id, year in source_since_years.items():
+        name = source_id.strip() if isinstance(source_id, str) else ""
+        if not name or isinstance(year, bool) or not isinstance(year, int) or year < MIN_YEAR:
+            raise ValueError(
+                f"invalid source_since_years entry: {source_id!r}={year!r} (year must be >= {MIN_YEAR})"
+            )
+        validated[name] = year
+    return validated
+
+
 def archive(
     destination: Path,
     *,
-    since_year: int = DEFAULT_SINCE_YEAR,
+    since_year: int | None = None,
     until_year: int | None = None,
     kinds: tuple[str, ...] = ("text",),
     source_filter: tuple[str, ...] = (),
+    source_since_years: Mapping[str, int] | None = None,
     max_downloads: int | None = None,
     verify: bool = False,
     pdf_workers: int = 2,
@@ -1370,7 +1410,32 @@ def archive(
 
     current_year = datetime.now(timezone.utc).year
     end = until_year if until_year is not None else current_year
-    if since_year < 1861 or end < since_year or not kinds or set(kinds) - {"pdf", "text"}:
+    base_since_year = DEFAULT_SINCE_YEAR if since_year is None else since_year
+    validated_source_since = _validate_source_since_years(source_since_years)
+    default_normative = kinds == ("text",) and not source_filter
+    if default_normative:
+        source_filter = NORMATIVE_TEXT_SOURCES
+    resolved_source_since: Mapping[str, int] | None
+    if validated_source_since is not None:
+        resolved_source_since = validated_source_since
+    elif since_year is None and default_normative:
+        resolved_source_since = NORMATIVE_SOURCE_SINCE_YEARS
+    else:
+        resolved_source_since = None
+    min_since_year = (
+        min((resolved_source_since.get(sid, base_since_year) for sid in source_filter), default=base_since_year)
+        if resolved_source_since is not None and source_filter
+        else min(resolved_source_since.values(), default=base_since_year)
+        if resolved_source_since is not None
+        else base_since_year
+    )
+    if (
+        isinstance(base_since_year, bool)
+        or base_since_year < MIN_YEAR
+        or end < min_since_year
+        or not kinds
+        or set(kinds) - {"pdf", "text"}
+    ):
         raise ValueError("invalid archive years or kinds")
     if max_downloads is not None and max_downloads < 1:
         raise ValueError("max_downloads must be positive")
@@ -1378,15 +1443,11 @@ def archive(
         raise ValueError("pdf_workers must be 1, 2 or 4")
     if text_workers < 1 or text_workers > MAX_TEXT_WORKERS:
         raise ValueError(f"text_workers must be between 1 and {MAX_TEXT_WORKERS}")
-    if kinds == ("text",) and not source_filter:
-        source_filter = NORMATIVE_TEXT_SOURCES
     destination.mkdir(parents=True, exist_ok=True)
     skip_normattiva = _load_normattiva_skip_set(normattiva_reference, destination)
     with (destination / ".archive.lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        from importlib.resources import files
-        (destination / "SOURCE_CONDITIONS.md").write_text(
-            files("italia_corpus").joinpath("SOURCE_CONDITIONS.md").read_text(encoding="utf-8"), encoding="utf-8")
+        (destination / "SOURCE_CONDITIONS.md").write_bytes(SOURCE_CONDITIONS_BYTES)
         downloaded = 0
 
         def progress(phase: str, **window: str | int) -> float:
@@ -1426,9 +1487,22 @@ def archive(
             db.commit()
             if verify:
                 verify_archive(db, destination)
-            tasks = [(source, year) for source in sources for year in source["years"]
-                     if source["kind"] in kinds and since_year <= year <= end
-                     and (not source_filter or source["id"] in source_filter)]
+            effective_since_by_source = {
+                source["id"]: (
+                    resolved_source_since.get(source["id"], base_since_year)
+                    if resolved_source_since is not None
+                    else base_since_year
+                )
+                for source in sources
+            }
+            tasks = [
+                (source, year)
+                for source in sources
+                for year in source["years"]
+                if source["kind"] in kinds
+                and effective_since_by_source[source["id"]] <= year <= end
+                and (not source_filter or source["id"] in source_filter)
+            ]
             # Preserve all historical fascicles before extracting individual acts.
             tasks.sort(key=lambda task: (task[0]["kind"] != "pdf", -task[1],
                                          task[0].get("series") != "sg", task[0]["id"]))
@@ -1665,7 +1739,9 @@ def archive(
                     }
             discovery_stack.close()
             summary = {"checked_at": datetime.now(timezone.utc).isoformat(), "pid": os.getpid(),
-                       "requested": {"since_year": since_year, "until_year": end,
+                       "requested": {"since_year": base_since_year,
+                                     "source_since_years": effective_since_by_source,
+                                     "until_year": end,
                                      "kinds": list(kinds), "sources": list(source_filter)},
                        "excluded_formats": ["p7m"],
                        "pdf_workers": pdf_workers, "text_workers": text_workers, "pdf_first": True,

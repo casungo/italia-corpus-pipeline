@@ -30,7 +30,6 @@ def _configure_git_target(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> No
     monkeypatch.setenv("HEARTBEAT_FILE", str(tmp_path / "state" / "heartbeat"))
     monkeypatch.delenv("RUNNER_STATE_FILE", raising=False)
     monkeypatch.delenv("MAX_CONSECUTIVE_FAILURES", raising=False)
-    monkeypatch.delenv("ALERT_WEBHOOK_URL", raising=False)
     monkeypatch.delenv("HF_DATASET_REPO", raising=False)
     monkeypatch.delenv("RUN_INTERVAL_SECONDS", raising=False)
     monkeypatch.delenv("FULL_RUN_INTERVAL_SECONDS", raising=False)
@@ -235,8 +234,6 @@ def test_run_loop_retries_after_failure(
 
 def test_snapshot_failures_survive_restarts_and_reset_on_success(monkeypatch, tmp_path):
     _configure_git_target(monkeypatch, tmp_path)
-    events = []
-    monkeypatch.setattr(runner, "send_alert", lambda *args, **kw: events.append((args, kw)))
 
     def failing_snapshot(root, cache):
         raise QualityGateError("coverage decreased")
@@ -248,8 +245,6 @@ def test_snapshot_failures_survive_restarts_and_reset_on_success(monkeypatch, tm
         path = healthcheck.state_path(healthcheck.heartbeat_path())
         assert healthcheck.read_failures(path) == expected
         assert healthcheck.is_healthy() is (expected == 1)
-    assert [call[0][0] for call in events] == ["snapshot_gate_failed"] * 2
-    assert events[-1][1]["details"]["consecutive_failures"] == 2
 
     monkeypatch.setattr(runner, "run_normattiva_snapshot", lambda root, cache: None)
     runner.run_normattiva_once(str(tmp_path / "work"), tmp_path / "cache")
@@ -257,24 +252,20 @@ def test_snapshot_failures_survive_restarts_and_reset_on_success(monkeypatch, tm
     assert healthcheck.is_healthy()
 
 
-def test_abnormal_stop_alert_preserves_exit_code(monkeypatch, tmp_path):
+def test_abnormal_stop_preserves_exit_code(monkeypatch, tmp_path):
     _configure_git_target(monkeypatch, tmp_path)
     monkeypatch.setenv("RUN_AT", "broken")
-    events = []
-    monkeypatch.setattr(runner, "send_alert", lambda *args: events.append(args))
     with pytest.raises(SystemExit, match="RUN_AT"):
         runner.run_normattiva_loop(str(tmp_path / "work"), tmp_path / "cache")
-    assert [call[0] for call in events] == ["runner_abnormal_stop"]
 
 
-def test_orderly_shutdown_does_not_alert(monkeypatch, tmp_path):
+def test_orderly_shutdown_preserves_exit_code(monkeypatch, tmp_path):
     _configure_git_target(monkeypatch, tmp_path)
 
     def stop(*args):
         raise SystemExit(143)
 
     monkeypatch.setattr(runner, "run_normattiva_snapshot", stop)
-    monkeypatch.setattr(runner, "send_alert", lambda *args: pytest.fail("Unexpected alert"))
     with pytest.raises(SystemExit) as exc:
         runner.run_normattiva_loop(str(tmp_path / "work"), tmp_path / "cache")
     assert exc.value.code == 143
@@ -521,7 +512,6 @@ def test_pending_hf_retries_on_unchanged_upstream(monkeypatch, tmp_path, stage_s
     stage = heartbeat.parent / "hf-pending" / commit / "stage"
     git_calls = []
     uploads = []
-    alerts = []
     snapshots = []
 
     def git(args, cwd, **kwargs):
@@ -557,12 +547,11 @@ def test_pending_hf_retries_on_unchanged_upstream(monkeypatch, tmp_path, stage_s
     monkeypatch.setattr(runner, "git", git)
     monkeypatch.setattr(runner, "publish_normattiva_snapshot", extract)
     monkeypatch.setattr(runner.subprocess, "run", upload)
-    monkeypatch.setattr(runner, "send_alert", lambda *args, **kwargs: alerts.append(args))
     runner.run_normattiva_once(str(tmp_path / "work"), tmp_path / "cache")
     pending = json.loads(hf_state.read_text())
     assert pending == {
         "repo_id": "owner/dataset", "pending_commit": commit, "published_commit": None,
-        "staging_dir": str(stage), "last_error": "CalledProcessError", "alerted_commit": commit,
+        "staging_dir": str(stage), "last_error": "CalledProcessError",
     }
     assert stage.exists() is (stage_status != "absent")
     assert not (stage.parent / ".hf-stage-interrupted").exists()
@@ -582,7 +571,6 @@ def test_pending_hf_retries_on_unchanged_upstream(monkeypatch, tmp_path, stage_s
     with pytest.raises(KeyboardInterrupt):
         runner.run_normattiva_loop(str(tmp_path / "work"), tmp_path / "cache")
     assert len(snapshots) == 1
-    assert [alert[:2] for alert in alerts] == [("hf_publish_failed", "warning")]
     assert healthcheck.read_failures(healthcheck.state_path(heartbeat)) == 0
     assert healthcheck.is_healthy()
     assert not stage.parent.exists()
@@ -662,7 +650,6 @@ def test_gazzetta_archive_loop_retries_after_interrupted_or_failed_run(
     monkeypatch.delenv("GAZZETTA_FORCE_IPV4", raising=False)
     monkeypatch.delenv("GAZZETTA_PUBLISH_HF", raising=False)
     monkeypatch.delenv("GAZZETTA_HF_DATASET_REPO", raising=False)
-    monkeypatch.delenv("ALERT_WEBHOOK_URL", raising=False)
 
     outcomes: list[object] = [
         {"downloaded_this_run": 10, "bounded_or_interrupted": True, "windows": []},
@@ -740,7 +727,7 @@ def test_gazzetta_archive_defaults_to_year_2000_and_supports_opt_in_hf_publish(
 
     def fake_archive(destination: Path, **kwargs: object) -> dict[str, object]:
         seen_since.append(int(kwargs["since_year"]))  # type: ignore[arg-type]
-        return {"downloaded_this_run": 1, "bounded_or_interrupted": False, "windows": []}
+        return {"downloaded_this_run": 0, "bounded_or_interrupted": False, "windows": []}
 
     def fake_run(command: list[str], **kwargs: object) -> None:
         uploads.append(command)
@@ -761,6 +748,14 @@ def test_gazzetta_archive_defaults_to_year_2000_and_supports_opt_in_hf_publish(
     assert str(ref) in uploads[0]
     hf_state = json.loads(heartbeat.with_name(".hf-state.json").read_text())
     assert hf_state["published_watermark"] and hf_state["pending_watermark"] is None
+
+    with pytest.raises(KeyboardInterrupt):
+        runner.run_gazzetta_archive_loop(acq)
+    assert len(uploads) == 1
+    (ref / "normattiva-identities.json").write_text(json.dumps([["1", "2024-01-01", "urn:nir:1"]]))
+    with pytest.raises(KeyboardInterrupt):
+        runner.run_gazzetta_archive_loop(acq)
+    assert len(uploads) == 2
 
 
 def test_eurlex_archive_loop_handles_backfill_failures_and_opt_in_hf(
@@ -939,7 +934,6 @@ def test_normattiva_loop_pauses_cleanly_at_stop_at_deadline(
             raise KeyboardInterrupt
 
     monkeypatch.setattr(runner, "run_normattiva_snapshot", fake_snapshot)
-    monkeypatch.setattr(runner, "send_alert", lambda *a, **kw: pytest.fail("Unexpected alert"))
     monkeypatch.setattr(runner.time, "sleep", fake_sleep)
 
     with pytest.raises(KeyboardInterrupt):
@@ -1171,3 +1165,132 @@ def test_normattiva_loop_logs_explicit_source_name(
             runner.run_normattiva_loop(str(tmp_path / "work"), tmp_path / "cache")
     assert "Next Normattiva check at " in caplog.text
 
+
+
+def test_gazzetta_watermark_tracks_reference_and_parser(monkeypatch, tmp_path):
+    import sqlite3
+    from italia_corpus import hf_publish
+
+    with sqlite3.connect(tmp_path / "archive.sqlite") as db:
+        db.execute("CREATE TABLE acts (url, status, record)")
+        act = {"urn": "urn:gu:1", "series": "sg", "articles": 1, "xml_sha256": "a" * 64}
+        db.execute("INSERT INTO acts VALUES ('url', 'complete', ?)", (json.dumps(act),))
+
+    def watermark():
+        return runner._archive_hf_watermark(tmp_path, "gazzetta", runner._normattiva_reference_path())
+
+    directory = tmp_path / "reference"
+    monkeypatch.setenv("NORMATTIVA_REFERENCE_PATH", str(directory))
+    assert runner._normattiva_reference_path() is None
+    original = watermark()
+    directory.mkdir()
+    reference = directory / hf_publish.IDENTITY_FILE
+    reference.write_text(json.dumps([["1", "2026-01-01", "urn:nir:1"]]))
+    assert runner._normattiva_reference_path() == reference
+    reconciled = watermark()
+    assert reconciled and original != reconciled
+    monkeypatch.setenv("NORMATTIVA_REFERENCE_PATH", str(reference))
+    assert watermark() == reconciled
+    reference.write_text(json.dumps([["1", "2026-01-01", "urn:nir:2"]]))
+    updated = watermark()
+    assert updated != reconciled
+    monkeypatch.setattr(runner, "__file__", str(tmp_path / "runner.py"))
+    for name in ("dataset.py", "gazzetta.py", "hf_publish.py"):
+        (tmp_path / name).write_text(name)
+    parser = watermark()
+    assert parser != updated
+    (tmp_path / "dataset.py").write_text("new chunking")
+    assert watermark() != parser
+
+
+def test_gazzetta_source_since_years_env_and_cli_parsing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from italia_corpus import cli, gazzetta_archive
+
+    # CLI tracks explicit vs default --since-year while keeping default parsed.since_year == 2000.
+    default_args = cli.build_parser().parse_args(["gazzetta", str(tmp_path)])
+    assert default_args.since_year == 2000
+    assert default_args.since_year_explicit is False
+    explicit_args = cli.build_parser().parse_args([
+        "gazzetta", str(tmp_path), "--since-year", "2026",
+        "--source-since-year", "testuale-regioni=1988",
+        "--source-since-year", "atto-serie_generale-originario=1861",
+    ])
+    assert explicit_args.since_year == 2026
+    assert explicit_args.since_year_explicit is True
+    assert cli._parse_source_since_years(explicit_args.source_since_year) == {
+        "testuale-regioni": 1988,
+        "atto-serie_generale-originario": 1861,
+    }
+    with pytest.raises(ValueError, match="--source-since-year"):
+        cli._parse_source_since_years(["testuale-regioni=1860"])
+
+    heartbeat = tmp_path / "heartbeat"
+    monkeypatch.setenv("HEARTBEAT_FILE", str(heartbeat))
+    monkeypatch.delenv("RUNNER_STATE_FILE", raising=False)
+    monkeypatch.setenv("GAZZETTA_CHECK_INTERVAL_SECONDS", "60")
+    monkeypatch.setenv("GAZZETTA_RETRY_DELAY_SECONDS", "10")
+    monkeypatch.setenv("GAZZETTA_RUN_AT", "")
+    monkeypatch.setenv("GAZZETTA_RUN_DAYS", "")
+    monkeypatch.setenv("GAZZETTA_STOP_AT", "")
+    monkeypatch.delenv("GAZZETTA_SINCE_YEAR", raising=False)
+    monkeypatch.setenv(
+        "GAZZETTA_SOURCE_SINCE_YEARS",
+        "testuale-serie_generale=2000,testuale-corte_costituzionale=1956,"
+        "testuale-regioni=1988,atto-serie_generale-originario=1861",
+    )
+    monkeypatch.delenv("GAZZETTA_PUBLISH_HF", raising=False)
+    monkeypatch.delenv("GAZZETTA_HF_DATASET_REPO", raising=False)
+
+    calls: list[dict[str, object]] = []
+
+    def fake_archive(destination: Path, **kwargs: object) -> dict[str, object]:
+        calls.append(dict(kwargs))
+        return {"downloaded_this_run": 0, "bounded_or_interrupted": False, "windows": []}
+
+    monkeypatch.setattr(gazzetta_archive, "archive", fake_archive)
+    monkeypatch.setattr(runner.time, "monotonic", lambda: 0.0)
+    _interrupt_on_sleep(monkeypatch)
+
+    with pytest.raises(KeyboardInterrupt):
+        runner.run_gazzetta_archive_loop(tmp_path / "acquisition")
+
+    assert len(calls) == 1
+    assert calls[0]["since_year"] is None
+    assert calls[0]["source_since_years"] == {
+        "testuale-serie_generale": 2000,
+        "testuale-corte_costituzionale": 1956,
+        "testuale-regioni": 1988,
+        "atto-serie_generale-originario": 1861,
+    }
+
+
+@pytest.mark.parametrize(
+    "bad_value",
+    [
+        "testuale-regioni",
+        "testuale-regioni=1860",
+        "testuale-regioni=abc",
+        "=1988",
+        "testuale-regioni=1988,",
+        "bad name=1988",
+    ],
+)
+def test_gazzetta_source_since_years_env_rejects_invalid_values(
+    monkeypatch: pytest.MonkeyPatch, bad_value: str,
+) -> None:
+    monkeypatch.setenv("GAZZETTA_SOURCE_SINCE_YEARS", bad_value)
+    with pytest.raises(SystemExit, match="GAZZETTA_SOURCE_SINCE_YEARS"):
+        runner._source_since_years_env("GAZZETTA_SOURCE_SINCE_YEARS", minimum=1861)
+
+
+@pytest.mark.parametrize("bad_year", ["1860", "abc", "-1"])
+def test_gazzetta_since_year_env_rejects_invalid_values(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, bad_year: str,
+) -> None:
+    monkeypatch.setenv("GAZZETTA_SINCE_YEAR", bad_year)
+    monkeypatch.delenv("GAZZETTA_PUBLISH_HF", raising=False)
+    monkeypatch.delenv("GAZZETTA_HF_DATASET_REPO", raising=False)
+    with pytest.raises(SystemExit, match="GAZZETTA_SINCE_YEAR"):
+        runner.run_gazzetta_archive_loop(tmp_path / "acquisition")

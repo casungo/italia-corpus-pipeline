@@ -68,7 +68,7 @@ def _worker_processes() -> int:
     raw = os.getenv("WORKER_PROCESSES", "2").strip()
     if not (raw.isascii() and raw.isdigit()) or int(raw) < 1:
         raise ValueError("WORKER_PROCESSES must be a positive integer")
-    return int(raw)
+    return min(int(raw), os.process_cpu_count() or 1)
 
 
 WORKER_PROCESSES = _worker_processes()

@@ -140,3 +140,22 @@ def test_explicit_repeal_must_cover_the_whole_act(notice: str) -> None:
     assert status(notice, "O") == "ignoto"
     assert status("Testo ancora presente.") == "vigente"
     assert status("((ARTICOLO ABROGATO DAL D.L. 1))") == "vigente"
+
+
+def test_named_attachment_articles_preserve_historical_wording() -> None:
+    root = parse_akn_xml((Path(__file__).parent / "fixtures/attachment_tables.akn").read_text())
+    body, stats = body_to_markdown(root, RefContext({}, "atti/a.md"))
+    assert body == """<a id="art-allegato-1" data-akn-name="article" data-derived="true"></a>
+## Art. Allegato 1
+
+Principi contabili.
+
+<a id="art-tabelle" data-akn-name="article" data-derived="true"></a>
+## Art. Tabelle
+
+Tabella A. Totale 53."""
+    assert stats.articles == count_akn_articles(root) == 2
+    legacy, old = body_to_markdown(root, RefContext({}, "atti/a.md"), historical=True)
+    assert old.articles == 0
+    assert same_wording("---\n---\n" + body, "---\n---\n" + legacy)
+    assert not same_wording("---\n---\n" + body.replace("53", "52"), "---\n---\n" + legacy)

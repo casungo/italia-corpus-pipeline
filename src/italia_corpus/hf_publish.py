@@ -12,11 +12,11 @@ from collections import deque
 from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import Future, ProcessPoolExecutor, ThreadPoolExecutor
 from contextlib import closing
-from importlib.resources import files
 from itertools import batched, groupby
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from .source_conditions import SOURCE_CONDITIONS_BYTES
 from .akn import RefContext, body_to_markdown, extract_frontmatter, parse_akn_xml
 from .config import WORKER_PROCESSES, logger
 from .converter import worker_mp_context
@@ -28,6 +28,7 @@ from .frontmatter import MissingFrontmatterError, ParseError, read_frontmatter
 from .gazzetta import normalize_gazzetta_xml
 
 CONFIGS = ("normattiva", "gazzetta", "eurlex")
+IDENTITY_FILE = "normattiva-identities.json"
 SPLITS = ("documents", "chunks")
 GAZZETTA_SERIES = ("sg", "s1", "s2", "s3")  # The two Serie Generale catalogs share sg.
 EURLEX_TYPES = ("R", "L", "D")
@@ -54,9 +55,28 @@ def hf_token() -> str:
     return ""
 
 
+def export_normattiva_identities(source: Path, destination: Path) -> None:
+    identities = normattiva_identity_index(source)
+    rows = sorted((code, day, urn) for (code, day), urns in identities.items() for urn in urns)
+    write_json(destination / IDENTITY_FILE, rows)
+
+
 def normattiva_identity_index(snapshot: Path) -> dict[tuple[str, str], set[str]]:
     """Index Normattiva acts by (codice_redazionale, data_pubblicazione) -> set of urn:nir."""
     identities: dict[tuple[str, str], set[str]] = {}
+    reference = snapshot if snapshot.is_file() else snapshot / IDENTITY_FILE
+    if reference.is_file() and reference.suffix == ".json":
+        records = load_json(reference)
+        if not isinstance(records, list):
+            raise ValueError("Invalid Normattiva identity list")
+        for row in records:
+            if not isinstance(row, list) or len(row) != 3 or not all(isinstance(v, str) for v in row):
+                raise ValueError("Invalid Normattiva identity")
+            code, day, urn = row
+            if code in ("", "null") or day in ("", "null") or not urn.startswith("urn:nir:"):
+                raise ValueError("Invalid Normattiva identity")
+            identities.setdefault((code, day), set()).add(urn)
+        return identities
     sqlite_path = snapshot.resolve() / "corpus.sqlite"
     if sqlite_path.is_file():
         with closing(sqlite3.connect(sqlite_path.as_uri() + "?mode=ro", uri=True)) as db:
@@ -1027,8 +1047,7 @@ def stage_hf(
             eurlex_types = _eurlex_types(stage / "eurlex")
             configs["eurlex"]["provenance"]["doc_types"] = eurlex_types
             write_json(stage / "eurlex" / "dataset.json", configs["eurlex"])
-        conditions = files("italia_corpus").joinpath(SOURCE_CONDITIONS)
-        (stage / SOURCE_CONDITIONS).write_bytes(conditions.read_bytes())
+        (stage / SOURCE_CONDITIONS).write_bytes(SOURCE_CONDITIONS_BYTES)
         (stage / "README.md").write_text(
             _card(set(configs), eurlex_types=eurlex_types), encoding="utf-8"
         )
@@ -1067,8 +1086,7 @@ def _verify_stage(destination: Path) -> dict[str, dict]:
             _card(set(configs), None, eurlex_types=declared),
         ):
             raise ValueError("Missing or invalid staged dataset card")
-        conditions = files("italia_corpus").joinpath(SOURCE_CONDITIONS)
-        if (destination / SOURCE_CONDITIONS).read_bytes() != conditions.read_bytes():
+        if (destination / SOURCE_CONDITIONS).read_bytes() != SOURCE_CONDITIONS_BYTES:
             raise ValueError("Invalid staged source conditions")
         return configs
     except (OSError, ValueError) as exc:

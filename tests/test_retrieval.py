@@ -118,6 +118,7 @@ def test_index_only_updates_sqlite_and_leaves_existing_exports_alone(tmp_path, m
         patch.setattr(dataset, "_export_records", forbid_exports)
         first = prepare_dataset(source, destination, index_only=True)
     assert first["chunks"] > 0
+    assert (destination / "SOURCE_CONDITIONS.md").read_bytes() == dataset.SOURCE_CONDITIONS_BYTES
     assert {file.name for file in destination.iterdir()} == {
         "search.sqlite", "SOURCE_CONDITIONS.md", "dataset.json",
     }
@@ -983,3 +984,27 @@ def test_retrieval_stem_expansion_citation_boost_or_fallback_float16_and_weighte
     assert sizes[f16_key] == sizes[f32_key] // 2
     sem_f16 = search(database, "capacità giuridica", mode="semantic", limit=2, encoder=f16)
     assert sem_f16 and any(r["document_urn"].endswith("1942-03-16;262") for r in sem_f16)
+
+
+@pytest.mark.parametrize("version, expected", [
+    (None, "2000-01-02"), ("2000-01-02", "2000-01-02"), ("2024-01-01", None),
+])
+def test_article_validity_precedence_in_both_chunk_formats(version, expected):
+    document = {
+        "urn": "urn:test", "entrata_in_vigore": "2000-01-02", "versione_data": version,
+        "text": (
+            '<a id="a" data-akn-name="article"></a>\n## Art. 1\nTesto.\n'
+            '<a id="b" data-akn-name="article"></a>\n## Art. 2\nTesto.\n'
+            '<a id="c" data-akn-name="article" data-valid-from="2019-01-01"></a>\n## Art. 3\nTesto.'
+        ),
+    }
+    history = {("urn:test", a): ("2002-01-01", "2010-01-01") for a in ("b", "c")}
+    chunks = list(chunk_records(document, article_validity=history))
+    columns = {key: [] for key in (*dataset.DOCUMENT_FIELDS, *dataset.CHUNK_FIELDS)}
+    total, known, _ = dataset.append_chunks_columnar(columns, document, article_validity=history)
+    assert (total, known) == (3, 2 + bool(expected))
+    assert columns["valid_from"] == [expected, "2002-01-01", "2019-01-01"]
+    assert columns["valid_to"] == [None, "2010-01-01", None]
+    assert columns["temporal_known"] == [bool(expected), True, True]
+    for key in ("valid_from", "valid_to", "temporal_known"):
+        assert columns[key] == [chunk[key] for chunk in chunks]

@@ -216,3 +216,12 @@ cython_debug/
 marimo/_static/
 marimo/_lsp/
 __marimo__/
+
+# Local acquisition and generated snapshots
+/gazzetta-data/
+/eurlex-data/
+/download-cache/
+/atti/
+/collections/
+*.zip
+*.zip.partial

@@ -9,9 +9,7 @@ dry-runs
 smoke-runs
 .venv
 tests
-docs
 AGENTS.md
-PRODUCT.md
 README.md
 LICENSE
 pyproject.toml

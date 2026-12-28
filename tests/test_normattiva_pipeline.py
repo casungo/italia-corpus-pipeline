@@ -1049,7 +1049,7 @@ def collection_download(tmp_path: Path, monkeypatch):
     ])
     monkeypatch.setattr(pipeline, "fetch_missing_sources", lambda *args: [])
     monkeypatch.setattr(pipeline, "validate_required_coverage", lambda *args: [])
-    monkeypatch.setattr(pipeline, "build_artifacts", lambda *args: [])
+    monkeypatch.setattr(pipeline, "build_artifacts", lambda *args, **kwargs: [])
     monkeypatch.delenv("GAZZETTA_SERIES", raising=False)
     return collection, calls, unavailable
 
@@ -1873,7 +1873,7 @@ def test_collection_counts_follow_membership_not_canonical_owner() -> None:
     assert report.converted == 1 and report.articles == 3
 
 
-@pytest.mark.parametrize("mode", ["dry_run", "publish", "gate_failure"])
+@pytest.mark.parametrize("mode", ["dry_run", "publish", "gate_failure", "report_failure"])
 def test_pipeline_carries_overlapping_fallbacks_without_order_loss(
     tmp_path: Path, monkeypatch, mode: str
 ) -> None:
@@ -1906,7 +1906,12 @@ def test_pipeline_carries_overlapping_fallbacks_without_order_loss(
     }})
     monkeypatch.setattr(pipeline, "fetch_missing_sources", lambda *args: [])
     monkeypatch.setattr(pipeline, "validate_required_coverage", lambda *args: [])
-    def build_artifacts(*args):
+    history_db = tmp_path / "work/download-cache/history/history.sqlite"
+    history_db.parent.mkdir(parents=True)
+    history_db.touch()
+
+    def build_artifacts(*args, **kwargs):
+        assert kwargs["history_db"] == history_db
         assert mode == "dry_run", "Git publication must skip GitHub release artifacts"
         return []
     monkeypatch.setattr(pipeline, "build_artifacts", build_artifacts)
@@ -1919,12 +1924,13 @@ def test_pipeline_carries_overlapping_fallbacks_without_order_loss(
     ))
     monkeypatch.setattr(pipeline, "stage_snapshot", lambda *args: ("snapshot-tag", "previous"))
     events = []
-    alerts = []
     monkeypatch.setattr(pipeline, "push_snapshot", lambda *args, **kw: events.append("pushed"))
-    monkeypatch.setattr(pipeline, "send_alert", lambda *args, **kw: alerts.append((args, kw)))
 
     def verify_snapshot(snapshot):
+        from italia_corpus.source_conditions import SOURCE_CONDITIONS_BYTES
+
         manifest = json.loads((snapshot / "manifest.json").read_text())
+        assert (snapshot / manifest["source_conditions"]).read_bytes() == SOURCE_CONDITIONS_BYTES
         index = json.loads((snapshot / "urn-index.json").read_text())["documents"]
         assert manifest["counts"]["acts"] == len(index) == len(manifest["files"]) == 2
         assert manifest["counts"]["articles"] == 2
@@ -1945,7 +1951,17 @@ def test_pipeline_carries_overlapping_fallbacks_without_order_loss(
             baseline=source, on_success=after_publish,
         )
 
-    if mode == "gate_failure":
+    if mode == "report_failure":
+        def fail_report(*args):
+            raise QualityGateError("render failed")
+
+        monkeypatch.setattr(pipeline, "validate_report", fail_report)
+        monkeypatch.setattr(pipeline, "validate_required_coverage",
+                            lambda *args: pytest.fail("coverage ran before report"))
+        with pytest.raises(QualityGateError, match="render failed"):
+            run_pipeline()
+        assert events == []
+    elif mode == "gate_failure":
         def fail_gate(*args):
             raise QualityGateError("test gate")
 
@@ -1959,12 +1975,7 @@ def test_pipeline_carries_overlapping_fallbacks_without_order_loss(
     else:
         assert not run_pipeline().exists()
         assert events == ["pushed", "callback"]
-
-    if mode == "dry_run":
-        assert alerts == []
-    else:
-        assert [args[0] for args, _ in alerts] == ["collection_fallback", "collection_fallback"]
-        assert [kw["details"]["collection"] for _, kw in alerts] == ["Bench", "Other"]
+    assert (tmp_path / "work/reference/normattiva-identities.json").exists() == (mode == "publish")
 
 
 def test_changed_editorial_code_keeps_published_paths_and_incoming_links(tmp_path: Path) -> None:
@@ -2176,9 +2187,12 @@ def test_worker_limit_rejects_invalid_values(monkeypatch, raw: str) -> None:
 
 def test_worker_limit_defaults_to_two_and_accepts_three(monkeypatch) -> None:
     from italia_corpus.config import _worker_processes
+    monkeypatch.setattr("os.process_cpu_count", lambda: 3)
     monkeypatch.delenv("WORKER_PROCESSES", raising=False)
     assert _worker_processes() == 2
     monkeypatch.setenv("WORKER_PROCESSES", "3")
+    assert _worker_processes() == 3
+    monkeypatch.setenv("WORKER_PROCESSES", "999")
     assert _worker_processes() == 3
 
 
@@ -2456,7 +2470,7 @@ def test_github_artifacts_follow_staging_and_rollback_follows_push(
     monkeypatch.setattr(pipeline, "get_or_create_repo", lambda *args: repo)
     monkeypatch.setattr(pipeline, "_collection_fingerprint", _fake_probe("etag", 1))
     monkeypatch.setattr(pipeline, "git", lambda *args, **kwargs: None)
-    monkeypatch.setattr(pipeline, "build_artifacts", lambda *args: events.append("artifacts") or [])
+    monkeypatch.setattr(pipeline, "build_artifacts", lambda *args, **kwargs: events.append("artifacts") or [])
     monkeypatch.setattr(pipeline, "build_legacy_archive", lambda *args: None)
     monkeypatch.setattr(pipeline, "rollback_snapshot", lambda *args: events.append("rollback"))
 
@@ -2903,7 +2917,7 @@ def test_publish_normattiva_snapshot_stops_cleanly_at_deadline_and_keeps_checkpo
     monkeypatch.setattr(pipeline, "fetch_predefined_collections", lambda: [col1, col2])
     monkeypatch.setattr(pipeline, "fetch_missing_sources", lambda *args: [])
     monkeypatch.setattr(pipeline, "validate_required_coverage", lambda *args: [])
-    monkeypatch.setattr(pipeline, "build_artifacts", lambda *args: [])
+    monkeypatch.setattr(pipeline, "build_artifacts", lambda *args, **kwargs: [])
     monkeypatch.delenv("GAZZETTA_SERIES", raising=False)
 
     cache = tmp_path / "cache"
@@ -3383,8 +3397,10 @@ def test_discovery_checkpoint_persists_member_meta_and_finds_latest(tmp_path: Pa
     assert len(restored.candidates) == 2
 
 
-def test_build_sqlite_populates_article_validity_from_history_and_entry_into_force(tmp_path: Path) -> None:
-    from italia_corpus import history, snapshot as snapshots
+def test_article_validity_from_history_and_entry_into_force(tmp_path: Path) -> None:
+    import pyarrow.parquet as pq
+    import zstandard
+    from italia_corpus import hf_publish, history, snapshot as snapshots
 
     snap = tmp_path / "snap"
     (snap / "atti").mkdir(parents=True)
@@ -3436,3 +3452,82 @@ def test_build_sqlite_populates_article_validity_from_history_and_entry_into_for
     assert rows[f"{urn_hist}#art-1"] == "2000-01-15"
     assert rows[f"{urn_hist}#art-2"] == "2022-06-01"
     assert rows[f"{urn_eif}#art-1"] == "2023-04-01"
+
+    artifacts = tmp_path / "artifacts"
+    for name in ("manifest.json", "urn-index.json", "delta.json", "SOURCE_CONDITIONS.md"):
+        (snap / name).write_text("{}")
+    snapshots.build_artifacts(snap, artifacts, history_db=hist_db)
+    with sqlite3.connect(artifacts / "corpus.sqlite") as db:
+        assert dict(db.execute("SELECT document_urn || '#' || anchor, valid_from FROM articles")) == rows
+    with zstandard.open(artifacts / "chunks.jsonl.zst", "rt") as stream:
+        json_chunks = [json.loads(line) for line in stream]
+    for chunks in (json_chunks, pq.read_table(artifacts / "chunks.parquet").to_pylist()):
+        assert {c["document_urn"] + "#" + c["anchor"]: c["valid_from"] for c in chunks} == rows
+        assert all(c["temporal_known"] is True for c in chunks)
+    stage = tmp_path / "stage"
+    configs = hf_publish.stage_hf(stage, snapshot=snap, normattiva_artifacts=artifacts)
+    assert configs["normattiva"]["passages_with_known_start"] == 3
+    assert pq.read_table(stage / "normattiva/chunks.parquet")["valid_from"].to_pylist() == [
+        "2000-01-15", "2022-06-01", "2023-04-01",
+    ]
+
+
+@pytest.mark.parametrize("change", [
+    {"reason": " "}, {"expires": "2999-02-30"}, {"expires": "never"},
+    {"expected_value": True}, {"expected_value": [""]}, {"metric": None},
+    {"collection": ""}, {"message": " "},
+])
+def test_malformed_quality_exception_blocks_publication(tmp_path, change):
+    path = tmp_path / "exceptions.json"
+    row = dict(metric="articles", collection="*", expected_value=1,
+               reason="upstream correction", expires="2999-01-01")
+    path.write_text(json.dumps([row | change]))
+    with pytest.raises(QualityGateError, match="invalid quality exception"):
+        validate_report(ConversionReport(), exceptions_path=path)
+
+
+def test_constitution_requires_its_urn_even_when_editorial_code_matches(tmp_path):
+    requirements = Path(__file__).parents[1] / "coverage-requirements.json"
+    rows = json.loads(requirements.read_text())["required"]
+    row, = [r for r in rows if r["codice_redazionale"] == "047U0001"]
+    assert row["urn"] == "urn:nir:stato:costituzione"
+    assert row["min_articles"] >= 139 and "required_anchors" not in row
+    path = tmp_path / "coverage.json"
+    path.write_text(json.dumps({"required": [row]}))
+    report = ConversionReport()
+    report.document_articles["atti/047U0001.md"] = 139
+    report.document_urns["atti/047U0001.md"] = "urn:nir:stato:legge.costituzionale:1947-01-01;1"
+    with pytest.raises(QualityGateError, match="required URN missing"):
+        validate_required_coverage(report, path)
+    report.document_urns["atti/047U0001-other.md"] = row["urn"]
+    report.document_articles["atti/047U0001-other.md"] = 139
+    assert validate_required_coverage(report, path) == []
+
+
+def test_removed_files_exception_counts_paths_even_for_colliding_codes(tmp_path):
+    report = ConversionReport(converted=1, urns=1, editorial_codes=1)
+    report.hashes["atti/047U0001.md"] = "current"
+    previous = {"files": {"atti/047U0001-123456789abc.md": "first", "atti/B.md": "second"}}
+    path = tmp_path / "exceptions.json"
+    row = dict(metric="removed_files", collection="*", expected_value=1,
+               reason="retired duplicate", expires="2999-01-01")
+    path.write_text(json.dumps([row]))
+    with pytest.raises(QualityGateError, match="047U0001-123456789abc"):
+        validate_report(report, previous, path)
+    report.hashes["atti/B.md"] = "second"
+    validate_report(report, previous, path)
+
+
+def test_supplemental_coverage_uses_structural_minimums():
+    from italia_corpus.supplemental import SOURCES
+
+    requirements = Path(__file__).parents[1] / "coverage-requirements.json"
+    rows = json.loads(requirements.read_text())["required"]
+    minima = {source["code"]: int(source["min_articles"]) for source in SOURCES}
+    for row in rows:
+        code = row["codice_redazionale"]
+        assert type(row["min_articles"]) is int
+        assert row["min_articles"] >= minima.get(code, 1)
+        # Keep the existing issue #3 checks for the two codes.
+        if code not in {"030U1398", "042U0262"}:
+            assert "required_anchors" not in row

@@ -15,6 +15,7 @@ from dataclasses import fields
 from itertools import batched
 from pathlib import Path
 
+from .source_conditions import SOURCE_CONDITIONS_BYTES
 from .akn import AknFrontmatter, _anchor_tag, _iso_date, format_frontmatter
 from .config import WORKER_PROCESSES
 from .frontmatter import parse_frontmatter, read_frontmatter
@@ -209,13 +210,24 @@ def document_records(snapshot: Path, *, include_originals: bool = True) -> Itera
         }
 
 
-def article_records(document: dict) -> Iterator[dict]:
+type ArticleValidity = dict[tuple[str, str], tuple[str | None, str | None]]
+
+
+def fallback_valid_from(document: dict) -> str | None:
+    entry = _iso_date(document.get("entrata_in_vigore"))
+    return entry if document.get("versione_data") in (None, "null", entry) else None
+
+
+def article_records(
+    document: dict, *, article_validity: ArticleValidity | None = None,
+) -> Iterator[dict]:
     body = document["text"]
     matches = list(ARTICLE.finditer(body)) if 'data-akn-name="article"' in body else []
     if not matches:
         yield {"anchor": "documento", "version": 1, "valid_from": None,
                "valid_to": None, "text": body, "kind": "document"}
         return
+    fallback = fallback_valid_from(document)
     versions: dict[str, int] = {}
     preamble = body[:matches[0].start()].strip()
     if preamble:
@@ -228,8 +240,12 @@ def article_records(document: dict) -> Iterator[dict]:
         anchor = match[1]
         version = versions.get(anchor, 0) + 1
         versions[anchor] = version
+        start, stop = match[2], match[3]
+        if start is None and article_validity and document.get("urn"):
+            start, end_date = article_validity.get((document["urn"], anchor), (None, None))
+            stop = stop or end_date
         yield {"anchor": anchor, "version": version,
-               "valid_from": _iso_date(match[2]), "valid_to": _iso_date(match[3]),
+               "valid_from": _iso_date(start or fallback), "valid_to": _iso_date(stop),
                "text": body[match.end():end].strip(), "kind": "article"}
 
 
@@ -309,7 +325,10 @@ def _document_title(document: dict) -> str:
     ) if x)
 
 
-def chunk_records(document: dict, max_chars: int = DEFAULT_CHUNK_MAX_CHARS) -> Iterator[dict]:
+def chunk_records(
+    document: dict, max_chars: int = DEFAULT_CHUNK_MAX_CHARS,
+    *, article_validity: ArticleValidity | None = None,
+) -> Iterator[dict]:
     if max_chars < 100:
         raise ValueError("max_chars must be at least 100")
     title = _document_title(document)
@@ -318,7 +337,7 @@ def chunk_records(document: dict, max_chars: int = DEFAULT_CHUNK_MAX_CHARS) -> I
     source_url = document.get("fonte_url")
     base_hash = hashlib.sha256((title + "\n").encode("utf-8"))
     metadata = {key: value for key, value in document.items() if key != "text"}
-    for article in article_records(document):
+    for article in article_records(document, article_validity=article_validity):
         text = _clean_article_text(article["text"])
         article_metadata = metadata | article
         anchor = article["anchor"]
@@ -343,6 +362,7 @@ def append_chunks_columnar(
     columns: dict[str, list],
     document: dict,
     max_chars: int = DEFAULT_CHUNK_MAX_CHARS,
+    *, article_validity: ArticleValidity | None = None,
 ) -> tuple[int, int, int]:
     """Append a document's chunks directly into columnar lists.
 
@@ -371,7 +391,7 @@ def append_chunks_columnar(
     known_start = 0
     text_bytes = 0
 
-    for article in article_records(document):
+    for article in article_records(document, article_validity=article_validity):
         text = _clean_article_text(article["text"])
         cont_prefix = _article_heading_prefix(text, max_chars)
         pieces = list(_pieces(text, max_chars, continuation_prefix=cont_prefix))
@@ -686,7 +706,7 @@ def prepare_dataset(
     changed = documents = 0
     with open_index(database) as db, ExitStack() as exports:
         db.execute("INSERT OR REPLACE INTO index_meta VALUES ('dataset_ready','false')")
-        configuration = json.dumps({"schema": 2, "max_chars": max_chars}, sort_keys=True)
+        configuration = json.dumps({"schema": 3, "max_chars": max_chars}, sort_keys=True)
         old = db.execute("SELECT value FROM index_meta WHERE key='chunking'").fetchone()
         rebuild = old is None or old[0] != configuration
         storage = db.execute("SELECT value FROM index_meta WHERE key='storage_schema'").fetchone()
@@ -794,12 +814,8 @@ def prepare_dataset(
               "passages_with_known_start": known,
               "passages_with_unknown_start": chunks - known,
               "source_conditions": "SOURCE_CONDITIONS.md"}
-    from importlib.resources import files
 
-    (destination / "SOURCE_CONDITIONS.md").write_text(
-        files("italia_corpus").joinpath("SOURCE_CONDITIONS.md").read_text(encoding="utf-8"),
-        encoding="utf-8",
-    )
+    (destination / "SOURCE_CONDITIONS.md").write_bytes(SOURCE_CONDITIONS_BYTES)
     write_json(destination / "dataset.json", result)
     with open_index(database) as db:
         db.execute("INSERT OR REPLACE INTO index_meta VALUES ('dataset_ready','true')")

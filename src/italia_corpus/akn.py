@@ -76,6 +76,10 @@ def attached_article(
     if _local(el.tag) != "doc":
         return None
     name = el.get("name", "")
+    if not historical and re.fullmatch(r"Tabelle|Allegato [0-9]+", name):
+        body = el.find("akn:mainBody", NS)
+        if body is not None and body.find(".//akn:article", NS) is None and _text(body):
+            return f"art-{_slug(name)}", f"Art. {name}", True
     match = _ATTACHED_ARTICLE.match(name)
     if match:
         title, number = match.group("title", "number")

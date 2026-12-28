@@ -58,7 +58,7 @@ def test_rss_upgrades_official_http_links_and_preserves_series(tmp_path, monkeyp
         ga.canonical_url('http://evil.test/a')
 
 
-def test_archive_discovers_only_the_three_non_redundant_normative_text_catalogs_by_default(tmp_path, monkeypatch):
+def test_archive_discovers_the_four_normative_text_catalogs_by_default(tmp_path, monkeypatch):
     seed_paths = (
         "/ricerca/atto/serie_generale/originario?normativi=true",
         "/ricerca/testuale/serie_generale",
@@ -69,9 +69,12 @@ def test_archive_discovers_only_the_three_non_redundant_normative_text_catalogs_
         "/ricerca/pdf/serie_generale/3/0/0",
     )
     expected_ids = (
-        "testuale-serie_generale", "testuale-corte_costituzionale", "testuale-regioni",
+        "testuale-serie_generale",
+        "testuale-corte_costituzionale",
+        "testuale-regioni",
+        "atto-serie_generale-originario",
     )
-    default_seeds = {ga.BASE + seed_paths[i] for i in (1, 2, 4)}
+    default_seeds = {ga.BASE + seed_paths[i] for i in (0, 1, 2, 4)}
     year = datetime.now(timezone.utc).year
     requested = []
 
@@ -93,10 +96,11 @@ def test_archive_discovers_only_the_three_non_redundant_normative_text_catalogs_
     assert ga.NORMATIVE_TEXT_SOURCES == expected_ids
     assert result["requested"]["kinds"] == ["text"]
     assert result["requested"]["sources"] == list(expected_ids)
-    assert result["requested_source_years"] == 3
+    assert result["requested"]["source_since_years"] == dict.fromkeys(expected_ids, year)
+    assert result["requested_source_years"] == 4
     assert requested[:2] == ["/homePostLogin", "/homeArchivi"]
-    assert set(requested[2:5]) == default_seeds
-    assert requested[5:] == [ga.BASE + f"/rss/{code}" for code in ("SG", "S1", "S3")]
+    assert set(requested[2:6]) == default_seeds
+    assert requested[6:] == [ga.BASE + f"/rss/{code}" for code in ("SG", "S1", "S3")]
 
     requested.clear()
     ga.archive(tmp_path, since_year=year, source_filter=("testuale-concorsi",))
@@ -112,6 +116,81 @@ def test_archive_discovers_only_the_three_non_redundant_normative_text_catalogs_
     assert set(requested[2:]) == {ga.BASE + seed for seed in seed_paths}
 
 
+def test_default_normative_profile_applies_per_source_since_years_and_records_status(tmp_path, monkeypatch):
+    sources = [
+        {"id": "testuale-serie_generale", "kind": "text", "series": "sg", "mode": "issues",
+         "url": ga.BASE + "/ricerca/testuale/serie_generale", "action": ga.BASE + "/do/sg",
+         "years": [1999, 2000, 2001]},
+        {"id": "testuale-corte_costituzionale", "kind": "text", "series": "s1", "mode": "issues",
+         "url": ga.BASE + "/ricerca/testuale/corte_costituzionale", "action": ga.BASE + "/do/s1",
+         "years": [1955, 1956, 2001]},
+        {"id": "testuale-regioni", "kind": "text", "series": "s3", "mode": "issues",
+         "url": ga.BASE + "/ricerca/testuale/regioni", "action": ga.BASE + "/do/s3",
+         "years": [1987, 1988, 2001]},
+        {"id": "atto-serie_generale-originario", "kind": "text", "series": "sg", "mode": "acts",
+         "url": ga.BASE + "/ricerca/atto/serie_generale/originario?normativi=true", "action": ga.BASE + "/do/atto",
+         "years": [1861, 1955, 2001]},
+    ]
+    discovered: list[tuple[str, int]] = []
+    monkeypatch.setattr(ga, "discover_sources", lambda c, **kw: sources)
+    monkeypatch.setattr(ga, "rss_updates", lambda c, **kw: {})
+    monkeypatch.setattr(
+        ga, "_discover_window",
+        lambda collector, source, year, current_year, deadline_monotonic=None: (
+            discovered.append((source["id"], year)) or {}
+        ),
+    )
+
+    result = ga.archive(tmp_path, until_year=2001, text_workers=1)
+    expected_since = {
+        "testuale-serie_generale": 2000,
+        "testuale-corte_costituzionale": 1956,
+        "testuale-regioni": 1988,
+        "atto-serie_generale-originario": 1861,
+    }
+    assert ga.NORMATIVE_SOURCE_SINCE_YEARS == expected_since
+    assert result["requested"]["since_year"] == 2000
+    assert result["requested"]["source_since_years"] == expected_since
+    status = json.loads((tmp_path / "archive-status.json").read_text())
+    assert status["requested"]["source_since_years"] == expected_since
+    assert sorted(discovered) == sorted([
+        ("testuale-serie_generale", 2000),
+        ("testuale-serie_generale", 2001),
+        ("testuale-corte_costituzionale", 1956),
+        ("testuale-corte_costituzionale", 2001),
+        ("testuale-regioni", 1988),
+        ("testuale-regioni", 2001),
+        ("atto-serie_generale-originario", 1861),
+        ("atto-serie_generale-originario", 1955),
+        ("atto-serie_generale-originario", 2001),
+    ])
+
+    # Explicit source_since_years overrides selected sources and falls back to since_year.
+    discovered.clear()
+    override = ga.archive(
+        tmp_path / "override",
+        since_year=2001,
+        until_year=2001,
+        source_since_years={"testuale-regioni": 1988},
+        text_workers=1,
+    )
+    assert override["requested"]["source_since_years"] == {
+        "testuale-serie_generale": 2001,
+        "testuale-corte_costituzionale": 2001,
+        "testuale-regioni": 1988,
+        "atto-serie_generale-originario": 2001,
+    }
+    assert ("testuale-regioni", 1988) in discovered
+    assert ("testuale-corte_costituzionale", 1956) not in discovered
+
+    with pytest.raises(ValueError, match="invalid source_since_years"):
+        ga.archive(tmp_path / "bad", source_since_years={"testuale-regioni": 1860})
+    with pytest.raises(ValueError, match="invalid source_since_years"):
+        ga.archive(tmp_path / "bad2", source_since_years={"": 2000})
+    with pytest.raises(ValueError, match="invalid source_since_years"):
+        ga.archive(tmp_path / "bad3", source_since_years={"testuale-regioni": True})  # type: ignore[dict-item]
+
+
 def test_http_200_rejection_is_never_cached(tmp_path, monkeypatch):
     c = Collector(tmp_path)
     class Response:
@@ -125,7 +204,12 @@ def test_http_200_rejection_is_never_cached(tmp_path, monkeypatch):
     assert not list(c.cache.iterdir())
 
 
-def test_streamed_download_rejects_truncation_without_publishing_partial(tmp_path, monkeypatch):
+@pytest.mark.parametrize("error", ["truncated", "1 GiB"])
+def test_streamed_download_rejects_invalid_size_without_publishing_partial(tmp_path, monkeypatch, error):
+    class OversizedBlock(bytes):
+        def __len__(self):
+            return 1024**3 + 1
+
     c = Collector(tmp_path)
     class Response:
         is_redirect = False
@@ -136,9 +220,9 @@ def test_streamed_download_rejects_truncation_without_publishing_partial(tmp_pat
         def raise_for_status(self):
             pass
         def iter_content(self, size):
-            yield b'%PDF-1.7\ntruncated'
+            yield OversizedBlock(b'%PDF-1.7') if error == '1 GiB' else b'%PDF-1.7\ntruncated'
     monkeypatch.setattr(c.session, 'get', lambda *a, **kw: Response())
-    with pytest.raises(ValueError, match='truncated'):
+    with pytest.raises(ValueError, match=error):
         ga.download_publication(c, ga.BASE+'/do/gazzetta/downloadPdf?a=1', 'pdf')
     assert not list((tmp_path/'publications').iterdir())
 
@@ -1153,3 +1237,27 @@ def test_prune_http_cache_and_compact_archive_db(tmp_path):
         assert saved["resources"] == [
             {"url": "https://www.gazzettaufficiale.it/c.pdf", "format": "pdf"}
         ]
+
+
+def test_low_space_pauses_before_download(tmp_path, monkeypatch):
+    year = datetime.now(timezone.utc).year
+    calls, _ = setup_archive(tmp_path, monkeypatch, year)
+    monkeypatch.setattr(ga.shutil, "disk_usage", lambda p: SimpleNamespace(free=20 * 1024**3 - 1))
+    result = ga.archive(tmp_path, since_year=year, kinds=("pdf",))
+    assert result["bounded_or_interrupted"] and result["windows"][0]["status"] == "failed"
+    assert not calls
+    assert (tmp_path / "archive.sqlite").is_file()
+    assert (tmp_path / "SOURCE_CONDITIONS.md").read_bytes() == ga.SOURCE_CONDITIONS_BYTES
+
+
+def test_redirect_cannot_download_signed_publication(tmp_path, monkeypatch):
+    collector = Collector(tmp_path)
+    url = ga.BASE + "/do/gazzetta/downloadPdf?estensione=pdf"
+
+    def redirect(request_url, **kwargs):
+        assert request_url == url
+        return http_response(url, 302, location=url + "&estensione=pdf.P7M")
+
+    monkeypatch.setattr(collector.session, "get", redirect)
+    with pytest.raises(ValueError, match="unsigned PDF"):
+        ga.download_publication(collector, url, "pdf")

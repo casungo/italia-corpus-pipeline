@@ -1,0 +1,9 @@
+<akomaNtoso xmlns="http://docs.oasis-open.org/legaldocml/ns/akn/3.0">
+  <act>
+    <attachments>
+      <attachment><doc name="Allegato 1"><mainBody><paragraph><content><p>Principi contabili.</p></content></paragraph></mainBody></doc></attachment>
+      <attachment><doc name="Tabelle"><mainBody><paragraph><content><p>Tabella A. Totale 53.</p></content></paragraph></mainBody></doc></attachment>
+      <attachment><doc name="Tabelle"><mainBody/></doc></attachment>
+    </attachments>
+  </act>
+</akomaNtoso>

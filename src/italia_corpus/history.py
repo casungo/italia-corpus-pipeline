@@ -626,7 +626,9 @@ def _confirm_latest(
         direct_plain = _plain(_body("---\n---\n" + body))
         multi_same = _plain(_body(multi_md)) == direct_plain
         current_same = _plain(_body(current_md)) == direct_plain
-        if multi_same and not current_same:
+        # When both renditions have exactly the exported wording, preserve
+        # the dated M rendition. The two requested exports must still agree.
+        if multi_same and (not current_same or len(set(evidence.values())) == 1):
             return latest, {"selected": "M", "direct": evidence, "difference": "wording rendition"}
         if current_same and not multi_same:
             return (day, code, event, current[1], current[2], current[3]), {
@@ -1026,7 +1028,7 @@ def _timeline(
             # The fac-simile may re-render the same text, carry an envelope or
             # announce a graphic attachment; anything else is a substantive
             # difference between the renditions, tolerated only by a reviewed,
-            # unexpired exception (history_review.REVIEWED_EXCEPTIONS).
+            # exact source pair (history_review.REVIEWED_EXCEPTIONS).
             original = db.execute(
                 "SELECT rowid,markdown_sha256,source_sha256 FROM versions "
                 "WHERE urn=? AND code=? AND publication=? AND archive=?",
@@ -1043,7 +1045,8 @@ def _timeline(
                 reviewed = reviewed_exception(original[2], multi[0], today)
                 if reviewed is None:
                     raise QualityGateError(f"Original text mismatch for {code} ({identity[0]})")
-                review_expiries.append(reviewed["expires"])
+                if expiry := reviewed.get("expires"):
+                    review_expiries.append(expiry)
                 reconciliation = "eccezione_revisionata"
             active[0] = (*active[0][:3], originals[identity], original[0], original[1])
             original_source = "O"

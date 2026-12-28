@@ -15,6 +15,7 @@ from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from contextlib import closing
 from datetime import date, datetime
 from itertools import batched, combinations
+from os.path import commonprefix
 from pathlib import Path
 from zipfile import BadZipFile, ZipFile
 
@@ -27,6 +28,7 @@ from .history import (
     START,
     ActKey,
     Stems,
+    _direct_exporter,
     _history_body,
     _identities,
     _index_members,
@@ -43,6 +45,7 @@ from .history import (
 )
 from .history_review import (
     CATALOG_EXCEPTIONS,
+    DIRECT_OVERLAPS,
     OVERLAP_EXCEPTIONS,
     REVIEWED_RENDITIONS,
     OverlapSource,
@@ -56,7 +59,7 @@ from .snapshot import QualityGateError, sha256_file
 
 REF = "refs/heads/history"
 CANDIDATE = "refs/italia-corpus/candidate"
-PLAN_VERSION = 3
+PLAN_VERSION = 4
 _REPACK_FULL_THRESHOLD = 20
 _HEADING_ANCHOR = re.compile(r'^<a id="([^"]+)"[^\n]*></a>$', re.M)
 _PROMULGATING_AUTHORITY = re.compile(r"\s*(?:IL|LA) (?:PRESIDENTE|MINISTR[OA])\b", re.I)
@@ -439,6 +442,95 @@ def _missing_preamble(complete: str, original_only: str) -> bool:
     )
 
 
+def _confirmed_passage(left: str, right: str, export: str) -> int | None:
+    """Bound the entire difference by two unique, ordered runs of shared text."""
+    start = len(commonprefix((left, right)))
+    end = len(commonprefix((left[::-1], right[::-1])))
+    if min(start, end) < 30 or start + end > min(len(left), len(right)):
+        return None
+    before, after = left[start - 30:start], left[-end:][:30]
+    for text in (left, right, export):
+        if any(text.find(marker) != text.rfind(marker) or marker not in text
+               for marker in (before, after)):
+            return None
+    for i, text in enumerate((left, right)):
+        if before + text[start:-end] + after in export:
+            return i
+    return None
+
+
+def _confirmed_sections(first: str, second: str, direct: str) -> int | None:
+    """Require one source to agree with the export at every disputed anchor."""
+    parts = [_HEADING_ANCHOR.split(text) for text in (first, second, direct)]
+    anchors = parts[0][1::2]
+    # Direct exports may spell unrelated anchors differently (e.g. art. 2409).
+    # Both archives must have identical order. Each disputed section must be
+    # unique and at the same position in all three texts.
+    exported = parts[2][1::2]
+    if not anchors or anchors != parts[1][1::2] or len(exported) != len(anchors):
+        return None
+    selected = None
+    for i, (a, b, export) in enumerate(zip(*(p[::2] for p in parts), strict=True)):
+        if a == b:
+            continue
+        left, right, evidence = (_rendition(_body("---\n---\n" + s)) for s in (a, b, export))
+        if left == right:
+            continue
+        if i:
+            anchor = anchors[i - 1]
+            if exported[i - 1] != anchor or anchors.count(anchor) != 1 or exported.count(anchor) != 1:
+                return None
+        match: int | None
+        if evidence == left:
+            match = 0
+        elif evidence == right:
+            match = 1
+        else:
+            match = _confirmed_passage(left, right, evidence)
+            if match is None:
+                return None
+        if selected is not None and selected != match:
+            return None
+        selected = match
+    return selected
+
+
+def _direct_overlap(
+    db: sqlite3.Connection,
+    directory: Path,
+    download: bool,
+    identity: ActKey,
+    day: str,
+    code: str,
+    rows: tuple[int, int],
+    sources: dict[int, OverlapSource],
+) -> tuple[int, str]:
+    directory.mkdir(parents=True, exist_ok=True)
+    (member,) = db.execute("SELECT member FROM versions WHERE rowid=?", (rows[0],)).fetchone()
+    load = _direct_exporter(directory, download, "overlaps", identity, {}, "overlaps", code, member)
+    body, digest = load(day)
+    exact = [row for row in rows if sources[row][1] == digest]
+    if len(exact) == 1:
+        return exact[0], digest
+    first, second = (_history_body(read_version_blob(db, row)) for row in rows)
+    rendered = _rendition(_body("---\n---\n" + body))
+    matches = [
+        row for row, text in zip(rows, (first, second), strict=True)
+        if _rendition(_body("---\n---\n" + text)) == rendered
+    ]
+    if len(matches) == 1:
+        return matches[0], digest
+    choice = _confirmed_sections(first, second, body)
+    if choice is None:
+        raise QualityGateError(f"Conflicting collections for {identity[0]} on {day}")
+    return rows[choice], digest
+
+
+def _arbitration_digest(pairs: list[tuple[str, str]]) -> str:
+    payload = json.dumps(sorted(pairs), separators=(",", ":"))
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
 def _resolve_overlap(
     db: sqlite3.Connection,
     identity: ActKey,
@@ -446,6 +538,10 @@ def _resolve_overlap(
     candidates: list[OverlapCandidate],
     reconciled_originals: dict[int, str],
     today: date,
+    direct: Path,
+    download: bool,
+    previous: list[dict],
+    arbitrations: dict[str, list[tuple[str, str]]],
 ) -> tuple[HistoryEvent, list[dict]]:
     stamps = {item[0] for _, _, item in candidates if len(item[0]) > 10}
     if len(stamps) > 1:
@@ -503,8 +599,18 @@ def _resolve_overlap(
                     if _missing_preamble(full, short):
                         selection, reason = complete, "preambolo"
                         break
+        cached = None
+        if a != b and identity[1] in DIRECT_OVERLAPS:
+            # The prior report is an untrusted cache. Rebuild the directional
+            # pin from SQLite and verify the entire act before returning a plan.
+            cached = next((
+                item for item in previous
+                if item.get("class") in {"export_akn", "eccezione_revisionata"}
+                and item.get("sources") == {a: sources[x][1], b: sources[y][1]}
+                and item.get("selected") in (a, b)
+            ), None)
         if (
-            a != b and reason is None and left[2] == right[2]
+            a != b and reason is None and not cached and left[2] == right[2]
             and a_archive[-2:] in {"-M", "-O"} and b_archive[-2:] in {"-M", "-O"}
         ):
             for rowid in (x, y):
@@ -517,7 +623,7 @@ def _resolve_overlap(
             if (
                 reviewed_rendition is not None
                 and reviewed_rendition.mode in {"pin", "adopt"}
-                and reviewed_rendition.expires >= today
+                and (reviewed_rendition.expires is None or reviewed_rendition.expires >= today)
             ):
                 x_wording = wording_sha256("---\n---\n" + bodies[x])
                 y_wording = wording_sha256("---\n---\n" + bodies[y])
@@ -541,9 +647,21 @@ def _resolve_overlap(
             for winner, loser in ((x, y), (y, x)):
                 pin = overlap_digest((identity, day, sources[winner], sources[loser]))
                 reviewed = OVERLAP_EXCEPTIONS.get(pin)
-                if reviewed and reviewed.expires >= today:
+                if reviewed and (reviewed.expires is None or reviewed.expires >= today):
                     selection, reason, review = winner, "eccezione_revisionata", reviewed
                     break
+        if reason is None and a != b and identity[1] in DIRECT_OVERLAPS:
+            if cached:
+                selection = x if cached["selected"] == a else y
+                evidence = cached.get("evidence_sha256", sources[selection][1])
+            else:
+                selection, evidence = _direct_overlap(
+                    db, direct, download, identity, day, left[1], (x, y), sources,
+                )
+            loser = y if selection == x else x
+            pin = overlap_digest((identity, day, sources[selection], sources[loser]))
+            arbitrations.setdefault(identity[1], []).append((pin, evidence))
+            reason = "export_akn"
         if reason is None:
             raise QualityGateError(
                 f"Conflicting collections for {identity[0]} ({identity[1]}) on {day}: "
@@ -553,18 +671,21 @@ def _resolve_overlap(
         if selection is not None:
             rejected.add(y if selection == x else x)
             decision["selected"] = a if selection == x else b
-        if review is not None:
-            decision.update(reason=review.reason, expires=review.expires.isoformat())
+        if reason == "export_akn":
+            decision.update(sources={a: sources[x][1], b: sources[y][1]}, evidence_sha256=evidence)
+        elif review is not None:
+            decision["reason"] = review.reason
+            if review.expires:
+                decision["expires"] = review.expires.isoformat()
             decision["sources"] = {a: sources[x][1], b: sources[y][1]}
             if review.reference:
                 decision["reference"] = review.reference
             if review.evidence_sha256:
                 decision["evidence_sha256"] = review.evidence_sha256
         elif pinned_review is not None:
-            decision.update(
-                reason=pinned_review.reason,
-                expires=pinned_review.expires.isoformat(),
-            )
+            decision["reason"] = pinned_review.reason
+            if pinned_review.expires:
+                decision["expires"] = pinned_review.expires.isoformat()
         decisions.append(decision)
     available = [item for _, _, item in candidates if item[3] not in rejected]
     if not available:
@@ -581,6 +702,7 @@ def _plan(
     download: bool,
     fingerprints: dict,
     assigned: Stems,
+    previous_overlaps: dict | None = None,
 ) -> tuple[list[tuple], dict]:
     report: dict = {
         "until": str(until), "plan_version": PLAN_VERSION, "collections": {},
@@ -604,6 +726,7 @@ def _plan(
             try:
                 with ZipFile(path) as source:
                     names = _members(source)
+                    directories = {m.filename for m in source.infolist() if m.is_dir()}
             except BadZipFile as exc:
                 raise QualityGateError(f"{name}-{kind}: invalid ZIP archive") from exc
             indexed_names = [member for (member,) in db.execute(
@@ -617,9 +740,12 @@ def _plan(
             count = fingerprints.get(archive, {}).get("numero_atti", 0)
             if len(members) < count:
                 exception = CATALOG_EXCEPTIONS.get((name, kind))
+                empty = directories - {member.rpartition("/")[0] + "/" for member in names}
                 if (
                     exception is None
-                    or exception.expires < today
+                    or (exception.expires is not None and exception.expires < today)
+                    or empty != exception.empty_directories
+                    or (exception.expires is None and len(empty) != exception.shortfall)
                     or count - len(members) != exception.shortfall
                     or len(members) < exception.min_found
                 ):
@@ -630,9 +756,13 @@ def _plan(
                     "expected": count,
                     "found": len(members),
                     "shortfall": exception.shortfall,
-                    "expires": exception.expires.isoformat(),
+                    "empty_directories": sorted(empty),
                     "reason": exception.reason,
                 }
+                if exception.expires:
+                    expiry_day = exception.expires.isoformat()
+                    report["catalog_exceptions"][f"{name}-{kind}"]["expires"] = expiry_day
+                    review_expiries.append(expiry_day)
             inventories[kind] = members
         acts = inventories.get("M", set()) | inventories.get("O", set())
         stems = _stems(acts)
@@ -742,12 +872,20 @@ def _plan(
     if report["unresolved"]:
         raise QualityGateError(f"Unresolved Normattiva history: {report['unresolved']}")
     merged = [item for change, (_, _, item) in changes.items() if change not in overlapping]
+    arbitrations: dict[str, list[tuple[str, str]]] = {}
     for (identity, day), candidates in overlapping.items():
-        item, decisions = _resolve_overlap(db, identity, day, candidates, reconciled_originals, today)
+        previous = (previous_overlaps or {}).get(assigned[identity], {}).get(day, [])
+        item, decisions = _resolve_overlap(
+            db, identity, day, candidates, reconciled_originals, today,
+            direct / "overlaps", download, previous, arbitrations,
+        )
         merged.append(item)
         if decisions:
             report["overlap_reconciliations"].setdefault(item[1], {})[day] = decisions
             review_expiries.extend(d["expires"] for d in decisions if "expires" in d)
+    for code, pairs in arbitrations.items():
+        if _arbitration_digest(pairs) not in DIRECT_OVERLAPS[code]:
+            raise QualityGateError(f"Unreviewed overlap or direct export for {code}")
     report["next_due"] = min(deadlines, default=None)
     report["review_expires"] = min(review_expiries, default=None)
     return sorted(
@@ -837,7 +975,7 @@ def _advance(
                     if (
                         committed is None
                         or review is None
-                        or review.expires < datetime.now(ROME).date()
+                        or (review.expires is not None and review.expires < datetime.now(ROME).date())
                         or wording_sha256(committed) != review.previous_wording_sha256
                         or wording_sha256(raw.decode()) != review.wording_sha256
                     ):
@@ -1208,7 +1346,8 @@ def _sync(
                         assigned[record[0], code, publications[stem]] = stem
                     del checkpoint
                 events, report = _plan(
-                    db, archives, until, direct, download, fingerprints, assigned
+                    db, archives, until, direct, download, fingerprints, assigned,
+                    previous.get("overlap_reconciliations"),
                 )
                 db.commit()
                 if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:

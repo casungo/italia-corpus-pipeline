@@ -21,6 +21,7 @@ from pathlib import Path, PurePosixPath
 from typing import BinaryIO, cast
 from zipfile import ZipFile, ZipInfo
 
+from .source_conditions import SOURCE_CONDITIONS_BYTES
 from .config import WORKER_PROCESSES
 from .converter import Candidate, ConversionReport, SnapshotDeadlineReached, worker_mp_context
 
@@ -69,9 +70,40 @@ def safe_extract_zip(zf: ZipFile, destination: Path) -> None:
 def _allowed_regressions(path: Path | None) -> list[dict]:
     if not path or not path.exists():
         return []
-    rows = json.loads(path.read_text(encoding="utf-8"))
-    today = date.today().isoformat()
-    return [row for row in rows if row.get("reason") and row.get("expires", "") >= today]
+    try:
+        rows = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise QualityGateError(f"invalid quality exceptions: {path}") from exc
+    if not isinstance(rows, list):
+        raise QualityGateError("quality exceptions must be a list")
+    active = []
+    today = date.today()
+    for index, row in enumerate(rows):
+        error = QualityGateError(f"invalid quality exception at index {index}")
+        if not isinstance(row, dict) or any(
+            not isinstance(row.get(key), str) or not row[key].strip()
+            for key in ("metric", "collection", "reason", "expires")
+        ):
+            raise error
+        try:
+            expiry = date.fromisoformat(row["expires"])
+        except ValueError as exc:
+            raise error from exc
+        if expiry.isoformat() != row["expires"]:
+            raise error
+        expected = row.get("expected_value")
+        if isinstance(expected, list):
+            if not expected or any(not isinstance(v, str) or not v.strip() for v in expected):
+                raise error
+        elif type(expected) is not int or expected < 0:
+            raise error
+        if "message" in row and (
+            not isinstance(row["message"], str) or not row["message"].strip()
+        ):
+            raise error
+        if expiry >= today:
+            active.append(row)
+    return active
 
 
 def _is_allowed(rows: list[dict], metric: str, collection: str, actual: int) -> bool:
@@ -159,23 +191,11 @@ def validate_report(report: ConversionReport, previous: dict | None = None,
                 f"external_links increased from {prior_external} to {report.external_links} "
                 f"while internal_links grew by only {internal_growth}"
             )
-        rendered_codes = {
-            re.sub(r"-[0-9a-f]{12}$", "", path[5:-3])
-            for path in report.hashes
-            if path.startswith("atti/") and path.endswith(".md")
-        }
-        for path, digest in previous.get("files", {}).items():
-            if path in report.hashes:
-                continue
-            # un atto puo' rinormalizzarsi tra suffisso e path base quando una collisione
-            # di codice si risolve: conta la presenza del codice, non il path esatto
-            code = re.sub(r"-[0-9a-f]{12}$", "", path[5:-3]) if (
-                path.startswith("atti/") and path.endswith(".md")
-            ) else path
-            if code in rendered_codes:
-                continue
-            if not _is_allowed(allowed, "removed_files", "*", 1):
-                failures.append(f"previous document disappeared: {path} ({digest[:12]})")
+        previous_files = previous.get("files", {})
+        missing = [path for path in previous_files if path not in report.hashes]
+        if missing and not _is_allowed(allowed, "removed_files", "*", len(missing)):
+            for path in missing:
+                failures.append(f"previous document disappeared: {path} ({previous_files[path][:12]})")
         for collection, counts in previous.get("by_collection", {}).items():
             current = report.collections.get(collection, {})
             for metric in ("xml_received", "converted", "articles"):
@@ -199,7 +219,11 @@ def validate_required_coverage(
     for requirement in config.get("required", []):
         path = f"atti/{requirement['codice_redazionale']}.md"
         if urn := requirement.get("urn"):
-            path = next((p for p, value in report.document_urns.items() if value == urn), path)
+            match = next((p for p, value in report.document_urns.items() if value == urn), None)
+            if match is None:
+                failures.append(f"required URN missing: {urn}")
+                continue
+            path = match
         actual = report.document_articles.get(path)
         minimum = int(requirement.get("min_articles", 1))
         if actual is None:
@@ -234,12 +258,8 @@ def write_indexes(output: Path, candidates: list[Candidate], report: ConversionR
                   previous: dict | None = None,
                   source_editions: dict[str, str] | None = None) -> dict:
     memberships = memberships or {}
-    from importlib.resources import files
 
-    (output / "SOURCE_CONDITIONS.md").write_text(
-        files("italia_corpus").joinpath("SOURCE_CONDITIONS.md").read_text(encoding="utf-8"),
-        encoding="utf-8",
-    )
+    (output / "SOURCE_CONDITIONS.md").write_bytes(SOURCE_CONDITIONS_BYTES)
     carried_index = carried_index or {}
     type_counts: Counter[str] = Counter()
     year_counts: Counter[str] = Counter()
@@ -459,62 +479,72 @@ def load_history_article_validity(
     history_db: Path,
 ) -> dict[tuple[str, str], tuple[str | None, str | None]]:
     """Derive per-(urn, anchor) latest-version valid_from dates from history.sqlite."""
+    if not history_db.is_file():
+        return {}
+    with closing(sqlite3.connect(history_db.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        return _history_article_validity(db)
+
+
+def _history_article_validity(
+    db: sqlite3.Connection, urn_filter: str | None = None,
+) -> dict[tuple[str, str], tuple[str | None, str | None]]:
     from .akn import _iso_date
     from .dataset import ARTICLE
     from .history import decompress_markdown_blob, has_markdown_blobs_table
 
-    if not history_db.is_file():
-        return {}
     result: dict[tuple[str, str], tuple[str | None, str | None]] = {}
-    with closing(sqlite3.connect(f"{history_db.as_uri()}?mode=ro", uri=True)) as db:
-        if has_markdown_blobs_table(db):
-            sql = """
-                SELECT v.urn, v.day, COALESCE(v.markdown, b.data)
-                FROM versions v
-                LEFT JOIN markdown_blobs b ON b.sha256 = v.markdown_sha256
-                WHERE v.archive LIKE '%-M' OR v.archive LIKE '%-O'
-                ORDER BY v.urn, v.day
-            """
-        else:
-            sql = """
-                SELECT urn, day, markdown
-                FROM versions
-                WHERE archive LIKE '%-M' OR archive LIKE '%-O'
-                ORDER BY urn, day
-            """
-        current_urn: str | None = None
-        # anchor -> (last_text_hash, first_day_with_this_hash)
-        state: dict[str, tuple[str, str]] = {}
+    # Sort only rowids before reading compressed blobs. Sorting the joined rows
+    # spills gigabytes to temporary files for frequently amended acts.
+    ordered = """
+        SELECT rowid AS id, urn, day FROM versions
+        WHERE (archive LIKE '%-M' OR archive LIKE '%-O')
+    """
+    if urn_filter is not None:
+        ordered += " AND urn = ?"
+    ordered += " ORDER BY urn, day, rowid LIMIT -1"
+    column = "v.markdown"
+    join = ""
+    if has_markdown_blobs_table(db):
+        column = "COALESCE(v.markdown, b.data)"
+        join = "LEFT JOIN markdown_blobs b ON b.sha256 = v.markdown_sha256"
+    sql = f"""
+        SELECT ordered.urn, ordered.day, {column}
+        FROM ({ordered}) AS ordered CROSS JOIN versions v ON v.rowid = ordered.id
+        {join}
+    """
+    current_urn: str | None = None
+    # anchor -> (last_text_hash, first_day_with_this_hash)
+    state: dict[str, tuple[str, str]] = {}
 
-        def flush_urn(urn_key: str) -> None:
-            for anchor, (_, since_day) in state.items():
-                if iso := _iso_date(since_day[:10]):
-                    result[(urn_key, anchor)] = (iso, None)
+    def flush_urn(urn_key: str) -> None:
+        for anchor, (_, since_day) in state.items():
+            if iso := _iso_date(since_day[:10]):
+                result[(urn_key, anchor)] = (iso, None)
 
-        for urn, day, blob in db.execute(sql):
-            if blob is None or not urn or not day:
-                continue
-            if urn != current_urn:
-                if current_urn is not None:
-                    flush_urn(current_urn)
-                current_urn = urn
-                state.clear()
-            raw = decompress_markdown_blob(blob).decode("utf-8", errors="replace")
-            body = raw.partition("\n---\n")[2]
-            if 'data-akn-name="article"' not in body:
-                continue
-            matches = list(ARTICLE.finditer(body))
-            last_idx = len(matches) - 1
-            body_len = len(body)
-            for idx, m in enumerate(matches):
-                anchor = m[1]
-                end = matches[idx + 1].start() if idx < last_idx else body_len
-                art_hash = hashlib.sha256(body[m.end():end].strip().encode("utf-8")).hexdigest()
-                prev = state.get(anchor)
-                if prev is None or prev[0] != art_hash:
-                    state[anchor] = (art_hash, day)
-        if current_urn is not None:
-            flush_urn(current_urn)
+    for urn, day, blob in db.execute(sql, () if urn_filter is None else (urn_filter,)):
+        if blob is None or not urn or not day:
+            continue
+        if urn != current_urn:
+            if current_urn is not None:
+                flush_urn(current_urn)
+            current_urn = urn
+            state.clear()
+        raw = decompress_markdown_blob(blob).decode("utf-8", errors="replace")
+        body = raw.partition("\n---\n")[2]
+        if 'data-akn-name="article"' not in body:
+            continue
+        matches = list(ARTICLE.finditer(body))
+        last_idx = len(matches) - 1
+        body_len = len(body)
+        for idx, m in enumerate(matches):
+            anchor = m[1]
+            end = matches[idx + 1].start() if idx < last_idx else body_len
+            art_hash = hashlib.sha256(body[m.end():end].strip().encode("utf-8")).hexdigest()
+            prev = state.get(anchor)
+            if prev is None or prev[0] != art_hash:
+                state[anchor] = (art_hash, day)
+    if current_urn is not None:
+        flush_urn(current_urn)
     return result
 
 
@@ -812,6 +842,7 @@ def _parse_sqlite_md_batch(
     names: list[str],
     article_validity: dict[tuple[str, str], tuple[str | None, str | None]] | None = None,
 ) -> tuple[list[tuple], list[tuple]]:
+    from .dataset import fallback_valid_from
     from .frontmatter import parse_frontmatter
 
     docs: list[tuple] = []
@@ -829,14 +860,8 @@ def _parse_sqlite_md_batch(
         ev = metadata.get("entrata_in_vigore")
         ab = metadata.get("abrogazione_data")
         dp = metadata.get("data_pubblicazione")
-        vd = metadata.get("versione_data")
         ev_clean = None if ev == "null" else ev
-        vd_clean = None if vd == "null" else vd
-        fallback_vf = (
-            ev_clean
-            if ev_clean and (vd_clean is None or vd_clean == ev_clean)
-            else None
-        )
+        fallback_vf = fallback_valid_from(metadata)
         docs.append((
             urn,
             metadata.get("codice_redazionale"),
@@ -1097,10 +1122,12 @@ def _init_artifact_worker(
     has_aliases: bool,
     doc_fields: tuple[str, ...],
     chunk_fields: tuple[str, ...],
+    history_db: Path | None,
 ) -> None:
     _ARTIFACT_WORKER_STATE.clear()
     _ARTIFACT_WORKER_STATE.update({
         "snapshot": Path(snapshot_str),
+        "history_db": history_db,
         "memberships": memberships,
         "preserved": preserved,
         "frozen": frozen,
@@ -1122,9 +1149,19 @@ _VARYING_CHUNK_FIELDS = (
 def _process_artifact_md_batch(
     items: list[tuple[str, bool, bool]],
 ) -> list[tuple]:
-    from .akn import _iso_date
+    history_db = cast(Path | None, _ARTIFACT_WORKER_STATE["history_db"])
+    if history_db is None:
+        return _artifact_rows(items, None)
+    # Use versions_identity(urn, ...) and retain only one act per worker.
+    with closing(sqlite3.connect(history_db.as_uri() + "?mode=ro", uri=True)) as db:
+        return _artifact_rows(items, db)
+
+
+def _artifact_rows(
+    items: list[tuple[str, bool, bool]], history: sqlite3.Connection | None,
+) -> list[tuple]:
     from .dataset import (
-        ARTICLE,
+        article_records,
         DEFAULT_CHUNK_MAX_CHARS,
         _article_heading_prefix,
         _clean_article_text,
@@ -1162,18 +1199,8 @@ def _process_artifact_md_batch(
         body_hash = hashlib.sha256(body.encode("utf-8")).hexdigest()
 
         # Parse article spans once and share between SQLite and chunk exports.
-        matches = list(ARTICLE.finditer(body)) if 'data-akn-name="article"' in body else []
-        art_spans: list[tuple[str, int, str | None, str | None, str]] = []
-        if matches:
-            versions: dict[str, int] = {}
-            last = len(matches) - 1
-            body_len = len(body)
-            for idx, match in enumerate(matches):
-                end = matches[idx + 1].start() if idx < last else body_len
-                anchor = match[1]
-                version = versions.get(anchor, 0) + 1
-                versions[anchor] = version
-                art_spans.append((anchor, version, match[2], match[3], body[match.end():end].strip()))
+        validity = _history_article_validity(history, urn) if history and canonical else None
+        articles = list(article_records(document, article_validity=validity))
 
         sqlite_payload = None
         if canonical:
@@ -1191,7 +1218,10 @@ def _process_artifact_md_batch(
                 document.get("data_pubblicazione"),
                 document.get("fonte"),
             )
-            art_rows = [(urn, a, v, vf, vt, txt) for a, v, vf, vt, txt in art_spans]
+            art_rows = [
+                (urn, a["anchor"], a["version"], a["valid_from"], a["valid_to"], a["text"])
+                for a in articles if a["kind"] == "article"
+            ]
             sqlite_payload = (doc_row, art_rows)
 
         collections = memberships.get(urn, [])
@@ -1240,20 +1270,6 @@ def _process_artifact_md_batch(
         chunk_row["temporal_known"] = False
         chunk_row["source_url"] = source_url
 
-        if not matches:
-            chunk_articles: list[tuple[str, int, str | None, str | None, str, str]] = [
-                ("documento", 1, None, None, body, "document"),
-            ]
-        else:
-            chunk_articles = []
-            preamble = body[:matches[0].start()].strip()
-            if preamble:
-                chunk_articles.append(("preambolo", 1, None, None, preamble, "preamble"))
-            for anchor, version, raw_vf, raw_vt, txt in art_spans:
-                chunk_articles.append(
-                    (anchor, version, _iso_date(raw_vf), _iso_date(raw_vt), txt, "article")
-                )
-
         col_anchor: list = []
         col_version: list = []
         col_valid_from: list = []
@@ -1266,7 +1282,10 @@ def _process_artifact_md_batch(
         col_temporal: list = []
         chunks_jsonl_parts: list[str] = []
 
-        for anchor, version, valid_from, valid_to, raw_text, kind in chunk_articles:
+        for article in articles:
+            anchor, version = article["anchor"], article["version"]
+            valid_from, valid_to = article["valid_from"], article["valid_to"]
+            raw_text, kind = article["text"], article["kind"]
             cleaned = _clean_article_text(raw_text)
             temporal_known = bool(valid_from)
             prefix = f"{urn}#{anchor}:{version}:"
@@ -1318,6 +1337,7 @@ def build_artifacts(
     snapshot: Path,
     artifacts: Path,
     *,
+    history_db: Path | None = None,
     deadline_monotonic: float | None = None,
 ) -> list[Path]:
     """Build release files. zstandard and pyarrow are required distribution dependencies."""
@@ -1382,6 +1402,7 @@ def build_artifacts(
     initargs = (
         str(snapshot), memberships, preserved, frozen, aliases,
         text_complete, coverage_date, has_aliases, doc_fields, chunk_fields,
+        history_db.resolve() if history_db and history_db.is_file() else None,
     )
     workers = max(1, WORKER_PROCESSES)
     use_pool = workers > 1 and md_file_count >= 64

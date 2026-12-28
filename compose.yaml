@@ -38,6 +38,7 @@ services:
     cpus: 1.5
     env_file: ${ITALIA_CORPUS_ENV_FILE:-.env}
     environment:
+      NORMATTIVA_REFERENCE_PATH: ${NORMATTIVA_REFERENCE_PATH:-/normattiva-data/reference}
       GITHUB_TOKEN_FILE: ""
       PUBLISH_TOKEN_FILE: ""
       HF_TOKEN_FILE: ""
@@ -53,6 +54,7 @@ services:
       - --loop
     volumes:
       - ${GAZZETTA_ARCHIVE_DATA_DIR:-./gazzetta-data}:/data
+      - ${NORMATTIVA_DATA_DIR:-${ITALIA_CORPUS_DATA_DIR:-normattiva-data}}:/normattiva-data:ro
     healthcheck:
       test: ["CMD", "python", "-m", "italia_corpus.healthcheck"]
       interval: 1h

@@ -3,12 +3,13 @@ import json
 import sqlite3
 import sys
 import xml.etree.ElementTree as ET
-from importlib.resources import files
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+
+from italia_corpus.source_conditions import SOURCE_CONDITIONS_BYTES
 
 from italia_corpus import cli, hf_publish
 from italia_corpus.supplemental import _akn_document
@@ -93,9 +94,9 @@ def test_dry_run_stages_two_loadable_configs_without_touching_hub(
     assert sorted(p.name for p in destination.iterdir()) == [
         "README.md", "SOURCE_CONDITIONS.md", "gazzetta", "normattiva",
     ]
-    assert (destination / "SOURCE_CONDITIONS.md").read_bytes() == (
-        files("italia_corpus").joinpath("SOURCE_CONDITIONS.md").read_bytes()
-    )
+    assert (destination / "SOURCE_CONDITIONS.md").read_bytes() == SOURCE_CONDITIONS_BYTES
+    for source in (b"Normattiva", b"Gazzetta Ufficiale", b"EUR-Lex"):
+        assert source in SOURCE_CONDITIONS_BYTES
     card = (destination / "README.md").read_text()
     for config in ("normattiva", "gazzetta"):
         assert f"config_name: {config}" in card
@@ -425,9 +426,11 @@ Testo {idx}.
 
     # Case 2: gazzetta-only export with --normattiva-reference
     stage_ref = tmp_path / "stage-ref"
+    reference = tmp_path / "reference"
+    hf_publish.export_normattiva_identities(normattiva_snap, reference)
     assert cli.main([
         "publish-hf", str(stage_ref), "--gazzetta", str(archive),
-        "--normattiva-reference", str(normattiva_snap), "--dry-run",
+        "--normattiva-reference", str(reference), "--dry-run",
     ]) == 0
     assert not (stage_ref / "normattiva").exists()
     ref_rows = {
@@ -502,6 +505,8 @@ def test_eurlex_hf_staging_and_checksum_validation(snapshot, archive, tmp_path):
 
 
 def test_normattiva_identity_index_uses_sqlite_fast_path(tmp_path):
+    from italia_corpus.gazzetta_archive import _load_normattiva_skip_set
+
     snapshot = tmp_path / "snap"
     snapshot.mkdir()
     with sqlite3.connect(snapshot / "corpus.sqlite") as db:
@@ -519,6 +524,15 @@ def test_normattiva_identity_index_uses_sqlite_fast_path(tmp_path):
         db.commit()
     index = hf_publish.normattiva_identity_index(snapshot)
     assert index == {("26G00001", "2026-01-02"): {"urn:nir:stato:legge:2026-01-01;1"}}
+    reference = tmp_path / "reference"
+    hf_publish.export_normattiva_identities(snapshot, reference)
+    assert hf_publish.normattiva_identity_index(reference) == index
+    assert hf_publish.normattiva_identity_index(reference / hf_publish.IDENTITY_FILE) == index
+    assert _load_normattiva_skip_set(reference / hf_publish.IDENTITY_FILE, tmp_path) == set(index)
+    (reference / hf_publish.IDENTITY_FILE).write_text('[["code", "2026-01-02", null]]')
+    with pytest.raises(ValueError, match="Invalid Normattiva identity"):
+        hf_publish.normattiva_identity_index(reference)
+
 
 @pytest.mark.parametrize("codes", [["R", "L"], ["R", "L", "D"]])
 def test_eurlex_coverage_survives_later_publication(tmp_path, snapshot, hub, codes):
@@ -599,6 +613,7 @@ def test_stage_normattiva_from_artifacts_reuses_parquet_without_reading_markdown
         "tipo: LEGGE\n"
         "numero: '1'\n"
         "data: 2001-01-01\n"
+        "entrata_in_vigore: 2001-01-02\n"
         "titolo: Legge di prova\n"
         "fonte: Normattiva\n"
         "vigente: true\n"
@@ -646,6 +661,9 @@ def test_stage_normattiva_from_artifacts_reuses_parquet_without_reading_markdown
     ]) == 0
 
     reused_meta = json.loads((reused_stage / "normattiva" / "dataset.json").read_text())
+    assert reused_meta["passages_with_known_start"] == 1
+    chunk = pq.read_table(reused_stage / "normattiva" / "chunks.parquet").to_pylist()[0]
+    assert chunk["valid_from"] == "2001-01-02" and chunk["temporal_known"] is True
     assert reused_meta["documents"] == direct_configs["normattiva"]["documents"]
     assert reused_meta["chunks"] == direct_configs["normattiva"]["chunks"]
     assert reused_meta["max_chars"] == direct_configs["normattiva"]["max_chars"]

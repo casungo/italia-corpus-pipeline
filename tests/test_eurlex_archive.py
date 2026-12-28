@@ -184,6 +184,7 @@ def test_archive_resumes_handles_non_textual_verifies_and_refreshes_consolidatio
         tmp_path, since_year=year, until_year=year, doc_types=("R",),
         max_downloads=1, on_progress=tick,
     )
+    assert (tmp_path / "SOURCE_CONDITIONS.md").read_bytes() == el.SOURCE_CONDITIONS_BYTES
     assert first["downloaded_this_run"] == 1
     assert first["bounded_or_interrupted"] is True
     assert first["stopped_by_deadline"] is False

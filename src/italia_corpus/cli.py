@@ -190,7 +190,7 @@ def _verify(args: argparse.Namespace) -> int:
 
 def _download(args: argparse.Namespace) -> int:
     api = f"https://api.github.com/repos/{args.repo}/releases/{'latest' if args.version == 'latest' else 'tags/snapshot-' + args.version}"
-    request = urllib.request.Request(api, headers={"Accept": "application/vnd.github+json", "User-Agent": "italia-corpus/2"})
+    request = urllib.request.Request(api, headers={"Accept": "application/vnd.github+json", "User-Agent": "italia-corpus/3"})
     with urllib.request.urlopen(request) as response:
         release = json.load(response)
     args.directory.mkdir(parents=True, exist_ok=True)
@@ -213,6 +213,34 @@ def _download(args: argparse.Namespace) -> int:
         temporary.replace(args.directory / name)
         found += 1
     return 0 if found == len(wanted) else 1
+
+
+class _ExplicitSinceYear(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        setattr(namespace, self.dest, values)
+        setattr(namespace, "since_year_explicit", True)
+
+
+def _parse_source_since_years(entries: list[str] | None) -> dict[str, int] | None:
+    if not entries:
+        return None
+    mapping: dict[str, int] = {}
+    for raw in entries:
+        item = raw.strip()
+        if "=" not in item:
+            raise ValueError(f"--source-since-year must be SOURCE=YEAR (year >= 1861), got {raw!r}")
+        source_id, year_str = item.split("=", 1)
+        source_id = source_id.strip()
+        year_str = year_str.strip()
+        if (
+            not source_id
+            or any(ch.isspace() for ch in source_id)
+            or not (year_str.isascii() and year_str.isdigit())
+            or int(year_str) < 1861
+        ):
+            raise ValueError(f"--source-since-year must be SOURCE=YEAR (year >= 1861), got {raw!r}")
+        mapping[source_id] = int(year_str)
+    return mapping
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -296,11 +324,18 @@ def build_parser() -> argparse.ArgumentParser:
         "gazzetta",
         help="resume Gazzetta Ufficiale fascicles and act acquisition; never publishes to Git",
     )
+    archive.set_defaults(since_year_explicit=False)
     archive.add_argument("destination", type=Path)
-    archive.add_argument("--since-year", type=int, default=2000)
+    archive.add_argument("--since-year", type=int, default=2000, action=_ExplicitSinceYear)
     archive.add_argument("--until-year", type=int)
     archive.add_argument("--kinds", nargs="+", choices=["pdf", "text"], default=["text"])
     archive.add_argument("--sources", nargs="+", default=[])
+    archive.add_argument(
+        "--source-since-year",
+        action="append",
+        metavar="SOURCE=YEAR",
+        help="override start year for one source (repeatable, e.g. testuale-regioni=1988)",
+    )
     archive.add_argument("--max-downloads", type=int)
     archive.add_argument("--pdf-workers", type=int, choices=[1, 2, 4], default=2)
     archive.add_argument("--text-workers", type=int)
@@ -434,15 +469,18 @@ def _gazzetta_archive(args):
             return 0
 
     text_workers = DEFAULT_TEXT_WORKERS if args.text_workers is None else args.text_workers
+    since_year = args.since_year if getattr(args, "since_year_explicit", False) else None
+    source_since_years = _parse_source_since_years(getattr(args, "source_since_year", None))
     if args.loop:
         from .runner import run_gazzetta_archive_loop
 
         run_gazzetta_archive_loop(
             args.destination,
-            since_year=args.since_year,
+            since_year=since_year,
             until_year=args.until_year,
             kinds=tuple(args.kinds),
             source_filter=tuple(args.sources),
+            source_since_years=source_since_years,
             max_downloads=args.max_downloads,
             verify=args.verify,
             pdf_workers=args.pdf_workers,
@@ -456,8 +494,9 @@ def _gazzetta_archive(args):
 
         connection.HAS_IPV6 = False
     result = archive(
-        args.destination, since_year=args.since_year, until_year=args.until_year,
-        kinds=tuple(args.kinds), source_filter=tuple(args.sources), max_downloads=args.max_downloads,
+        args.destination, since_year=since_year, until_year=args.until_year,
+        kinds=tuple(args.kinds), source_filter=tuple(args.sources),
+        source_since_years=source_since_years, max_downloads=args.max_downloads,
         verify=args.verify, pdf_workers=args.pdf_workers, text_workers=text_workers,
         normattiva_reference=args.normattiva_reference,
     )

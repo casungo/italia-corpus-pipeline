@@ -12,28 +12,27 @@ import sqlite3
 import subprocess
 import sys
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import closing, contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields
 from datetime import datetime, timedelta
 from functools import partial
 from importlib import import_module
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from .alerts import send_alert
 from .config import (
     GIT_TARGET_TOKEN, GIT_TARGET_USERNAME, PUBLISH_TARGET, logger, target_repo_full_name,
 )
 from .dataset import load_json
-from .gazzetta_archive import DEFAULT_TEXT_WORKERS, MAX_TEXT_WORKERS
+from .gazzetta_archive import DEFAULT_SINCE_YEAR, DEFAULT_TEXT_WORKERS, MAX_TEXT_WORKERS, MIN_YEAR
 from .git_ops import git
 from .github_client import github_client, primary_token, verify_github_session
 from .healthcheck import (
     heartbeat_path, read_failures, reset_stale_failures, state_path, write_failures,
     write_runner_state,
 )
-from .hf_publish import INVALID_STAGE_EXIT_CODE, hf_token
+from .hf_publish import IDENTITY_FILE, INVALID_STAGE_EXIT_CODE, hf_token, normattiva_identity_index
 from .normattiva_pipeline import (
     SnapshotDeadlineReached, publish_normattiva_snapshot, upstream_collections_are_cached,
 )
@@ -57,7 +56,6 @@ class HfPublication:
     published_commit: str | None = None
     staging_dir: str | None = None
     last_error: str | None = None
-    alerted_commit: str | None = None
 
 
 @dataclass
@@ -67,7 +65,6 @@ class ArchiveHfPublication:
     published_watermark: str | None = None
     staging_dir: str | None = None
     last_error: str | None = None
-    alerted_watermark: str | None = None
 
 
 def _run_days(raw: str) -> set[int]:
@@ -134,10 +131,10 @@ def _report_abnormal_stop(source: str = "Normattiva") -> Iterator[None]:
         yield
     except SystemExit as exc:
         if exc.code not in (0, None, 143):
-            send_alert("runner_abnormal_stop", "error", f"Italia Corpus · {source} stopped", str(exc))
+            logger.error("%s stopped (%s)", source, exc.code)
         raise
-    except Exception as exc:
-        send_alert("runner_abnormal_stop", "error", f"Italia Corpus · {source} stopped", type(exc).__name__)
+    except Exception:
+        logger.exception("%s stopped", source)
         raise
 
 
@@ -355,7 +352,9 @@ def _read_hf_publication(path: Path, repo_id: str) -> HfPublication:
     try:
         data = load_json(path)
         if data is not None:
-            publication = HfPublication(**data)
+            publication = HfPublication(**{
+                f.name: data[f.name] for f in fields(HfPublication) if f.name in data
+            })
             for commit in (publication.pending_commit, publication.published_commit):
                 if commit is not None and not GIT_COMMIT.fullmatch(commit):
                     raise ValueError("Invalid Git commit")
@@ -486,18 +485,8 @@ def _attempt_hf_publication(
         if not stage.exists():
             _remove_hf_stage(stage)
         publication.last_error = type(exc).__name__
-        alert = publication.alerted_commit != commit
-        if alert:
-            publication.alerted_commit = commit
         write_runner_state(path, asdict(publication))
         logger.warning("Normattiva Hugging Face publication failed (%s)", type(exc).__name__)
-        if alert:
-            send_alert(
-                "hf_publish_failed", "warning", "Italia Corpus · Normattiva Hugging Face publication failed",
-                f"Upload of Git commit {commit} to {publication.repo_id} will be retried.",
-                details={"commit": commit, "repo_id": publication.repo_id,
-                         "exception": publication.last_error},
-            )
     else:
         publication.published_commit = commit
         publication.pending_commit = publication.staging_dir = publication.last_error = None
@@ -593,20 +582,11 @@ def _snapshot_attempt(
             run_normattiva_snapshot(root_path, download_cache)
     except SnapshotDeadlineReached:
         raise
-    except Exception as exc:
-        details: dict[str, object] = {"exception": type(exc).__name__}
+    except Exception:
         try:
-            count = read_failures(state) + 1
-            write_failures(state, count)
-            details["consecutive_failures"] = count
+            write_failures(state, read_failures(state) + 1)
         except (OSError, ValueError) as state_error:
             logger.warning("Cannot update Normattiva runner state %s: %s", state, state_error)
-        if isinstance(exc, QualityGateError):
-            send_alert("snapshot_gate_failed", "error", "Italia Corpus · Normattiva quality gate failed",
-                       str(exc), details=details)
-        else:
-            send_alert("snapshot_failed", "error", "Italia Corpus · Normattiva snapshot failed",
-                       type(exc).__name__, details=details)
         raise
     else:
         try:
@@ -766,6 +746,33 @@ def _year_env(name: str, default: int, *, minimum: int) -> int:
     return int(raw)
 
 
+def _source_since_years_env(name: str, *, minimum: int) -> dict[str, int] | None:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return None
+    mapping: dict[str, int] = {}
+    for entry in raw.split(","):
+        item = entry.strip()
+        if "=" not in item:
+            raise SystemExit(
+                f"{name} must be comma-separated source=year pairs with year >= {minimum}, got {raw!r}"
+            )
+        source_id, year_str = item.split("=", 1)
+        source_id = source_id.strip()
+        year_str = year_str.strip()
+        if (
+            not source_id
+            or any(ch.isspace() for ch in source_id)
+            or not (year_str.isascii() and year_str.isdigit())
+            or int(year_str) < minimum
+        ):
+            raise SystemExit(
+                f"{name} must be comma-separated source=year pairs with year >= {minimum}, got {raw!r}"
+            )
+        mapping[source_id] = int(year_str)
+    return mapping
+
+
 def _int_env(name: str, default: int, *, minimum: int, maximum: int) -> int:
     raw = os.getenv(name, "").strip()
     if not raw:
@@ -847,7 +854,9 @@ def _deadline_monotonic(stop_at: str, name: str, *, run_at: str = "") -> float |
     return now_mono + remaining
 
 
-def _archive_hf_watermark(archive_dir: Path, config_name: str) -> str | None:
+def _archive_hf_watermark(
+    archive_dir: Path, config_name: str, normattiva_reference: Path | None = None,
+) -> str | None:
     db_path = archive_dir / "archive.sqlite"
     if not db_path.is_file():
         return None
@@ -855,6 +864,18 @@ def _archive_hf_watermark(archive_dir: Path, config_name: str) -> str | None:
     count = 0
     with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True)) as db:
         if config_name == "gazzetta":
+            # Bind the stage to the parser, chunking and reconciliation implementation.
+            for module in ("gazzetta.py", "dataset.py", "hf_publish.py"):
+                digest.update(Path(__file__).with_name(module).read_bytes())
+            if normattiva_reference is not None:
+                identities = normattiva_identity_index(normattiva_reference)
+                for (code, day), urns in sorted(identities.items()):
+                    for urn in sorted(urns):
+                        digest.update(f"{code}\0{day}\0{urn}\n".encode())
+                reconciled = bool(identities)
+            else:
+                reconciled = False
+            digest.update(f"reconciled_against_normattiva={reconciled}\n".encode())
             columns = {row[1] for row in db.execute("PRAGMA table_info(acts)")}
             if {"series", "articles", "urn"} <= columns:
                 rows = db.execute(
@@ -912,7 +933,9 @@ def _read_archive_hf_publication(
     try:
         data = load_json(path)
         if data is not None:
-            publication = ArchiveHfPublication(**data)
+            publication = ArchiveHfPublication(**{
+                f.name: data[f.name] for f in fields(ArchiveHfPublication) if f.name in data
+            })
             for wm in (publication.pending_watermark, publication.published_watermark):
                 if wm is not None and not ARCHIVE_WATERMARK.fullmatch(wm):
                     raise ValueError("Invalid archive watermark")
@@ -1001,28 +1024,12 @@ def _attempt_archive_hf_publication(
         if not stage.exists():
             _remove_hf_stage(stage)
         publication.last_error = type(exc).__name__
-        alert = publication.alerted_watermark != watermark
-        if alert:
-            publication.alerted_watermark = watermark
         write_runner_state(path, asdict(publication))
         logger.warning(
             "%s Hugging Face publication failed (%s)",
             _archive_source_label(config_name),
             type(exc).__name__,
         )
-        if alert:
-            send_alert(
-                "hf_publish_failed",
-                "warning",
-                f"Italia Corpus · {config_name} Hugging Face publication failed",
-                f"Upload of {config_name} archive {watermark[:12]} to {publication.repo_id} will be retried.",
-                details={
-                    "config": config_name,
-                    "watermark": watermark,
-                    "repo_id": publication.repo_id,
-                    "exception": publication.last_error,
-                },
-            )
     else:
         publication.published_watermark = watermark
         publication.pending_watermark = publication.staging_dir = publication.last_error = None
@@ -1057,7 +1064,7 @@ def _publish_archive_to_hf(
     if not repo_id:
         return
     try:
-        watermark = _archive_hf_watermark(archive_dir, config_name)
+        watermark = _archive_hf_watermark(archive_dir, config_name, normattiva_reference)
         if watermark is None:
             return
         path = heartbeat.with_name(".hf-state.json")
@@ -1128,6 +1135,9 @@ def _normattiva_reference_path() -> Path | None:
     if not raw:
         return None
     path = Path(raw)
+    reference = path if path.is_file() else path / IDENTITY_FILE
+    if reference.suffix == ".json" and reference.is_file():
+        return reference
     return path if (path / "atti").is_dir() or (path / "corpus.sqlite").is_file() else None
 
 
@@ -1135,10 +1145,11 @@ def _normattiva_reference_path() -> Path | None:
 def run_gazzetta_archive_loop(
     destination: Path,
     *,
-    since_year: int = 2000,
+    since_year: int | None = None,
     until_year: int | None = None,
     kinds: tuple[str, ...] = ("text",),
     source_filter: tuple[str, ...] = (),
+    source_since_years: Mapping[str, int] | None = None,
     max_downloads: int | None = None,
     verify: bool = False,
     pdf_workers: int = 2,
@@ -1158,7 +1169,16 @@ def run_gazzetta_archive_loop(
     retry_delay = _seconds(
         "GAZZETTA_RETRY_DELAY_SECONDS", str(DEFAULT_GAZZETTA_RETRY_DELAY_SECONDS)
     )
-    effective_since_year = _year_env("GAZZETTA_SINCE_YEAR", since_year, minimum=1861)
+    raw_since_year = os.getenv("GAZZETTA_SINCE_YEAR", "").strip()
+    effective_since_year: int | None = (
+        _year_env("GAZZETTA_SINCE_YEAR", DEFAULT_SINCE_YEAR, minimum=MIN_YEAR)
+        if raw_since_year
+        else since_year
+    )
+    env_source_since_years = _source_since_years_env("GAZZETTA_SOURCE_SINCE_YEARS", minimum=MIN_YEAR)
+    effective_source_since_years = (
+        env_source_since_years if env_source_since_years is not None else source_since_years
+    )
     effective_text_workers = _int_env("GAZZETTA_TEXT_WORKERS", text_workers, minimum=1, maximum=MAX_TEXT_WORKERS)
     run_at = os.getenv("GAZZETTA_RUN_AT", "").strip()
     stop_at = os.getenv("GAZZETTA_STOP_AT", "").strip()
@@ -1204,14 +1224,11 @@ def run_gazzetta_archive_loop(
         )
         wait(delay)
 
-    def record_failure() -> int:
+    def record_failure() -> None:
         try:
-            count = read_failures(state) + 1
-            write_failures(state, count)
-            return count
+            write_failures(state, read_failures(state) + 1)
         except (OSError, ValueError) as state_error:
             logger.warning("Cannot update Gazzetta runner state %s: %s", state, state_error)
-            return 0
 
     def reset_failures() -> None:
         try:
@@ -1242,6 +1259,7 @@ def run_gazzetta_archive_loop(
                 until_year=until_year,
                 kinds=effective_kinds,
                 source_filter=effective_sources,
+                source_since_years=effective_source_since_years,
                 max_downloads=max_downloads,
                 verify=verify,
                 pdf_workers=pdf_workers,
@@ -1251,15 +1269,8 @@ def run_gazzetta_archive_loop(
                 on_progress=lambda: _touch_heartbeat(heartbeat),
             )
         except Exception as exc:
-            count = record_failure()
+            record_failure()
             logger.error("Gazzetta archive run failed (%s): %s", type(exc).__name__, exc)
-            send_alert(
-                "gazzetta_archive_failed",
-                "error",
-                "Italia Corpus · Gazzetta Ufficiale archive failed",
-                type(exc).__name__,
-                details={"exception": type(exc).__name__, "consecutive_failures": count},
-            )
             if deadline is not None and time.monotonic() + retry_delay >= deadline:
                 logger.info(
                     "Gazzetta daily window ended (%s); sleeping until next scheduled slot.",
@@ -1377,14 +1388,11 @@ def run_eurlex_archive_loop(
         )
         wait(delay)
 
-    def record_failure() -> int:
+    def record_failure() -> None:
         try:
-            count = read_failures(state) + 1
-            write_failures(state, count)
-            return count
+            write_failures(state, read_failures(state) + 1)
         except (OSError, ValueError) as state_error:
             logger.warning("Cannot update EUR-Lex runner state %s: %s", state, state_error)
-            return 0
 
     def reset_failures() -> None:
         try:
@@ -1419,15 +1427,8 @@ def run_eurlex_archive_loop(
                 on_progress=lambda: _touch_heartbeat(heartbeat),
             )
         except Exception as exc:
-            count = record_failure()
+            record_failure()
             logger.error("EUR-Lex archive run failed (%s): %s", type(exc).__name__, exc)
-            send_alert(
-                "eurlex_archive_failed",
-                "error",
-                "Italia Corpus · EUR-Lex archive failed",
-                type(exc).__name__,
-                details={"exception": type(exc).__name__, "consecutive_failures": count},
-            )
             if deadline is not None and time.monotonic() + retry_delay >= deadline:
                 logger.info(
                     "EUR-Lex daily window ended (%s); sleeping until next scheduled slot.",

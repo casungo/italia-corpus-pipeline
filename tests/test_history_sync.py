@@ -1855,7 +1855,7 @@ def test_pinned_review_restores_verified_text_against_regressed_reexport(tmp_pat
     REVIEWED_RENDITIONS[key] = RenditionReview(
         previous_wording_sha256=wording_sha256(committed),
         wording_sha256=wording_sha256("---\n---\n" + drifted),
-        expires=date(2027, 3, 13),
+        expires=date.max,
         reason="Re-export regredito; l'export diretto coincide con il testo verificato.",
         mode="pin",
     )
@@ -1926,7 +1926,7 @@ def test_pinned_review_keeps_overlapping_collections_consistent(tmp_path, monkey
     review = RenditionReview(
         previous_wording_sha256=wording_sha256(committed),
         wording_sha256=wording_sha256("---\n---\n" + drifted),
-        expires=date(2027, 3, 13),
+        expires=date.max,
         reason="Re-export regredito su piu collezioni.",
         mode="pin",
     )
@@ -1954,7 +1954,7 @@ def test_pinned_review_keeps_overlapping_collections_consistent(tmp_path, monkey
     (decision,) = split["overlap_reconciliations"]["060A0001"]["2020-01-01"]
     assert decision["class"] == "testo_fissato"
     assert decision["selected"] == "Codici"
-    assert decision["expires"] == "2027-03-13"
+    assert decision["expires"] == date.max.isoformat()
 
     # An expired pin or an unreviewed divergent text stays fail-closed.
     monkeypatch.setitem(
@@ -2026,7 +2026,7 @@ def test_adopted_review_reconciles_overlapping_collections(tmp_path, monkeypatch
     review = RenditionReview(
         previous_wording_sha256=wording_sha256(committed),
         wording_sha256=wording_sha256("---\n---\n" + adopted_body),
-        expires=date(2027, 3, 13),
+        expires=date.max,
         reason="Aggiornamento di V confermato dall'export diretto.",
         mode="adopt",
     )
@@ -2038,7 +2038,7 @@ def test_adopted_review_reconciles_overlapping_collections(tmp_path, monkeypatch
     (decision,) = adopted["overlap_reconciliations"]["060A0001"]["2020-01-01"]
     assert decision["class"] == "resa_adottata"
     assert decision["selected"] == "Leggi"
-    assert decision["expires"] == "2027-03-13"
+    assert decision["expires"] == date.max.isoformat()
     assert adopted["verified_rendition_reconciliations"][key]["previous_body_sha256"] == old_record[1]
     assert adopted["verified_rendition_reconciliations"][key]["body_sha256"] != old_record[1]
 
@@ -2178,7 +2178,7 @@ def test_wording_identical_reexport_reconciles_without_rewriting_history(tmp_pat
     REVIEWED_RENDITIONS[key] = RenditionReview(
         previous_wording_sha256="0" * 64,
         wording_sha256=new_wording,
-        expires=date(2027, 3, 13),
+        expires=date.max,
         reason="stale review",
     )
     with pytest.raises(QualityGateError, match=f"Previously verified text changed: {key}"):
@@ -2188,7 +2188,7 @@ def test_wording_identical_reexport_reconciles_without_rewriting_history(tmp_pat
     REVIEWED_RENDITIONS[key] = RenditionReview(
         previous_wording_sha256=wording_sha256(committed),
         wording_sha256=new_wording,
-        expires=date(2027, 3, 13),
+        expires=date.max,
         reason="Re-export with audited wording replacement",
     )
     try:
@@ -2376,7 +2376,8 @@ def test_discover_probes_omitted_verified_archive_and_fails_closed_when_unreacha
     assert v_key not in inventory
 
 
-def test_confirm_latest_resolves_wording_equivalent_direct_export(tmp_path):
+@pytest.mark.parametrize("current_text", [b"Testo precedente", b"Ultimo  testo"])
+def test_confirm_latest_resolves_wording_equivalent_direct_export(tmp_path, current_text):
     """Direct export differing from M only in whitespace/punctuation spacing resolves to M."""
     archives(tmp_path)
     files = inputs(tmp_path)
@@ -2386,7 +2387,7 @@ def test_confirm_latest_resolves_wording_equivalent_direct_export(tmp_path):
         )
     with ZipFile(files["Codici"]["V"]) as archive:
         current = archive.read(next(n for n in archive.namelist() if "090A0002" in n))
-    stale_v = current.replace(b"Ultimo testo", b"Testo precedente")
+    stale_v = current.replace(b"Ultimo testo", current_text)
     spaced_direct = multi.replace(b"Ultimo testo", b"Ultimo   testo")
     for day in ("2020-02-01", str(CUTOFF)):
         (tmp_path / f"sources/090A0002-{day}.xml").write_bytes(spaced_direct)
@@ -2423,7 +2424,7 @@ def test_confirm_latest_applies_current_exception_when_day_equals_until(tmp_path
             updated.writestr(renamed, stale_v if "090A0002" in name else xml)
 
     key = tuple(hashlib.sha256(xml).hexdigest() for xml in (multi, stale_v, direct))
-    review = {"reason": "Punctuation diff on entry day", "expires": "2027-03-13", "selected": "M"}
+    review = {"reason": "Punctuation diff on entry day", "expires": date.max.isoformat(), "selected": "M"}
     monkeypatch.setitem(history.CURRENT_EXCEPTIONS, key, review)
 
     result = sync.sync_history(tmp_path, same_day, archives=files)
@@ -2457,6 +2458,10 @@ def test_december_24_2026_direct_export_reviews_are_pinned():
         ),
     ]
     for code, m_sha, v_sha, direct_sha in expected:
+        if code != "005G0104":
+            # V has caught up. The former exceptions must not mask a regression.
+            assert (m_sha, v_sha, direct_sha) not in CURRENT_EXCEPTIONS
+            continue
         review = CURRENT_EXCEPTIONS[(m_sha, v_sha, direct_sha)]
         assert review["selected"] == "M"
         assert review["expires"] >= "2027-03-13"
@@ -2506,6 +2511,114 @@ def test_history_sync_incremental_member_diff_and_compact_report(tmp_path, monke
     assert changed_rowids == [target_member]
 
 
+def test_direct_overlap_checks_every_section_and_unique_context():
+    def text(a, b):
+        return f'<a id="a"></a>\n{a}\n<a id="b"></a>\n{b}'
+
+    check = sync._confirmed_sections
+    first, second = text("uno", "due"), text("tre", "quattro")
+    assert check(first, second, first) == 0
+    assert check(first, second, second) == 1
+    assert check(first, second, text("uno", "quattro")) is None
+    assert check(first, second, first.replace('id="a"', 'id="c"')) is None
+    assert check(first, first, second) is None
+    # An unrelated heading can be spelled differently in the direct export.
+    assert check(first, text("tre", "due"), first.replace('id="b"', 'id="c"')) == 0
+    assert check(first, text("tre", "due"), first.replace('id="b"', 'id="a"')) is None
+    before, after = "A" * 30, "B" * 30
+    left, right = before + "1" + after, before + "2" + after
+    assert check(text(left, "x"), text(right, "x"), text("nota: " + left, "y")) == 0
+    assert check(text(left, "x"), text(right, "x"), text(left + before, "y")) is None
+    assert check(text(left, "x"), text(right, "x"), text(before + "3" + after, "x")) is None
 
 
+@pytest.mark.parametrize("change", ["winner", "evidence", "source", "identity"])
+def test_direct_overlap_verifies_cached_arbitration(tmp_path, monkeypatch, change):
+    archives(tmp_path)
+    files = inputs(tmp_path)
+    other = tmp_path / f"{sync._key('Leggi')}-M.zip"
+    other.write_bytes(files["Codici"]["M"].read_bytes())
+    rewrite(other, lambda n, xml: xml.replace(b"Ultimo testo", b"Testo divergente")
+            if "090A0002" in n else xml)
+    files["Leggi"] = {"M": other}
+    day = "2020-01-01"
+    with sqlite3.connect(tmp_path / "history.sqlite") as db:
+        sync._index(db, files, {}, 1)
+        rows = [db.execute(
+            "SELECT urn,code,publication,archive,source_sha256,body_sha256,member FROM versions"
+            " WHERE archive=? AND code='090A0002' AND day=?", (archive, day),
+        ).fetchone() for archive in ("Codici-M", other.stem)]
+        a, b = rows
+        pin = overlap_digest((a[:3], day, a[3:6], b[3:6]))
+        with ZipFile(files["Codici"]["M"]) as archive:
+            xml = archive.read(a[6])
+        path = tmp_path / "sources/overlaps/090A0002-2020-01-01.xml"
+        path.parent.mkdir()
+        path.write_bytes(xml)
+        monkeypatch.setitem(sync.DIRECT_OVERLAPS, "090A0002", {sync._arbitration_digest([(pin, a[4])])})
 
+        def plan(previous=None):
+            return sync._plan(db, files, CUTOFF, tmp_path / "sources", False, {}, {}, previous)[1]
+
+        if change == "identity":
+            path.write_bytes(xml.replace(b"090A0002", b"090A0003"))
+            with pytest.raises(QualityGateError, match="identity mismatch"):
+                plan()
+            return
+        previous = plan()["overlap_reconciliations"]
+        (decision,) = previous["090A0002"][day]
+        assert decision["class"] == "export_akn"
+        assert decision["selected"] == "Codici"
+        path.unlink()
+        assert plan(previous)["overlap_reconciliations"] == previous
+        if change == "winner":
+            decision["selected"] = "Leggi"
+        elif change == "evidence":
+            decision["evidence_sha256"] = "0" * 64
+        else:
+            db.execute("UPDATE versions SET body_sha256='changed' WHERE archive=?", (other.stem,))
+        with pytest.raises(QualityGateError, match="Unreviewed overlap"):
+            plan(previous)
+
+
+def test_catalog_requires_the_reviewed_empty_directory(tmp_path, monkeypatch):
+    archives(tmp_path)
+    path = inputs(tmp_path)["Codici"]["O"]
+    files = {"Codici": {"O": path}}
+    monkeypatch.setitem(
+        sync.CATALOG_EXCEPTIONS, ("Codici", "O"),
+        CatalogException(1, 2, None, "Missing XML", frozenset({"atto/"})),
+    )
+    with ZipFile(path, "a") as source:
+        source.writestr("atto/", b"")
+    with sqlite3.connect(tmp_path / "history.sqlite") as db:
+        sync._index(db, files, {}, 1)
+
+        def plan():
+            return sync._plan(db, files, CUTOFF, tmp_path, False, {"Codici-O": {"numero_atti": 3}}, {})
+
+        _, report = plan()
+        assert report["catalog_exceptions"]["Codici-O"]["empty_directories"] == ["atto/"]
+        with ZipFile(path, "a") as source:
+            source.writestr("altro/", b"")
+        with pytest.raises(QualityGateError, match="expected 3 acts"):
+            plan()
+
+
+def test_rebuilds_v3_plan_even_before_its_review_expires(tmp_path):
+    archives(tmp_path)
+    files = inputs(tmp_path)
+    with sqlite3.connect(tmp_path / "history.sqlite") as db:
+        sync._index(db, files, {}, 1)
+        args = (db, files, CUTOFF, tmp_path / "sources", False, {})
+        events, report = sync._plan(*args, {})
+        saved = json.loads(db.execute("SELECT plan FROM plans WHERE name='Codici'").fetchone()[0])
+        saved.update(version=3, events=[])
+        saved["details"]["review_expires"] = date.max.isoformat()
+        db.execute("UPDATE plans SET plan=? WHERE name='Codici'", (json.dumps(saved),))
+
+        rebuilt, refreshed = sync._plan(*args, {})
+        assert rebuilt == events
+        assert refreshed["review_expires"] == report["review_expires"] is None
+        updated = json.loads(db.execute("SELECT plan FROM plans WHERE name='Codici'").fetchone()[0])
+        assert updated["version"] == sync.PLAN_VERSION > 3

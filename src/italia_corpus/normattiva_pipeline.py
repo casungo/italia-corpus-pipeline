@@ -21,7 +21,6 @@ from zipfile import BadZipFile, ZipFile, ZipInfo
 import requests
 from github import Github, GithubException
 
-from .alerts import send_alert
 from .config import (
     DOWNLOAD_MAX_ATTEMPTS, DOWNLOAD_RETRY_SLEEP_SEC, DOWNLOAD_TIMEOUT, ENDPOINT_URL,
     GIT_AUTHOR_EMAIL, GIT_AUTHOR_NAME, GITHUB_USERNAME, GIT_TARGET_BRANCH, GIT_TARGET_TOKEN,
@@ -1769,12 +1768,6 @@ def publish_normattiva_snapshot(
                 preferred = collection_download_params(collection)["formatoRichiesta"]
                 if run_fingerprints is not None and source_format != preferred:
                     run_fingerprints.pop(name, None)
-                    send_alert(
-                        "collection_format_fallback", "warning", f"Italia Corpus · Normattiva fallback: {name}",
-                        f"Using source format {source_format} because {preferred} was unavailable.",
-                        details={"collection": name, "preferred_format": preferred,
-                                 "selected_format": source_format},
-                    )
                 archive_name = _archive_cache_name(collection, params)
                 archive = cache_root / archive_name
                 active_archives.add(archive_name)
@@ -2054,12 +2047,6 @@ def publish_normattiva_snapshot(
                     name, per_collection_urns.get(name, 0),
                     int(previous.get("by_collection", {}).get(name, {}).get("converted", 0)),
                 )
-                if not dry_run:
-                    send_alert(
-                        "collection_fallback", "warning", f"Italia Corpus · Normattiva fallback: {name}",
-                        "The new collection lost coverage. Previously published acts were kept.",
-                        details=info | {"upstream_acts": per_collection_urns.get(name, 0)},
-                    )
         duplicates = report.duplicates
         existing_paths = {urn: entry["path"] for urn, entry in (published or {}).items()}
         canonical = select_canonical(list(candidates_by_urn.values()), report, existing_paths)
@@ -2161,15 +2148,15 @@ def publish_normattiva_snapshot(
                  "event": r.event, "path": r.path, "urn": r.urn}
                 for r in revisions
             ], indent=2) + "\n", encoding="utf-8")
-        if dry_run:
+
+        def release_artifacts() -> list[Path]:
             check_deadline("artifacts")
+            history_db = cache_root / "history" / "history.sqlite"
             try:
-                if deadline_monotonic is None:
-                    build_artifacts(snapshot, root / "artifacts")
-                else:
-                    build_artifacts(
-                        snapshot, root / "artifacts", deadline_monotonic=deadline_monotonic
-                    )
+                return build_artifacts(
+                    snapshot, root / "artifacts", deadline_monotonic=deadline_monotonic,
+                    history_db=history_db if history_db.is_file() else None,
+                )
             except SnapshotDeadlineReached as exc:
                 raise SnapshotDeadlineReached(
                     exc.phase,
@@ -2177,6 +2164,9 @@ def publish_normattiva_snapshot(
                     total_collections=len(collections),
                     saved_checkpoints=saved_checkpoints,
                 ) from None
+
+        if dry_run:
+            release_artifacts()
             shutil.rmtree(root / "sources", ignore_errors=True)
             for archive in root.glob("*.zip"):
                 archive.unlink()
@@ -2195,21 +2185,7 @@ def publish_normattiva_snapshot(
             tag, previous_sha = staged
             if using_github:
                 assert repo is not None
-                check_deadline("artifacts")
-                try:
-                    if deadline_monotonic is None:
-                        artifacts = build_artifacts(snapshot, root / "artifacts")
-                    else:
-                        artifacts = build_artifacts(
-                            snapshot, root / "artifacts", deadline_monotonic=deadline_monotonic
-                        )
-                except SnapshotDeadlineReached as exc:
-                    raise SnapshotDeadlineReached(
-                        exc.phase,
-                        completed_collections=completed_collections,
-                        total_collections=len(collections),
-                        saved_checkpoints=saved_checkpoints,
-                    ) from None
+                artifacts = release_artifacts()
                 if legacy_archive := build_legacy_archive(legacy_root, legacy_dirs, root / "artifacts"):
                     artifacts.append(legacy_archive)
                 check_deadline("release")
@@ -2231,6 +2207,11 @@ def publish_normattiva_snapshot(
                     clone, branch, tag, github_auth=False, auth_token=GIT_TARGET_TOKEN,
                     auth_username=GIT_TARGET_USERNAME,
                 )
+        from .hf_publish import export_normattiva_identities
+
+        artifacts_dir = root / "artifacts"
+        reference_source = artifacts_dir if (artifacts_dir / "corpus.sqlite").is_file() else snapshot
+        export_normattiva_identities(reference_source, cache_root.parent / "reference")
         _prune_download_cache(
             cache_root,
             active_archives,
