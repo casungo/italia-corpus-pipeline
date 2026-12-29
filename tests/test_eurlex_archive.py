@@ -1145,6 +1145,11 @@ def test_archive_marks_acts_missing_from_clean_discovery_as_repealed(
     discovered = [entry_keep, entry_gone, entry_nt]
 
     monkeypatch.setattr(el.EurlexClient, "discover_year", lambda self, dt, y: list(discovered))
+    monkeypatch.setattr(
+        el.EurlexClient,
+        "confirm_repealed",
+        lambda self, celexes, **kw: {c: f"{year}-06-30" for c in celexes},
+    )
 
     def fake_fetch(self, celex: str) -> bytes:
         if celex == entry_nt["celex"]:
@@ -1163,6 +1168,8 @@ def test_archive_marks_acts_missing_from_clean_discovery_as_repealed(
     with sqlite3.connect(tmp_path / "archive.sqlite") as db:
         rows = dict(db.execute("SELECT celex, status FROM acts").fetchall())
         errors = dict(db.execute("SELECT celex, error FROM acts").fetchall())
+        in_forces = dict(db.execute("SELECT celex, in_force FROM acts").fetchall())
+        end_dates = dict(db.execute("SELECT celex, end_of_validity FROM acts").fetchall())
     assert rows == {
         entry_keep["celex"]: "complete",
         entry_gone["celex"]: "repealed",
@@ -1170,6 +1177,165 @@ def test_archive_marks_acts_missing_from_clean_discovery_as_repealed(
     }
     assert errors[entry_gone["celex"]] == "no longer in force in CELLAR"
     assert errors[entry_nt["celex"]] == "no longer in force in CELLAR"
+    assert in_forces[entry_gone["celex"]] == 0
+    assert end_dates[entry_gone["celex"]] == f"{year}-06-30"
+
+
+def test_partial_discovery_window_does_not_mark_in_force_act_repealed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    year = datetime.now(timezone.utc).year
+    entry_keep = _make_entry("R", year, 1)
+    entry_still_in_force = _make_entry("R", year, 2)
+    entry_absent_transient = _make_entry("R", year, 3)
+    entry_actually_repealed = _make_entry("R", year, 4)
+    discovered = [entry_keep, entry_still_in_force, entry_absent_transient, entry_actually_repealed]
+
+    monkeypatch.setattr(el.EurlexClient, "discover_year", lambda self, dt, y: list(discovered))
+    monkeypatch.setattr(el.EurlexClient, "fetch_xhtml", lambda self, celex: ELI_XHTML.encode("utf-8"))
+    monkeypatch.setattr(el.shutil, "disk_usage", lambda _: SimpleNamespace(free=50 * 1024 ** 3))
+
+    first = el.archive(tmp_path, since_year=year, until_year=year, doc_types=("R",))
+    assert first["downloaded_this_run"] == 4
+
+    # Simulate partial discovery window missing 3 acts:
+    # - entry_still_in_force is confirmed in-force=1 in CELLAR
+    # - entry_absent_transient is omitted by CELLAR (transient gap)
+    # - entry_actually_repealed is confirmed in-force=0 with end_of_validity
+    def fake_sparql_bindings(self, query: str) -> list[dict]:
+        assert "VALUES ?celex" in query
+        return [
+            {
+                "celex": {"value": entry_still_in_force["celex"]},
+                "in_force": {"value": "1"},
+                "end_of_validity": {"value": "9999-12-31"},
+            },
+            {
+                "celex": {"value": entry_actually_repealed["celex"]},
+                "in_force": {"value": "0"},
+                "end_of_validity": {"value": f"{year}-05-01"},
+            },
+        ]
+
+    monkeypatch.setattr(el.EurlexClient, "_sparql_bindings", fake_sparql_bindings)
+    discovered[:] = [entry_keep]
+    second = el.archive(tmp_path, since_year=year, until_year=year, doc_types=("R",))
+    assert second["downloaded_this_run"] == 0
+    with sqlite3.connect(tmp_path / "archive.sqlite") as db:
+        statuses = dict(db.execute("SELECT celex, status FROM acts").fetchall())
+        end_dates = dict(db.execute("SELECT celex, end_of_validity FROM acts").fetchall())
+    assert statuses == {
+        entry_keep["celex"]: "complete",
+        entry_still_in_force["celex"]: "complete",
+        entry_absent_transient["celex"]: "complete",
+        entry_actually_repealed["celex"]: "repealed",
+    }
+    assert end_dates[entry_actually_repealed["celex"]] == f"{year}-05-01"
+
+
+def test_sqlite_migration_adds_phase2_columns_idempotently(tmp_path: Path):
+    db_path = tmp_path / "archive.sqlite"
+    with sqlite3.connect(db_path) as legacy_db:
+        legacy_db.executescript("""
+            CREATE TABLE windows (
+                doc_type TEXT NOT NULL, year INTEGER NOT NULL, status TEXT NOT NULL,
+                checked_at TEXT, error TEXT, PRIMARY KEY (doc_type, year)
+            );
+            CREATE TABLE acts (
+                celex TEXT PRIMARY KEY, doc_type TEXT NOT NULL, year INTEGER NOT NULL,
+                target_celex TEXT, consolidated_date TEXT, status TEXT NOT NULL DEFAULT 'pending',
+                record TEXT, error TEXT
+            );
+            INSERT INTO acts VALUES ('32016R0679','R',2016,'32016R0679',NULL,'complete','{}',NULL);
+        """)
+    for _ in range(2):
+        with el._database(tmp_path) as db:
+            cols = {row["name"] for row in db.execute("PRAGMA table_info(acts)")}
+            assert {"in_force", "end_of_validity", "sector", "base_celex", "ecli"} <= cols
+            win_cols = {row["name"] for row in db.execute("PRAGMA table_info(windows)")}
+            assert "include_repealed" in win_cols
+            assert db.execute("SELECT celex FROM acts").fetchall()[0]["celex"] == "32016R0679"
+
+
+def test_phase2_types_corrigenda_sector5_sector6_and_300_multiple_choice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    client = el.EurlexClient(tmp_path)
+
+    # Check SPARQL builders for include_repealed, COR, PC, CJ
+    q_rep = el._sparql_year_query("R", 2023, 5000, 0, as_of="2026-12-29", include_repealed=True)
+    assert 'cdm:resource_legal_in-force "true"^^xsd:boolean' not in q_rep
+    assert 'FILTER(!CONTAINS(STR(?celex), "R("))' in q_rep
+    assert "cdm:resource_legal_date_end-of-validity" in q_rep
+
+    q_cor = el._sparql_corrigenda_query(2024, 2024, 5000, 0)
+    assert "resource-type/CORRIGENDUM" in q_cor
+    assert "resource_legal_corrects_resource_legal" in q_cor
+
+    q_s5 = el._sparql_sector5_query("PC", 2024, 2024, 5000, 0)
+    assert 'VALUES ?sec { "5" "5"^^xsd:string }' in q_s5
+    assert 'VALUES ?ltype { "PC" "PC"^^xsd:string }' in q_s5
+
+    q_s6 = el._sparql_sector6_query("CJ", 2024, 2024, 5000, 0)
+    assert 'VALUES ?sec { "6" "6"^^xsd:string }' in q_s6
+    assert "cdm:case-law_ecli" in q_s6
+    assert "cdm:case-law_interpretes_resource_legal" in q_s6
+
+    # Binding parsing for COR and CJ
+    cor_entry = el._parse_sparql_binding(
+        {"celex": {"value": "32024R2770R(01)"}, "title": {"value": "Rettifica"}},
+        "COR", 2024,
+    )
+    assert cor_entry["sector"] == "3"
+    assert cor_entry["base_celex"] == "32024R2770"
+
+    cj_entry = el._parse_sparql_binding(
+        {
+            "celex": {"value": "62024CJ0758"},
+            "ecli": {"value": "ECLI:EU:C:2025:591"},
+            "interpreted_celexes": {"value": "32013L0032,32011L0095"},
+            "title": {"value": "Sentenza della Corte"},
+        },
+        "CJ", 2024,
+    )
+    assert cj_entry["sector"] == "6"
+    assert cj_entry["ecli"] == "ECLI:EU:C:2025:591"
+    assert cj_entry["interpreted_celexes"] == ["32013L0032", "32011L0095"]
+
+    # HTTP 300 Multiple-Choice follows DOC_1 link
+    choice_html = (
+        '<html><head><title>300 Multiple-Choice Response</title></head><body>'
+        '<a href="http://publications.europa.eu/resource/cellar/abc.01/DOC_1">DOC_1</a>'
+        '<a href="http://publications.europa.eu/resource/cellar/abc.01/DOC_2">DOC_2</a>'
+        "</body></html>"
+    )
+    requested_urls: list[str] = []
+
+    def fake_get(url, headers=None, timeout=None):
+        requested_urls.append(url)
+        if len(requested_urls) == 1:
+            return _http_response(
+                url, 300, choice_html.encode("utf-8"),
+                headers={"Content-Type": "application/xhtml+xml"},
+            )
+        return _http_response(
+            url, 200, b"<html><body><p>Sentenza della Corte.</p><p>Articolo 36</p><p>Dispositivo.</p></body></html>",
+            headers={"Content-Type": "text/html"},
+        )
+
+    monkeypatch.setattr(client.session, "get", fake_get)
+    rec = client.acquire_act(cj_entry)
+    assert requested_urls == [
+        "https://publications.europa.eu/resource/celex/62024CJ0758",
+        "http://publications.europa.eu/resource/cellar/abc.01/DOC_1",
+    ]
+    assert rec["ecli"] == "ECLI:EU:C:2025:591"
+    assert rec["interpreted_celexes"] == ["32013L0032", "32011L0095"]
+    # CJEU judgment does not lose text before quoted "Articolo 36"
+    xml_text = (tmp_path / rec["path"]).read_text(encoding="utf-8")
+    assert "Sentenza della Corte." in xml_text
+    assert "Dispositivo." in xml_text
+    assert "ECLI:EU:C:2025:591" in xml_text
 
 
 def test_legacy_recitals_ignore_prose_ha_adottato_and_strip_table_pipes():

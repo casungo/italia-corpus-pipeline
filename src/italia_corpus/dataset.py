@@ -40,7 +40,7 @@ VOLATILE_FIELDS = ("snapshot_date", "preserved", "preservation_reason", "acquisi
 METADATA_FIELDS = tuple(field.name for field in fields(AknFrontmatter))
 DOCUMENT_FIELDS = METADATA_FIELDS + (
     "schema_version", "vigente", "path", "canonical_urn", "covered_by_normattiva",
-    "text_complete", "text",
+    "text_complete", "doc_type", "in_force", "end_of_validity", "text",
     "sha256", "collections", "snapshot_date", "preserved", "preservation_reason",
 )
 CHUNK_FIELDS = (
@@ -73,6 +73,9 @@ def document_record_from_akn(
     canonical_urn: str | None = None,
     covered_by_normattiva: bool | None = None,
     text_complete: bool | None = None,
+    doc_type: str | None = None,
+    in_force: bool | None = None,
+    end_of_validity: str | None = None,
     snapshot_date: str | None = None,
     fallback: dict | None = None,
 ) -> dict:
@@ -98,6 +101,9 @@ def document_record_from_akn(
         "urn": urn, "path": path, "canonical_urn": canonical_urn or urn,
         "covered_by_normattiva": covered_by_normattiva,
         "text_complete": text_complete,
+        "doc_type": doc_type,
+        "in_force": in_force,
+        "end_of_validity": end_of_validity,
         "text": body.strip(),
         "sha256": digest.hexdigest(),
         "collections": collections or [], "fonte": fonte,
@@ -115,6 +121,9 @@ def document_record(
     canonical_urn: str | None = None,
     covered_by_normattiva: bool | None = None,
     text_complete: bool | None = None,
+    doc_type: str | None = None,
+    in_force: bool | None = None,
+    end_of_validity: str | None = None,
     snapshot_date: str | None = None,
     fallback: dict | None = None,
 ) -> dict:
@@ -131,6 +140,9 @@ def document_record(
         "urn": urn, "path": path, "canonical_urn": canonical_urn or urn,
         "covered_by_normattiva": covered_by_normattiva,
         "text_complete": text_complete,
+        "doc_type": doc_type,
+        "in_force": in_force,
+        "end_of_validity": end_of_validity,
         "text": body,
         "sha256": hashlib.sha256(raw.encode()).hexdigest(),
         "collections": collections or [], "fonte": metadata.get("fonte") or "Normattiva",
@@ -475,6 +487,7 @@ def parquet_schema(keys: Iterable[str]):
         (key, pa.list_(pa.string()) if key == "collections" else
          pa.bool_() if key in {
              "vigente", "preserved", "temporal_known", "text_complete", "covered_by_normattiva",
+             "in_force",
          } else
          pa.int64() if key in {"schema_version", "version", "part"} else pa.string())
         for key in keys

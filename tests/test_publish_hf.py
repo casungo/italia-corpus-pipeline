@@ -470,7 +470,8 @@ def add_eurlex_act(eurlex_dir, code):
     }
     with el._database(eurlex_dir) as db:
         db.execute(
-            "INSERT INTO acts VALUES (?,?,2024,?,'2024-08-01','complete',?,NULL)",
+            "INSERT INTO acts (celex, doc_type, year, target_celex, consolidated_date, status, record, error) "
+            "VALUES (?,?,2024,?,'2024-08-01','complete',?,NULL)",
             (celex, code, record["target_celex"], json.dumps(record)),
         )
         db.commit()
@@ -499,11 +500,78 @@ def test_eurlex_hf_staging_and_checksum_validation(snapshot, archive, tmp_path):
     assert docs[0]["fonte_versione"] == "vigente"
     assert docs[0]["covered_by_normattiva"] is False
     assert docs[0]["collections"] == ["R"]
+    assert docs[0]["doc_type"] == "R"
+    assert docs[0]["in_force"] is None
+    assert docs[0]["end_of_validity"] is None
 
     # Corrupt XML is rejected fail-closed.
     xml_path.write_text("corrupt", encoding="utf-8")
     with pytest.raises(ValueError, match="checksum mismatch"):
         hf_publish.stage_hf(tmp_path / "stage-corrupt", eurlex_archive=eurlex_dir)
+
+
+def test_eurlex_single_config_exports_phase2_types_in_force_and_end_of_validity(tmp_path):
+    import pyarrow.parquet as pq
+    from italia_corpus import eurlex_archive as el
+
+    eurlex_dir = tmp_path / "eurlex-p2"
+    samples = [
+        ("32023R0104", "R", 2023, 0, "2026-06-30"),
+        ("32024R2770R(01)", "COR", 2024, None, None),
+        ("52024PC0050", "PC", 2024, None, None),
+        ("62024CJ0758", "CJ", 2024, None, None),
+    ]
+    for celex, code, year, in_force, end_date in samples:
+        (eurlex_dir / "xml" / code / str(year)).mkdir(parents=True, exist_ok=True)
+        xml_root = el._build_eurlex_akn(
+            {
+                "celex": celex, "urn": f"urn:eurlex:celex:{celex}",
+                "type": el.TYPE_LABELS[code], "number": "1", "doc_date": f"{year}-01-10",
+                "publication_date": f"{year}-01-11", "entry_into_force": "",
+                "end_of_validity": end_date or "", "consolidated_date": "",
+                "title": f"Atto {celex}", "url": f"{el.EURLEX_WEB_BASE}{celex}",
+                "acquired_at": "2026-12-29T00:00:00+00:00",
+            },
+            [("testo", f"Testo dell'atto {celex}.")],
+        )
+        xml_path = eurlex_dir / "xml" / code / str(year) / f"{celex}.xml"
+        ET.ElementTree(xml_root).write(xml_path, encoding="utf-8", xml_declaration=True)
+        record = {
+            "celex": celex, "urn": f"urn:eurlex:celex:{celex}",
+            "doc_type": code, "sector": el.TYPE_SECTORS[code], "year": year,
+            "target_celex": celex, "source_format": "O", "consolidated_date": None,
+            "in_force": in_force, "end_of_validity": end_date,
+            "path": xml_path.relative_to(eurlex_dir).as_posix(),
+            "xml_sha256": hashlib.sha256(xml_path.read_bytes()).hexdigest(),
+        }
+        with el._database(eurlex_dir) as db:
+            db.execute(
+                "INSERT INTO acts (celex, doc_type, year, target_celex, consolidated_date, "
+                "status, record, error, in_force, end_of_validity, sector) "
+                "VALUES (?,?,?,?,?,'complete',?,NULL,?,?,?)",
+                (celex, code, year, celex, None, json.dumps(record), in_force, end_date, el.TYPE_SECTORS[code]),
+            )
+            db.commit()
+
+    stage = tmp_path / "stage-p2"
+    configs = hf_publish.stage_hf(stage, eurlex_archive=eurlex_dir)
+    assert list(configs) == ["eurlex"]
+    assert configs["eurlex"]["provenance"]["doc_types"] == ["R", "COR", "PC", "CJ"]
+    docs = {
+        row["codice_redazionale"]: row
+        for row in pq.read_table(stage / "eurlex" / "documents.parquet").to_pylist()
+    }
+    assert docs["32023R0104"]["doc_type"] == "R"
+    assert docs["32023R0104"]["in_force"] is False
+    assert docs["32023R0104"]["end_of_validity"] == "2026-06-30"
+    assert docs["32024R2770R(01)"]["doc_type"] == "COR"
+    assert docs["52024PC0050"]["doc_type"] == "PC"
+    assert docs["62024CJ0758"]["doc_type"] == "CJ"
+    card = (stage / "README.md").read_text(encoding="utf-8")
+    assert "Corrigenda `COR`" in card
+    assert "Legislative Proposals `PC`" in card
+    assert "CJEU Judgments `CJ`" in card
+    hf_publish._verify_stage(stage)
 
 
 def test_normattiva_identity_index_uses_sqlite_fast_path(tmp_path):
@@ -678,3 +746,357 @@ def test_stage_normattiva_from_artifacts_reuses_parquet_without_reading_markdown
         pq.read_table(reused_stage / "normattiva" / "chunks.parquet").to_pylist()
         == pq.read_table(direct_stage / "normattiva" / "chunks.parquet").to_pylist()
     )
+
+
+def _make_parlamento_archive(root: Path) -> Path:
+    from italia_corpus import parlamento_archive as pa_mod
+
+    root.mkdir(parents=True, exist_ok=True)
+    akn_rel = "akn/Leg19/Atto00000001/ddlpres/00000001.akn.xml"
+    akn_path = root / akn_rel
+    akn_path.parent.mkdir(parents=True, exist_ok=True)
+    akn_bytes = b"<akomaNtoso><bill><body><article><p>Testo DDL.</p></article></body></bill></akomaNtoso>"
+    akn_path.write_bytes(akn_bytes)
+    with pa_mod._init_db(root / "archive.sqlite") as db:
+        db.execute(
+            """
+            INSERT INTO bills (
+                bill_id, source, legislature, chamber, act_number, id_fase, id_ddl,
+                title, status, presentation_date, normattiva_urn, normattiva_in_corpus,
+                official_url, updated_at
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            """,
+            (
+                "senato:19:1001", "senato-sparql", 19, "S", "S.1", "1001", "55001",
+                "Disegno di legge di prova", "Approvato", "2025-02-10",
+                "urn:nir:stato:legge:2025-06-01;42", 1,
+                "https://www.senato.it/leg/19/BGT/Schede/Ddliter/55001.htm",
+                "2026-01-01T00:00:00+00:00",
+            ),
+        )
+        db.execute(
+            """
+            INSERT INTO akn_documents (
+                doc_id, legislature, id_fase, doc_type, filename, relative_path,
+                sha256, size_bytes, source_url, frbr_uri, text_excerpt,
+                text_complete, status, error, updated_at
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,1,'complete',NULL,?)
+            """,
+            (
+                "senato-akn:19:1001:ddlpres:00000001.akn.xml", 19, "1001", "ddlpres",
+                "00000001.akn.xml", akn_rel, hashlib.sha256(akn_bytes).hexdigest(),
+                len(akn_bytes), "https://raw.githubusercontent.com/example/00000001.akn.xml",
+                "/akn/it/bill/senato/2025-02-10/1", "Testo DDL.",
+                "2026-01-01T00:00:00+00:00",
+            ),
+        )
+        db.commit()
+    return root
+
+
+def _make_giurisprudenza_archive(root: Path) -> Path:
+    from italia_corpus import giurisprudenza_archive as giur_mod
+
+    root.mkdir(parents=True, exist_ok=True)
+    with giur_mod._init_db(root / "archive.sqlite") as db:
+        rows = [
+            (
+                "cortecost:2025:S:10", "corte-costituzionale", "Corte costituzionale",
+                "ECLI:IT:COST:2025:10", 2025, "10", "S", "2025-01-15", "2025-01-20",
+                "it", "Sentenza 10/2025", None, "Dichiara l'illegittimita costituzionale.",
+                "Testo completo della pronuncia costituzionale.", 1, "json",
+                "https://www.cortecostituzionale.it/actionSchedaPronuncia.do?anno=2025&numero=10",
+                "{}", "2026-01-01T00:00:00+00:00",
+            ),
+            (
+                "openga:cds-sentenze:99", "openga", "Consiglio di Stato",
+                None, 2025, "99", "Sentenza", "2025-03-01", None,
+                "it", "Appalti pubblici", None, "Accolto",
+                None, 0, "json",
+                "https://openga.giustizia-amministrativa.it/dataset/cds-sentenze",
+                "{}", "2026-01-01T00:00:00+00:00",
+            ),
+            (
+                "hudoc:001-23456", "hudoc", "CEDU",
+                "ECLI:CE:ECHR:2025:0110JUD001234520", 2025, "12345/20", "HEJUD",
+                "2025-01-10", None, "eng", "CASE OF ROSSI v. ITALY", None,
+                "Violation of Article 6", "Full judgment text.", 1, "html",
+                "https://hudoc.echr.coe.int/eng?i=001-23456",
+                "{}", "2026-01-01T00:00:00+00:00",
+            ),
+        ]
+        db.executemany(
+            """
+            INSERT INTO decisions (
+                decision_id, source, court, ecli, year, number, decision_type,
+                decision_date, deposit_date, language, title, epigrafe,
+                dispositivo, text, text_complete, format, official_url,
+                metadata_json, updated_at
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            """,
+            rows,
+        )
+        db.commit()
+    return root
+
+
+def _make_regioni_archive(root: Path) -> Path:
+    from italia_corpus import regioni_archive as reg_mod
+
+    root.mkdir(parents=True, exist_ok=True)
+    xml_rel = "xml/trento/2025/lp_1.xml"
+    xml_path = root / xml_rel
+    xml_path.parent.mkdir(parents=True, exist_ok=True)
+    xml_bytes = b"<akomaNtoso><act><body><article><p>Art. 1 provinciale.</p></article></body></act></akomaNtoso>"
+    xml_path.write_bytes(xml_bytes)
+    digest = hashlib.sha256(xml_bytes).hexdigest()
+    with reg_mod._init_db(root / "archive.sqlite") as db:
+        db.execute(
+            """
+            INSERT INTO acts (
+                item_id, jurisdiction, ente_tipo, ente_slug, urn, act_type,
+                doc_date, doc_number, pub_date, bur_date, bur_number, title,
+                vigenza_status, source_priority, s3_urn, s3_match_method,
+                license, source_page_url, source_text_url, source_format,
+                relative_path, raw_relative_path, sha256, raw_sha256,
+                size_bytes, articles, text_complete, status, error, updated_at
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,'complete',NULL,?)
+            """,
+            (
+                "trento:legge:2025-04-01:1", "trento", "provincia_autonoma", "trento",
+                "urn:nir:provincia.autonoma.trento:legge:2025-04-01;1", "LEGGE PROVINCIALE",
+                "2025-04-01", "1", "2025-04-02", None, None, "Legge provinciale di prova",
+                "vigente", "regional_consolidated", "urn:gu:s3:2025-04-10;1", "nir_urn_candidate",
+                "CC BY 4.0", "https://www.consiglio.provincia.tn.it/doc/1", None, "txt",
+                xml_rel, None, digest, None, len(xml_bytes), 1,
+                "2026-01-01T00:00:00+00:00",
+            ),
+        )
+        db.commit()
+    return root
+
+
+def _make_prassi_archive(root: Path) -> Path:
+    from italia_corpus import prassi_archive as pr_mod
+
+    root.mkdir(parents=True, exist_ok=True)
+    with pr_mod._init_db(root / "archive.sqlite") as db:
+        db.executemany(
+            """
+            INSERT INTO records (
+                record_id, source, authority, record_type, identifier, title,
+                description, published_date, license, format, text, text_complete,
+                official_url, download_urls_json, metadata_json, updated_at
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            """,
+            [
+                (
+                    "agcm-opendata:ds-1", "agcm-opendata", "AGCM", "dataset", "ds-1",
+                    "Provvedimenti AGCM", "Dataset provvedimenti", "2025-05-01",
+                    "https://creativecommons.org/licenses/by/4.0/", "dcat-rdf",
+                    "Dataset provvedimenti", 1, "https://dati.agcm.it/dataset/ds-1",
+                    "[]", "{}", "2026-01-01T00:00:00+00:00",
+                ),
+                (
+                    "statoregioni-sedute:conferenza-stato-regioni/seduta-1",
+                    "statoregioni-sedute", "Conferenza Stato-Regioni", "seduta-atti",
+                    "seduta-1", "Seduta del 15 maggio 2025", "Atti della seduta",
+                    "2025-05-15", "Presidenza del Consiglio dei Ministri", "pdf",
+                    None, 0, "https://www.statoregioni.it/it/conferenza-stato-regioni/sedute-2025/seduta-1",
+                    "[]", "{}", "2026-01-01T00:00:00+00:00",
+                ),
+            ],
+        )
+        db.commit()
+    return root
+
+
+def _make_lavoro_locali_archive(root: Path) -> Path:
+    from italia_corpus import lavoro_locali_archive as ll_mod
+
+    root.mkdir(parents=True, exist_ok=True)
+    with ll_mod._init_db(root / "archive.sqlite") as db:
+        db.execute(
+            """
+            INSERT INTO contracts (
+                contract_id, source, dataset_type, codice_ccnl, ambito, comparto,
+                title, stipula_date, decorrenza_date, scadenza_date, pubblicazione_date,
+                license, format, text_complete, official_url, metadata_json, updated_at
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?,?)
+            """,
+            (
+                "cnel-ccnl:ARCHIVIO_CORRENTE:C001", "cnel-ccnl", "ARCHIVIO_CORRENTE",
+                "C001", "PRIVATO", "INDUSTRIA", "CCNL Metalmeccanici",
+                "2024-06-01", "2024-07-01", "2027-06-30", "2024-07-15",
+                "IODL v2.0", "pdf", "https://www.cnel.it/Archivio-Contratti/C001.pdf",
+                "{}", "2026-01-01T00:00:00+00:00",
+            ),
+        )
+        db.execute(
+            """
+            INSERT INTO local_entities (
+                entity_record_id, source, dataset_name, entity_type, entity_name,
+                region_code, province_code, province_abbr, municipality_code,
+                role, person_name, effective_date, official_url, metadata_json, updated_at
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            """,
+            (
+                "dait-amministratori:ammcom|01|001|001272|TORINO|Sindaco|ROSSI MARIO",
+                "dait-amministratori", "ammcom", "comune", "TORINO",
+                "01", "001", "TO", "001272", "Sindaco", "ROSSI MARIO",
+                "2021-10-27", "https://dait.interno.gov.it/documenti/ammcom.csv",
+                "{}", "2026-01-01T00:00:00+00:00",
+            ),
+        )
+        db.execute(
+            """
+            INSERT INTO statutes (
+                statute_id, source, entity_name, entity_type, province, delibera_year,
+                format, text_complete, official_url, pdf_url, metadata_json, updated_at
+            ) VALUES (?,?,?,?,?,?,?,0,?,?,?,?)
+            """,
+            (
+                "dait-statuti:torino", "dait-statuti", "Torino", "Comune", "TO", 2023,
+                "pdf", "https://dait.interno.gov.it/territorio-e-autonomie-locali/statuti/torino",
+                "https://dait.interno.gov.it/statuti/torino.pdf",
+                "{}", "2026-01-01T00:00:00+00:00",
+            ),
+        )
+        db.commit()
+    return root
+
+
+def test_stage_five_new_archive_configs_and_reuse_stage(snapshot, tmp_path, capsys):
+    import pyarrow.parquet as pq
+
+    parlamento = _make_parlamento_archive(tmp_path / "parlamento")
+    giurisprudenza = _make_giurisprudenza_archive(tmp_path / "giurisprudenza")
+    regioni = _make_regioni_archive(tmp_path / "regioni")
+    prassi = _make_prassi_archive(tmp_path / "prassi")
+    lavoro_locali = _make_lavoro_locali_archive(tmp_path / "lavoro_locali")
+
+    stage = tmp_path / "stage-extended"
+    rc = cli.main([
+        "publish-hf", str(stage),
+        "--normattiva", str(snapshot),
+        "--parlamento", str(parlamento),
+        "--giurisprudenza", str(giurisprudenza),
+        "--regioni", str(regioni),
+        "--prassi", str(prassi),
+        "--lavoro-locali", str(lavoro_locali),
+        "--dry-run",
+    ])
+    assert rc == 0
+    result = json.loads(capsys.readouterr().out)
+    expected_configs = {
+        "normattiva", "parlamento", "giurisprudenza", "regioni", "prassi", "lavoro_locali",
+    }
+    assert set(result["configs"]) == expected_configs
+
+    # Verify source conditions include new verified licenses alongside core sources
+    for marker in (
+        b"Normattiva", b"Gazzetta Ufficiale", b"EUR-Lex",
+        b"CC BY-SA 3.0", b"openga.giustizia-amministrativa.it", b"CC BY 4.0",
+        b"IODL v2.0", b"CC BY 3.0",
+    ):
+        assert marker in SOURCE_CONDITIONS_BYTES
+
+    card = (stage / "README.md").read_text(encoding="utf-8")
+    expected_schema = hf_publish.archive_parquet_schema()
+    for config in hf_publish.ARCHIVE_CONFIGS:
+        assert f"config_name: {config}" in card
+        assert f"path: {config}/documents.parquet" in card
+        assert f"path: {config}/chunks.parquet" not in card
+        assert {p.name for p in (stage / config).iterdir()} == {"documents.parquet", "dataset.json"}
+        table = pq.read_table(stage / config / "documents.parquet")
+        assert table.schema == expected_schema
+        rows = table.to_pylist()
+        assert len(rows) >= 1
+        assert all(row["id"] and row["source"] and row["license"] and len(row["sha256"]) == 64 for row in rows)
+        assert all(isinstance(row["text_complete"], bool) for row in rows)
+        assert all(isinstance(json.loads(row["metadata_json"]), dict) for row in rows)
+
+    # Spot-check normalized fields per archive
+    giur_rows = {
+        r["source"]: r
+        for r in pq.read_table(stage / "giurisprudenza" / "documents.parquet").to_pylist()
+    }
+    assert set(giur_rows) == {"corte-costituzionale", "openga", "hudoc"}
+    assert giur_rows["corte-costituzionale"]["license"] == "CC BY-SA 3.0"
+    assert giur_rows["openga"]["license"] == "CC BY 4.0"
+    assert giur_rows["openga"]["text_complete"] is False
+
+    reg_row = pq.read_table(stage / "regioni" / "documents.parquet").to_pylist()[0]
+    assert reg_row["urn"] == "urn:nir:provincia.autonoma.trento:legge:2025-04-01;1"
+    assert reg_row["authority"] == "Provincia autonoma di Trento"
+    assert reg_row["text_complete"] is True
+
+    prassi_rows = {
+        r["source"]: r
+        for r in pq.read_table(stage / "prassi" / "documents.parquet").to_pylist()
+    }
+    assert prassi_rows["statoregioni-sedute"]["license"] == "CC BY 3.0 IT"
+
+    ll_rows = {
+        r["record_type"]: r
+        for r in pq.read_table(stage / "lavoro_locali" / "documents.parquet").to_pylist()
+    }
+    assert set(ll_rows) == {"contract", "local_entity", "statute"}
+    assert ll_rows["contract"]["license"] == "IODL v2.0"
+    assert ll_rows["local_entity"]["license"] == "CC BY 4.0"
+
+    # Stage verification and --reuse-stage succeed
+    verified = hf_publish._verify_stage(stage)
+    assert set(verified) == expected_configs
+    assert cli.main(["publish-hf", str(stage), "--reuse-stage", "--dry-run"]) == 0
+
+
+def test_giurisprudenza_openga_opt_out_flag(tmp_path, capsys):
+    import pyarrow.parquet as pq
+
+    giurisprudenza = _make_giurisprudenza_archive(tmp_path / "giurisprudenza")
+    stage_no_openga = tmp_path / "stage-no-openga"
+    rc = cli.main([
+        "publish-hf", str(stage_no_openga),
+        "--giurisprudenza", str(giurisprudenza),
+        "--no-include-openga",
+        "--dry-run",
+    ])
+    assert rc == 0
+    result = json.loads(capsys.readouterr().out)
+    meta = result["configs"]["giurisprudenza"]
+    assert meta["documents"] == 2
+    assert meta["provenance"]["include_openga"] is False
+    assert meta["provenance"]["excluded_openga_records"] == 1
+    sources = {
+        r["source"]
+        for r in pq.read_table(stage_no_openga / "giurisprudenza" / "documents.parquet").to_pylist()
+    }
+    assert sources == {"corte-costituzionale", "hudoc"}
+    hf_publish._verify_stage(stage_no_openga)
+
+
+def test_upload_preserves_previously_published_archive_config(snapshot, tmp_path, hub):
+    api_factory, _ = hub
+    api = api_factory.return_value
+    api.dataset_info.return_value = SimpleNamespace(
+        sha="d" * 40,
+        siblings=[
+            SimpleNamespace(rfilename="regioni/documents.parquet"),
+            SimpleNamespace(rfilename="regioni/dataset.json"),
+        ],
+    )
+    api.create_commit.return_value = SimpleNamespace(commit_url="https://huggingface.co/commit")
+    hf_publish.publish_hf(
+        tmp_path / "stage", snapshot=snapshot, repo_id="owner/dataset", token="test-token",
+    )
+    ops = {
+        op.path_in_repo: op.path_or_fileobj
+        for op in api.create_commit.call_args.kwargs["operations"]
+    }
+    card = ops["README.md"].decode("utf-8")
+    assert "config_name: regioni" in card
+    assert "path: regioni/documents.parquet" in card
+    assert "path: regioni/chunks.parquet" not in card
+    assert "config_name: normattiva" in card
+

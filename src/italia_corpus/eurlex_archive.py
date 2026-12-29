@@ -37,12 +37,43 @@ CELLAR_CELEX_BASE = "https://publications.europa.eu/resource/celex"
 EURLEX_WEB_BASE = "https://eur-lex.europa.eu/legal-content/IT/TXT/?uri=CELEX:"
 
 DEFAULT_TYPES = ("R", "L")
+SECTOR3_TYPES = ("R", "L", "D")
+SECTOR5_TYPES = ("PC", "DC", "SC")
+SECTOR6_TYPES = ("CJ", "CO", "CC")
 TYPE_LABELS = {
     "R": "REGOLAMENTO UE",
     "L": "DIRETTIVA UE",
     "D": "DECISIONE UE",
     "T": "TRATTATO UE",
+    "COR": "RETTIFICA UE",
+    "PC": "PROPOSTA LEGISLATIVA UE",
+    "DC": "ATTO PREPARATORIO UE",
+    "SC": "DOCUMENTO DI LAVORO UE",
+    "CJ": "SENTENZA CGUE",
+    "CO": "ORDINANZA CGUE",
+    "CC": "CONCLUSIONI AG CGUE",
 }
+TYPE_SECTORS = {
+    "R": "3",
+    "L": "3",
+    "D": "3",
+    "COR": "3",
+    "T": "1",
+    "PC": "5",
+    "DC": "5",
+    "SC": "5",
+    "CJ": "6",
+    "CO": "6",
+    "CC": "6",
+}
+REPEAL_CONFIRM_BATCH_SIZE = 100
+_ACTS_MIGRATIONS = (
+    ("in_force", "INTEGER"),
+    ("end_of_validity", "TEXT"),
+    ("sector", "TEXT"),
+    ("base_celex", "TEXT"),
+    ("ecli", "TEXT"),
+)
 TREATY_YEAR = 2016
 TREATY_CELEXES = (
     "12016M/TXT",
@@ -68,6 +99,11 @@ ET.register_namespace("", AKN_NS)
 ET.register_namespace("eli", ELI_NS)
 
 _CELEX_RE = re.compile(r"^[0-9]{5}[A-Z][0-9A-Za-z()/._-]+$")
+_CORRIGENDUM_SUFFIX_RE = re.compile(r"R\(\d+\)$")
+_CELLAR_CHOICE_HREF_RE = re.compile(
+    r'href="(https?://publications\.europa\.eu/resource/cellar/[^"]+)"',
+    re.IGNORECASE,
+)
 _LEGACY_ARTICLE_RE = re.compile(
     r"^(?:Articolo|Art\.)\s+(\d+(?:\s+[a-z]+)?|unico)\b(?:\s*[-–—:.]?\s*(.*))?$",
     re.IGNORECASE,
@@ -121,6 +157,39 @@ def _safe_celex(celex: str) -> str:
 
 def _today_iso() -> str:
     return datetime.now(timezone.utc).date().isoformat()
+
+
+def _parse_bool_int(raw: str | None) -> int | None:
+    if raw is None:
+        return None
+    normalized = raw.strip().casefold()
+    if normalized in {"true", "1"}:
+        return 1
+    if normalized in {"false", "0"}:
+        return 0
+    return None
+
+
+def _clean_end_of_validity(raw: str | None) -> str | None:
+    iso = _iso_date(raw)
+    if not iso or iso == "9999-12-31":
+        return None
+    return iso
+
+
+def _base_celex_for_corrigendum(celex: str, explicit: str | None = None) -> str | None:
+    if explicit:
+        try:
+            return _safe_celex(explicit)
+        except ValueError:
+            pass
+    if _CORRIGENDUM_SUFFIX_RE.search(celex):
+        candidate = _CORRIGENDUM_SUFFIX_RE.sub("", celex)
+        try:
+            return _safe_celex(candidate)
+        except ValueError:
+            return None
+    return None
 
 
 def _extract_clx_article_num(heading: str) -> str:
@@ -433,12 +502,19 @@ class _EliXhtmlParser(HTMLParser):
 
 def parse_eurlex_document(
     html: str,
+    *,
+    allow_legacy_articles: bool = True,
 ) -> tuple[list[tuple[str, str]], list[str], list[tuple[str, str]]]:
     """Parse an EUR-Lex Italian XHTML/HTML payload into (articles, recitals, annexes)."""
     head = html[:4096].casefold()
     if not html.strip():
         raise ValueError("empty EUR-Lex HTML payload")
-    if "<rdf:rdf" in head or "request rejected" in head or "<title>access denied" in head:
+    if (
+        "<rdf:rdf" in head
+        or "request rejected" in head
+        or "<title>access denied" in head
+        or "300 multiple-choice response" in head
+    ):
         raise ValueError("EUR-Lex payload is not an HTML act")
     parser = _EliXhtmlParser(html)
     if parser.articles:
@@ -452,6 +528,8 @@ def parse_eurlex_document(
         if annexes:
             return annexes, recitals, []
         raise ValueError("EUR-Lex HTML contains no extractable text")
+    if not allow_legacy_articles:
+        return [("testo", "\n".join(lines))], recitals, parser.annexes or parser.clx_annexes
     articles: list[tuple[str, str]] = []
     current_num: str | None = None
     current_lines: list[str] = []
@@ -496,11 +574,18 @@ def _build_eurlex_akn(
         ET.SubElement(
             expr, f"{{{AKN_NS}}}FRBRdate", {"date": consolidated_date, "name": "consolidation"},
         )
-    if entry_date := _iso_date(metadata.get("entry_into_force")):
+    entry_date = _iso_date(metadata.get("entry_into_force"))
+    repeal_date = _clean_end_of_validity(metadata.get("end_of_validity"))
+    if entry_date or repeal_date:
         lifecycle = ET.SubElement(meta, f"{{{AKN_NS}}}lifecycle")
-        ET.SubElement(
-            lifecycle, f"{{{AKN_NS}}}eventRef", {"type": "entryIntoForce", "date": entry_date},
-        )
+        if entry_date:
+            ET.SubElement(
+                lifecycle, f"{{{AKN_NS}}}eventRef", {"type": "entryIntoForce", "date": entry_date},
+            )
+        if repeal_date:
+            ET.SubElement(
+                lifecycle, f"{{{AKN_NS}}}eventRef", {"type": "repeal", "date": repeal_date},
+            )
     proprietary = ET.SubElement(meta, f"{{{AKN_NS}}}proprietary")
     ET.SubElement(proprietary, f"{{{ELI_NS}}}id_local").text = metadata["celex"]
     for name, value in (
@@ -508,6 +593,9 @@ def _build_eurlex_akn(
         ("publisher", "EUR-Lex"),
         ("source_url", metadata.get("url")),
         ("date_acquired", metadata.get("acquired_at")),
+        ("ecli", metadata.get("ecli")),
+        ("base_celex", metadata.get("base_celex")),
+        ("interpreted_celex", metadata.get("interpreted_celex")),
     ):
         if value:
             ET.SubElement(proprietary, f"{{{ELI_NS}}}{name}").text = value
@@ -591,8 +679,20 @@ def _sparql_year_query(
     offset: int,
     *,
     as_of: str | None = None,
+    include_repealed: bool = False,
 ) -> str:
     cutoff = as_of or _today_iso()
+    in_force_clause = (
+        ""
+        if include_repealed
+        else '        cdm:resource_legal_in-force "true"^^xsd:boolean ;\n'
+    )
+    extra_select = (
+        "       (SAMPLE(?inf) AS ?in_force)\n"
+        "       (SAMPLE(?end_date) AS ?end_of_validity)\n"
+    )
+    corrigenda_filter = '  FILTER(!CONTAINS(STR(?celex), "R("))\n' if include_repealed else ""
+    in_force_opt = "  OPTIONAL { ?work cdm:resource_legal_in-force ?inf . }\n" if include_repealed else ""
     return f"""
 PREFIX cdm: <http://publications.europa.eu/ontology/cdm#>
 PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
@@ -600,7 +700,7 @@ SELECT ?celex
        (SAMPLE(?date) AS ?doc_date)
        (SAMPLE(?pub_date) AS ?pub_date)
        (SAMPLE(?entry_date) AS ?entry_date)
-       (SAMPLE(?eli) AS ?eli)
+{extra_select}       (SAMPLE(?eli) AS ?eli)
        (SAMPLE(?num) AS ?number)
        (SAMPLE(?title) AS ?title)
        (MAX(?cons_pair) AS ?latest_cons)
@@ -608,15 +708,15 @@ WHERE {{
   VALUES ?ltype {{ "{doc_type}" "{doc_type}"^^xsd:string }}
   ?work cdm:resource_legal_year "{year}"^^xsd:gYear ;
         cdm:resource_legal_type ?ltype ;
-        cdm:resource_legal_in-force "true"^^xsd:boolean ;
-        cdm:resource_legal_id_celex ?celex .
+{in_force_clause}        cdm:resource_legal_id_celex ?celex .
   FILTER(STRSTARTS(STR(?celex), "3"))
-  ?expr cdm:expression_belongs_to_work ?work ;
+{corrigenda_filter}  ?expr cdm:expression_belongs_to_work ?work ;
         cdm:expression_uses_language <http://publications.europa.eu/resource/authority/language/ITA> .
   OPTIONAL {{ ?expr cdm:expression_title ?title . }}
   OPTIONAL {{ ?work cdm:work_date_document ?date . }}
   OPTIONAL {{ ?work cdm:work_date_creation_legacy ?pub_date . }}
   OPTIONAL {{ ?work cdm:resource_legal_date_entry-into-force ?entry_date . }}
+{in_force_opt}  OPTIONAL {{ ?work cdm:resource_legal_date_end-of-validity ?end_date . }}
   OPTIONAL {{ ?work cdm:resource_legal_eli ?eli . }}
   OPTIONAL {{ ?work cdm:resource_legal_number_natural_celex ?num . }}
   OPTIONAL {{
@@ -644,8 +744,16 @@ def _sparql_year_range_query(
     offset: int,
     *,
     as_of: str | None = None,
+    include_repealed: bool = False,
 ) -> str:
     cutoff = as_of or _today_iso()
+    in_force_clause = (
+        ""
+        if include_repealed
+        else '        cdm:resource_legal_in-force "true"^^xsd:boolean ;\n'
+    )
+    corrigenda_filter = '  FILTER(!CONTAINS(STR(?celex), "R("))\n' if include_repealed else ""
+    in_force_opt = "  OPTIONAL { ?work cdm:resource_legal_in-force ?inf . }\n" if include_repealed else ""
     return f"""
 PREFIX cdm: <http://publications.europa.eu/ontology/cdm#>
 PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
@@ -653,6 +761,8 @@ SELECT ?celex ?year
        (SAMPLE(?date) AS ?doc_date)
        (SAMPLE(?pub_date) AS ?pub_date)
        (SAMPLE(?entry_date) AS ?entry_date)
+       (SAMPLE(?inf) AS ?in_force)
+       (SAMPLE(?end_date) AS ?end_of_validity)
        (SAMPLE(?eli) AS ?eli)
        (SAMPLE(?num) AS ?number)
        (SAMPLE(?title) AS ?title)
@@ -661,16 +771,16 @@ WHERE {{
   VALUES ?ltype {{ "{doc_type}" "{doc_type}"^^xsd:string }}
   ?work cdm:resource_legal_year ?year ;
         cdm:resource_legal_type ?ltype ;
-        cdm:resource_legal_in-force "true"^^xsd:boolean ;
-        cdm:resource_legal_id_celex ?celex .
+{in_force_clause}        cdm:resource_legal_id_celex ?celex .
   FILTER(?year >= "{start_year}"^^xsd:gYear && ?year <= "{end_year}"^^xsd:gYear)
   FILTER(STRSTARTS(STR(?celex), "3"))
-  ?expr cdm:expression_belongs_to_work ?work ;
+{corrigenda_filter}  ?expr cdm:expression_belongs_to_work ?work ;
         cdm:expression_uses_language <http://publications.europa.eu/resource/authority/language/ITA> .
   OPTIONAL {{ ?expr cdm:expression_title ?title . }}
   OPTIONAL {{ ?work cdm:work_date_document ?date . }}
   OPTIONAL {{ ?work cdm:work_date_creation_legacy ?pub_date . }}
   OPTIONAL {{ ?work cdm:resource_legal_date_entry-into-force ?entry_date . }}
+{in_force_opt}  OPTIONAL {{ ?work cdm:resource_legal_date_end-of-validity ?end_date . }}
   OPTIONAL {{ ?work cdm:resource_legal_eli ?eli . }}
   OPTIONAL {{ ?work cdm:resource_legal_number_natural_celex ?num . }}
   OPTIONAL {{
@@ -687,6 +797,188 @@ GROUP BY ?celex ?year
 ORDER BY ?year ?celex
 LIMIT {limit}
 OFFSET {offset}
+"""
+
+
+def _sparql_corrigenda_query(
+    start_year: int,
+    end_year: int,
+    limit: int,
+    offset: int,
+) -> str:
+    year_clause = (
+        f'  ?work cdm:resource_legal_year "{start_year}"^^xsd:gYear ;\n'
+        if start_year == end_year
+        else "  ?work cdm:resource_legal_year ?year ;\n"
+    )
+    year_filter = (
+        ""
+        if start_year == end_year
+        else f'  FILTER(?year >= "{start_year}"^^xsd:gYear && ?year <= "{end_year}"^^xsd:gYear)\n'
+    )
+    select_year = "" if start_year == end_year else " ?year"
+    group_year = "" if start_year == end_year else " ?year"
+    order_year = "?celex" if start_year == end_year else "?year ?celex"
+    return f"""
+PREFIX cdm: <http://publications.europa.eu/ontology/cdm#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+SELECT ?celex{select_year}
+       (SAMPLE(?date) AS ?doc_date)
+       (SAMPLE(?pub_date) AS ?pub_date)
+       (SAMPLE(?eli) AS ?eli)
+       (SAMPLE(?num) AS ?number)
+       (SAMPLE(?title) AS ?title)
+       (SAMPLE(?base_celex) AS ?base_celex)
+WHERE {{
+  VALUES ?sec {{ "3" "3"^^xsd:string }}
+{year_clause}        cdm:resource_legal_id_sector ?sec ;
+        cdm:work_has_resource-type <http://publications.europa.eu/resource/authority/resource-type/CORRIGENDUM> ;
+        cdm:resource_legal_id_celex ?celex .
+{year_filter}  ?expr cdm:expression_belongs_to_work ?work ;
+        cdm:expression_uses_language <http://publications.europa.eu/resource/authority/language/ITA> .
+  OPTIONAL {{ ?expr cdm:expression_title ?title . }}
+  OPTIONAL {{ ?work cdm:work_date_document ?date . }}
+  OPTIONAL {{ ?work cdm:work_date_creation_legacy ?pub_date . }}
+  OPTIONAL {{ ?work cdm:resource_legal_eli ?eli . }}
+  OPTIONAL {{ ?work cdm:resource_legal_number_natural_celex ?num . }}
+  OPTIONAL {{
+    ?work cdm:resource_legal_corrects_resource_legal ?base .
+    ?base cdm:resource_legal_id_celex ?base_celex .
+  }}
+}}
+GROUP BY ?celex{group_year}
+ORDER BY {order_year}
+LIMIT {limit}
+OFFSET {offset}
+"""
+
+
+def _sparql_sector5_query(
+    doc_type: str,
+    start_year: int,
+    end_year: int,
+    limit: int,
+    offset: int,
+) -> str:
+    year_clause = (
+        f'  ?work cdm:resource_legal_year "{start_year}"^^xsd:gYear ;\n'
+        if start_year == end_year
+        else "  ?work cdm:resource_legal_year ?year ;\n"
+    )
+    year_filter = (
+        ""
+        if start_year == end_year
+        else f'  FILTER(?year >= "{start_year}"^^xsd:gYear && ?year <= "{end_year}"^^xsd:gYear)\n'
+    )
+    select_year = "" if start_year == end_year else " ?year"
+    group_year = "" if start_year == end_year else " ?year"
+    order_year = "?celex" if start_year == end_year else "?year ?celex"
+    return f"""
+PREFIX cdm: <http://publications.europa.eu/ontology/cdm#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+SELECT ?celex{select_year}
+       (SAMPLE(?date) AS ?doc_date)
+       (SAMPLE(?pub_date) AS ?pub_date)
+       (SAMPLE(?eli) AS ?eli)
+       (SAMPLE(?num) AS ?number)
+       (SAMPLE(?title) AS ?title)
+WHERE {{
+  VALUES ?sec {{ "5" "5"^^xsd:string }}
+  VALUES ?ltype {{ "{doc_type}" "{doc_type}"^^xsd:string }}
+{year_clause}        cdm:resource_legal_id_sector ?sec ;
+        cdm:resource_legal_type ?ltype ;
+        cdm:resource_legal_id_celex ?celex .
+{year_filter}  ?expr cdm:expression_belongs_to_work ?work ;
+        cdm:expression_uses_language <http://publications.europa.eu/resource/authority/language/ITA> .
+  OPTIONAL {{ ?expr cdm:expression_title ?title . }}
+  OPTIONAL {{ ?work cdm:work_date_document ?date . }}
+  OPTIONAL {{ ?work cdm:work_date_creation_legacy ?pub_date . }}
+  OPTIONAL {{ ?work cdm:resource_legal_eli ?eli . }}
+  OPTIONAL {{ ?work cdm:resource_legal_number_natural_celex ?num . }}
+}}
+GROUP BY ?celex{group_year}
+ORDER BY {order_year}
+LIMIT {limit}
+OFFSET {offset}
+"""
+
+
+def _sparql_sector6_query(
+    doc_type: str,
+    start_year: int,
+    end_year: int,
+    limit: int,
+    offset: int,
+) -> str:
+    year_clause = (
+        f'  ?work cdm:resource_legal_year "{start_year}"^^xsd:gYear ;\n'
+        if start_year == end_year
+        else "  ?work cdm:resource_legal_year ?year ;\n"
+    )
+    year_filter = (
+        ""
+        if start_year == end_year
+        else f'  FILTER(?year >= "{start_year}"^^xsd:gYear && ?year <= "{end_year}"^^xsd:gYear)\n'
+    )
+    select_year = "" if start_year == end_year else " ?year"
+    group_year = "" if start_year == end_year else " ?year"
+    order_year = "?celex" if start_year == end_year else "?year ?celex"
+    return f"""
+PREFIX cdm: <http://publications.europa.eu/ontology/cdm#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+SELECT ?celex{select_year}
+       (SAMPLE(?date) AS ?doc_date)
+       (SAMPLE(?pub_date) AS ?pub_date)
+       (SAMPLE(?eli) AS ?eli)
+       (SAMPLE(?num) AS ?number)
+       (SAMPLE(?title) AS ?title)
+       (SAMPLE(?ecli) AS ?ecli)
+       (GROUP_CONCAT(DISTINCT ?interp_celex; SEPARATOR=",") AS ?interpreted_celexes)
+WHERE {{
+  VALUES ?sec {{ "6" "6"^^xsd:string }}
+  VALUES ?ltype {{ "{doc_type}" "{doc_type}"^^xsd:string }}
+{year_clause}        cdm:resource_legal_id_sector ?sec ;
+        cdm:resource_legal_type ?ltype ;
+        cdm:resource_legal_id_celex ?celex .
+{year_filter}  ?expr cdm:expression_belongs_to_work ?work ;
+        cdm:expression_uses_language <http://publications.europa.eu/resource/authority/language/ITA> .
+  OPTIONAL {{ ?expr cdm:expression_title ?title . }}
+  OPTIONAL {{ ?work cdm:work_date_document ?date . }}
+  OPTIONAL {{ ?work cdm:work_date_creation_legacy ?pub_date . }}
+  OPTIONAL {{ ?work cdm:resource_legal_eli ?eli . }}
+  OPTIONAL {{ ?work cdm:resource_legal_number_natural_celex ?num . }}
+  OPTIONAL {{ ?work cdm:case-law_ecli ?ecli . }}
+  OPTIONAL {{
+    ?work cdm:case-law_interpretes_resource_legal ?interp .
+    ?interp cdm:resource_legal_id_celex ?interp_celex .
+  }}
+}}
+GROUP BY ?celex{group_year}
+ORDER BY {order_year}
+LIMIT {limit}
+OFFSET {offset}
+"""
+
+
+def _sparql_confirm_in_force_query(celexes: list[str]) -> str:
+    values = " ".join(
+        f'"{safe}" "{safe}"^^xsd:string'
+        for celex in celexes
+        if (safe := _safe_celex(celex))
+    )
+    return f"""
+PREFIX cdm: <http://publications.europa.eu/ontology/cdm#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+SELECT ?celex
+       (SAMPLE(?inf) AS ?in_force)
+       (SAMPLE(?end_date) AS ?end_of_validity)
+WHERE {{
+  VALUES ?celex {{ {values} }}
+  ?work cdm:resource_legal_id_celex ?celex .
+  OPTIONAL {{ ?work cdm:resource_legal_in-force ?inf . }}
+  OPTIONAL {{ ?work cdm:resource_legal_date_end-of-validity ?end_date . }}
+}}
+GROUP BY ?celex
 """
 
 
@@ -744,7 +1036,13 @@ OFFSET {offset}
 """
 
 
-def _parse_sparql_binding(row: dict, doc_type: str, year: int) -> dict:
+def _parse_sparql_binding(
+    row: dict,
+    doc_type: str,
+    year: int,
+    *,
+    default_in_force: int | None = None,
+) -> dict:
     celex = _safe_celex(row["celex"]["value"])
     latest_cons = (row.get("latest_cons") or {}).get("value", "")
     cons_date = None
@@ -755,13 +1053,32 @@ def _parse_sparql_binding(row: dict, doc_type: str, year: int) -> dict:
             cons_date = _iso_date(raw_date)
             cons_celex = raw_celex.strip()
     target_celex = cons_celex or celex
-    entry = {
+    in_force = _parse_bool_int((row.get("in_force") or {}).get("value"))
+    if in_force is None:
+        in_force = default_in_force
+    end_of_validity = _clean_end_of_validity((row.get("end_of_validity") or {}).get("value"))
+    base_celex = (
+        _base_celex_for_corrigendum(celex, (row.get("base_celex") or {}).get("value"))
+        if doc_type == "COR"
+        else None
+    )
+    ecli = ((row.get("ecli") or {}).get("value") or "").strip() or None
+    raw_interpreted = ((row.get("interpreted_celexes") or {}).get("value") or "").strip()
+    interpreted_celexes = [
+        item.strip() for item in raw_interpreted.split(",") if item.strip()
+    ] if raw_interpreted else []
+    entry: dict = {
         "celex": celex,
         "doc_type": doc_type,
+        "sector": TYPE_SECTORS[doc_type],
         "year": year,
         "doc_date": _iso_date((row.get("doc_date") or {}).get("value")),
         "publication_date": _iso_date((row.get("pub_date") or {}).get("value")),
         "entry_into_force": _iso_date((row.get("entry_date") or {}).get("value")),
+        "in_force": in_force,
+        "end_of_validity": end_of_validity,
+        "base_celex": base_celex,
+        "ecli": ecli,
         "eli": (row.get("eli") or {}).get("value") or None,
         "number": (row.get("number") or {}).get("value") or None,
         "title": _clean_text((row.get("title") or {}).get("value", "")) or celex,
@@ -770,6 +1087,8 @@ def _parse_sparql_binding(row: dict, doc_type: str, year: int) -> dict:
         "target_celex": target_celex,
         "source_format": "V" if cons_celex else "O",
     }
+    if interpreted_celexes:
+        entry["interpreted_celexes"] = interpreted_celexes
     if work_uri := (row.get("work") or {}).get("value"):
         entry["work_uri"] = work_uri
     return entry
@@ -923,12 +1242,40 @@ class EurlexClient:
             self.pacer.record_success()
         return bindings
 
+    def _build_discovery_query(
+        self,
+        doc_type: str,
+        start_year: int,
+        end_year: int,
+        limit: int,
+        offset: int,
+        *,
+        as_of: str,
+        include_repealed: bool = False,
+    ) -> str:
+        if doc_type == "COR":
+            return _sparql_corrigenda_query(start_year, end_year, limit, offset)
+        if doc_type in SECTOR5_TYPES:
+            return _sparql_sector5_query(doc_type, start_year, end_year, limit, offset)
+        if doc_type in SECTOR6_TYPES:
+            return _sparql_sector6_query(doc_type, start_year, end_year, limit, offset)
+        if start_year == end_year:
+            return _sparql_year_query(
+                doc_type, start_year, limit, offset,
+                as_of=as_of, include_repealed=include_repealed,
+            )
+        return _sparql_year_range_query(
+            doc_type, start_year, end_year, limit, offset,
+            as_of=as_of, include_repealed=include_repealed,
+        )
+
     def discover_year(
         self,
         doc_type: str,
         year: int,
         *,
         as_of: str | None = None,
+        include_repealed: bool = False,
     ) -> list[dict]:
         if doc_type not in TYPE_LABELS:
             raise ValueError(f"unsupported EUR-Lex document type: {doc_type!r}")
@@ -936,23 +1283,27 @@ class EurlexClient:
             if year != TREATY_YEAR:
                 return []
             bindings = self._sparql_bindings(_sparql_treaties_query())
-            return [_parse_sparql_binding(row, doc_type, year) for row in bindings]
+            return [_parse_sparql_binding(row, doc_type, year, default_in_force=1) for row in bindings]
         cutoff = as_of or _today_iso()
         current_year = int(cutoff[:4])
+        default_in_force = 1 if (doc_type in SECTOR3_TYPES and not include_repealed) else None
         entries: list[dict] = []
         seen: set[str] = set()
         offset = 0
         while True:
-            query = _sparql_year_query(doc_type, year, SPARQL_PAGE_SIZE, offset, as_of=cutoff)
+            query = self._build_discovery_query(
+                doc_type, year, year, SPARQL_PAGE_SIZE, offset,
+                as_of=cutoff, include_repealed=include_repealed,
+            )
             bindings = self._sparql_bindings(query)
             for row in bindings:
-                entry = _parse_sparql_binding(row, doc_type, year)
+                entry = _parse_sparql_binding(row, doc_type, year, default_in_force=default_in_force)
                 seen.add(entry["celex"])
                 entries.append(entry)
             if len(bindings) < SPARQL_PAGE_SIZE:
                 break
             offset += SPARQL_PAGE_SIZE
-        if doc_type in ("R", "L", "D") and year >= current_year - 1:
+        if doc_type in SECTOR3_TYPES and not include_repealed and year >= current_year - 1:
             offset = 0
             while True:
                 query = _sparql_recent_unbound_inforce_query(
@@ -960,7 +1311,7 @@ class EurlexClient:
                 )
                 bindings = self._sparql_bindings(query)
                 for row in bindings:
-                    entry = _parse_sparql_binding(row, doc_type, year)
+                    entry = _parse_sparql_binding(row, doc_type, year, default_in_force=None)
                     if entry["celex"] not in seen:
                         seen.add(entry["celex"])
                         entries.append(entry)
@@ -976,6 +1327,7 @@ class EurlexClient:
         end_year: int,
         *,
         as_of: str | None = None,
+        include_repealed: bool = False,
     ) -> dict[int, list[dict]]:
         if doc_type not in TYPE_LABELS:
             raise ValueError(f"unsupported EUR-Lex document type: {doc_type!r}")
@@ -987,22 +1339,31 @@ class EurlexClient:
                 for year in range(end_year, start_year - 1, -1)
             }
         if start_year == end_year or type(self).discover_year is not _DEFAULT_DISCOVER_YEAR:
+            def _call_year(y: int) -> list[dict]:
+                if as_of is None and not include_repealed:
+                    return self.discover_year(doc_type, y)
+                if as_of is None:
+                    return self.discover_year(doc_type, y, include_repealed=include_repealed)
+                if not include_repealed:
+                    return self.discover_year(doc_type, y, as_of=as_of)
+                return self.discover_year(doc_type, y, as_of=as_of, include_repealed=include_repealed)
+
             return {
-                year: self.discover_year(doc_type, year)
-                if as_of is None
-                else self.discover_year(doc_type, year, as_of=as_of)
+                year: _call_year(year)
                 for year in range(end_year, start_year - 1, -1)
             }
         cutoff = as_of or _today_iso()
         current_year = int(cutoff[:4])
+        default_in_force = 1 if (doc_type in SECTOR3_TYPES and not include_repealed) else None
         grouped: dict[int, list[dict]] = {
             year: [] for year in range(end_year, start_year - 1, -1)
         }
         seen_by_year: dict[int, set[str]] = {year: set() for year in grouped}
         offset = 0
         while True:
-            query = _sparql_year_range_query(
-                doc_type, start_year, end_year, SPARQL_PAGE_SIZE, offset, as_of=cutoff,
+            query = self._build_discovery_query(
+                doc_type, start_year, end_year, SPARQL_PAGE_SIZE, offset,
+                as_of=cutoff, include_repealed=include_repealed,
             )
             bindings = self._sparql_bindings(query)
             for row in bindings:
@@ -1010,13 +1371,15 @@ class EurlexClient:
                 if not raw_year[:4].isdigit() or int(raw_year[:4]) not in grouped:
                     raise ValueError(f"Unexpected EUR-Lex year in SPARQL result: {raw_year!r}")
                 row_year = int(raw_year[:4])
-                entry = _parse_sparql_binding(row, doc_type, row_year)
+                entry = _parse_sparql_binding(
+                    row, doc_type, row_year, default_in_force=default_in_force,
+                )
                 seen_by_year[row_year].add(entry["celex"])
                 grouped[row_year].append(entry)
             if len(bindings) < SPARQL_PAGE_SIZE:
                 break
             offset += SPARQL_PAGE_SIZE
-        if doc_type in ("R", "L", "D") and end_year >= current_year - 1:
+        if doc_type in SECTOR3_TYPES and not include_repealed and end_year >= current_year - 1:
             recent_start = max(start_year, current_year - 1)
             offset = 0
             while True:
@@ -1029,7 +1392,7 @@ class EurlexClient:
                     if not raw_year[:4].isdigit() or int(raw_year[:4]) not in grouped:
                         raise ValueError(f"Unexpected EUR-Lex year in SPARQL result: {raw_year!r}")
                     row_year = int(raw_year[:4])
-                    entry = _parse_sparql_binding(row, doc_type, row_year)
+                    entry = _parse_sparql_binding(row, doc_type, row_year, default_in_force=None)
                     if entry["celex"] not in seen_by_year[row_year]:
                         seen_by_year[row_year].add(entry["celex"])
                         grouped[row_year].append(entry)
@@ -1038,13 +1401,64 @@ class EurlexClient:
                 offset += SPARQL_PAGE_SIZE
         return grouped
 
+    def confirm_repealed(
+        self,
+        celexes: list[str],
+        *,
+        as_of: str | None = None,
+    ) -> dict[str, str | None]:
+        """Confirm via CELLAR SPARQL which candidate CELEXes are genuinely no longer in force.
+
+        Returns ``{celex: end_of_validity}`` only for acts explicitly confirmed repealed
+        (``in-force = false``, or unbound ``in-force`` with ``end-of-validity < as_of``).
+        Acts still ``in-force = true``, missing from the SPARQL response, or affected by a
+        transient query error are never returned as repealed.
+        """
+        if not celexes:
+            return {}
+        cutoff = as_of or _today_iso()
+        confirmed: dict[str, str | None] = {}
+        for start in range(0, len(celexes), REPEAL_CONFIRM_BATCH_SIZE):
+            batch = celexes[start : start + REPEAL_CONFIRM_BATCH_SIZE]
+            try:
+                bindings = self._sparql_bindings(_sparql_confirm_in_force_query(batch))
+            except (requests.RequestException, ValueError, KeyError) as exc:
+                logger.warning(
+                    "EUR-Lex repeal confirmation batch failed (%d acts skipped): %s",
+                    len(batch), exc,
+                )
+                continue
+            for row in bindings:
+                raw_celex = (row.get("celex") or {}).get("value")
+                if not raw_celex:
+                    continue
+                try:
+                    celex = _safe_celex(raw_celex)
+                except ValueError:
+                    continue
+                in_force = _parse_bool_int((row.get("in_force") or {}).get("value"))
+                end_date = _clean_end_of_validity((row.get("end_of_validity") or {}).get("value"))
+                if in_force == 0 or (in_force is None and end_date is not None and end_date < cutoff):
+                    confirmed[celex] = end_date
+        return confirmed
+
     def _discover_windows(
-        self, doc_type: str, start_year: int, end_year: int,
+        self,
+        doc_type: str,
+        start_year: int,
+        end_year: int,
+        *,
+        include_repealed: bool = False,
     ) -> dict[int, list[dict] | str]:
         """Return complete year inventories or explicit errors, never partial pages."""
         for attempt in range(2):
             try:
-                grouped = self.discover_year_range(doc_type, start_year, end_year)
+                if include_repealed:
+                    grouped = self.discover_year_range(
+                        doc_type, start_year, end_year, include_repealed=True,
+                    )
+                else:
+                    grouped = self.discover_year_range(doc_type, start_year, end_year)
                 return {year: grouped[year] for year in range(start_year, end_year + 1)}
             except (requests.RequestException, ValueError, KeyError) as exc:
                 response = exc.response if isinstance(exc, requests.HTTPError) else None
@@ -1063,8 +1477,14 @@ class EurlexClient:
                     logger.warning(
                         "Splitting slow EUR-Lex query %s %s-%s", doc_type, start_year, end_year,
                     )
-                    recent = self._discover_windows(doc_type, middle + 1, end_year)
-                    recent.update(self._discover_windows(doc_type, start_year, middle))
+                    recent = self._discover_windows(
+                        doc_type, middle + 1, end_year, include_repealed=include_repealed,
+                    )
+                    recent.update(
+                        self._discover_windows(
+                            doc_type, start_year, middle, include_repealed=include_repealed,
+                        )
+                    )
                     return recent
                 if not transient or attempt:
                     return {year: str(exc) for year in range(start_year, end_year + 1)}
@@ -1107,6 +1527,23 @@ class EurlexClient:
                     continue
             if active_pacer is not None and response.status_code != 429 and response.status_code < 500:
                 active_pacer.record_success()
+            if response.status_code == 300:
+                choices = _CELLAR_CHOICE_HREF_RE.findall(response.text)
+                if not choices:
+                    raise NonTextualEurlexAct(f"empty 300 Multiple-Choice response for {safe}")
+                chosen = next((href for href in choices if href.endswith("/DOC_1")), choices[0])
+                if active_pacer is not None:
+                    active_pacer.wait()
+                response = self.session.get(
+                    chosen,
+                    headers={
+                        "Accept": "application/xhtml+xml, text/html",
+                        "Accept-Language": "ita",
+                    },
+                    timeout=(15, 60),
+                )
+                if response.status_code == 300:
+                    raise NonTextualEurlexAct(f"nested 300 Multiple-Choice response for {safe}")
             if response.status_code in {404, 406}:
                 raise NonTextualEurlexAct(f"no Italian HTML/XHTML manifestation for {safe}")
             response.raise_for_status()
@@ -1155,13 +1592,18 @@ class EurlexClient:
             source_format = "O"
             consolidated_date = None
             raw = self._call_fetch(celex, pacer=pacer, work_uri=work_uri)
-        articles, recitals, annexes = parse_eurlex_document(raw.decode("utf-8", errors="replace"))
+        allow_legacy_articles = entry["doc_type"] not in (*SECTOR6_TYPES, "COR")
+        articles, recitals, annexes = parse_eurlex_document(
+            raw.decode("utf-8", errors="replace"),
+            allow_legacy_articles=allow_legacy_articles,
+        )
         is_stub = len(articles) == 1 and articles[0][0] == "testo" and not annexes
         if source_format == "V" and target_celex != celex and (is_stub or not recitals):
             try:
                 base_raw = self._call_fetch(celex, pacer=pacer)
                 base_articles, base_recitals, base_annexes = parse_eurlex_document(
-                    base_raw.decode("utf-8", errors="replace")
+                    base_raw.decode("utf-8", errors="replace"),
+                    allow_legacy_articles=allow_legacy_articles,
                 )
                 base_is_stub = (
                     len(base_articles) == 1
@@ -1181,6 +1623,12 @@ class EurlexClient:
                 pass
         urn = f"urn:eurlex:celex:{celex}"
         acquired_at = datetime.now(timezone.utc).isoformat()
+        sector = entry.get("sector") or TYPE_SECTORS[entry["doc_type"]]
+        in_force = entry.get("in_force")
+        end_of_validity = _clean_end_of_validity(entry.get("end_of_validity"))
+        base_celex = entry.get("base_celex")
+        ecli = entry.get("ecli")
+        interpreted_celexes = entry.get("interpreted_celexes") or []
         metadata = {
             "celex": celex,
             "urn": urn,
@@ -1189,10 +1637,14 @@ class EurlexClient:
             "doc_date": entry.get("doc_date") or "",
             "publication_date": entry.get("publication_date") or "",
             "entry_into_force": entry.get("entry_into_force") or "",
+            "end_of_validity": end_of_validity or "",
             "consolidated_date": consolidated_date or "",
             "title": entry["title"],
             "url": entry.get("eli") or f"{EURLEX_WEB_BASE}{celex}",
             "acquired_at": acquired_at,
+            "ecli": ecli or "",
+            "base_celex": base_celex or "",
+            "interpreted_celex": ",".join(interpreted_celexes),
         }
         root = _build_eurlex_akn(metadata, articles, recitals=recitals, annexes=annexes)
         xml_bytes = ET.tostring(root, encoding="utf-8", xml_declaration=True)
@@ -1205,10 +1657,11 @@ class EurlexClient:
             temporary.replace(target)
         finally:
             temporary.unlink(missing_ok=True)
-        return {
+        result: dict = {
             "celex": celex,
             "urn": urn,
             "doc_type": entry["doc_type"],
+            "sector": sector,
             "year": entry["year"],
             "target_celex": target_celex,
             "source_format": source_format,
@@ -1216,6 +1669,10 @@ class EurlexClient:
             "doc_date": entry.get("doc_date"),
             "publication_date": entry.get("publication_date"),
             "entry_into_force": entry.get("entry_into_force"),
+            "in_force": in_force,
+            "end_of_validity": end_of_validity,
+            "base_celex": base_celex,
+            "ecli": ecli,
             "title": entry["title"],
             "url": metadata["url"],
             "acquired_at": acquired_at,
@@ -1227,6 +1684,9 @@ class EurlexClient:
             "xml_bytes": len(xml_bytes),
             "xml_sha256": hashlib.sha256(xml_bytes).hexdigest(),
         }
+        if interpreted_celexes:
+            result["interpreted_celexes"] = interpreted_celexes
+        return result
 
 
 _DEFAULT_DISCOVER_YEAR = EurlexClient.discover_year
@@ -1326,6 +1786,7 @@ def _database(destination: Path) -> sqlite3.Connection:
             status TEXT NOT NULL,
             checked_at TEXT,
             error TEXT,
+            include_repealed INTEGER DEFAULT 0,
             PRIMARY KEY (doc_type, year)
         );
         CREATE TABLE IF NOT EXISTS acts (
@@ -1336,11 +1797,24 @@ def _database(destination: Path) -> sqlite3.Connection:
             consolidated_date TEXT,
             status TEXT NOT NULL DEFAULT 'pending',
             record TEXT,
-            error TEXT
+            error TEXT,
+            in_force INTEGER,
+            end_of_validity TEXT,
+            sector TEXT,
+            base_celex TEXT,
+            ecli TEXT
         );
         CREATE INDEX IF NOT EXISTS eurlex_acts_export
             ON acts(status, doc_type, celex);
     """)
+    act_cols = {row["name"] for row in db.execute("PRAGMA table_info(acts)")}
+    for col_name, col_type in _ACTS_MIGRATIONS:
+        if col_name not in act_cols:
+            db.execute(f"ALTER TABLE acts ADD COLUMN {col_name} {col_type}")
+    window_cols = {row["name"] for row in db.execute("PRAGMA table_info(windows)")}
+    if "include_repealed" not in window_cols:
+        db.execute("ALTER TABLE windows ADD COLUMN include_repealed INTEGER DEFAULT 0")
+    db.commit()
     return db
 
 
@@ -1401,8 +1875,16 @@ def _load_existing_acts(db: sqlite3.Connection, celexes: list[str]) -> dict[str,
     return existing
 
 
-def _window_is_fresh(prior: sqlite3.Row | None, year: int, current_year: int) -> bool:
+def _window_is_fresh(
+    prior: sqlite3.Row | None,
+    year: int,
+    current_year: int,
+    *,
+    include_repealed: bool = False,
+) -> bool:
     if prior is None or year >= current_year or prior["status"] != "complete":
+        return False
+    if include_repealed and prior["doc_type"] in SECTOR3_TYPES and not prior["include_repealed"]:
         return False
     checked_at = prior["checked_at"]
     if not checked_at:
@@ -1420,15 +1902,19 @@ def archive(
     since_year: int = DEFAULT_SINCE_YEAR,
     until_year: int | None = None,
     doc_types: tuple[str, ...] = DEFAULT_TYPES,
+    include_repealed: bool = False,
+    include_corrigenda: bool = False,
     max_downloads: int | None = None,
     verify: bool = False,
     workers: int = DEFAULT_WORKERS,
     deadline_monotonic: float | None = None,
     on_progress: Callable[[], None] | None = None,
 ) -> dict:
-    """Resumable acquisition of in-force EU secondary legislation in Italian."""
+    """Resumable acquisition of EU legislation, corrigenda, preparatory acts and CJEU case-law in Italian."""
     import fcntl
 
+    if include_corrigenda and "COR" not in doc_types:
+        doc_types = (*doc_types, "COR")
     current_year = datetime.now(timezone.utc).year
     end = until_year if until_year is not None else current_year
     if since_year < MIN_YEAR or end < since_year or not doc_types or set(doc_types) - set(TYPE_LABELS):
@@ -1478,18 +1964,27 @@ def archive(
                 for doc_type in sorted(set(doc_types), key=lambda code: type_order[code])
             ]
             db.executemany(
-                "INSERT OR IGNORE INTO windows VALUES (?,?,'queued',NULL,NULL)", tasks,
+                "INSERT OR IGNORE INTO windows (doc_type, year, status, checked_at, error, include_repealed) "
+                "VALUES (?,?,'queued',NULL,NULL,0)",
+                tasks,
             )
             db.commit()
 
             prior_windows = {
                 (row["doc_type"], row["year"]): row
-                for row in db.execute("SELECT doc_type, year, status, checked_at FROM windows")
+                for row in db.execute(
+                    "SELECT doc_type, year, status, checked_at, include_repealed FROM windows"
+                )
             }
             stale_windows = [
                 (doc_type, year)
                 for doc_type, year in tasks
-                if not _window_is_fresh(prior_windows.get((doc_type, year)), year, current_year)
+                if not _window_is_fresh(
+                    prior_windows.get((doc_type, year)),
+                    year,
+                    current_year,
+                    include_repealed=include_repealed,
+                )
             ]
             chunks = _stale_year_chunks(stale_windows, type_order)
 
@@ -1512,7 +2007,9 @@ def archive(
                     discovery_local.client = worker_client
                     with discovery_clients_lock:
                         discovery_clients.append(worker_client)
-                return discovery_local.client._discover_windows(doc_type, start_year, end_year)
+                return discovery_local.client._discover_windows(
+                    doc_type, start_year, end_year, include_repealed=include_repealed,
+                )
 
             prefetch_pool: ThreadPoolExecutor | None = (
                 ThreadPoolExecutor(max_workers=min(SPARQL_DISCOVERY_WORKERS, len(chunks)))
@@ -1557,6 +2054,7 @@ def archive(
                         else:
                             grouped_entries = client._discover_windows(
                                 doc_type, chunk_years[-1], chunk_years[0],
+                                include_repealed=include_repealed,
                             )
                     except _DeadlineReached:
                         stopped = True
@@ -1575,42 +2073,63 @@ def archive(
                             if isinstance(entries, str):
                                 discovery_failed = True
                                 db.execute(
-                                    "INSERT OR REPLACE INTO windows VALUES (?,?,'failed',?,?)",
-                                    (doc_type, year, datetime.now(timezone.utc).isoformat(), entries),
+                                    "INSERT OR REPLACE INTO windows "
+                                    "(doc_type, year, status, checked_at, error, include_repealed) "
+                                    "VALUES (?,?,'failed',?,?,?)",
+                                    (
+                                        doc_type, year, datetime.now(timezone.utc).isoformat(),
+                                        entries, int(include_repealed),
+                                    ),
                                 )
                                 db.commit()
                                 logger.error("EUR-Lex discovery %s %s failed: %s", doc_type, year, entries)
                                 continue
                             db.execute(
-                                "INSERT OR REPLACE INTO windows VALUES (?,?,'pending',?,NULL)",
-                                (doc_type, year, datetime.now(timezone.utc).isoformat()),
+                                "INSERT OR REPLACE INTO windows "
+                                "(doc_type, year, status, checked_at, error, include_repealed) "
+                                "VALUES (?,?,'pending',?,NULL,?)",
+                                (
+                                    doc_type, year, datetime.now(timezone.utc).isoformat(),
+                                    int(include_repealed),
+                                ),
                             )
                             db.commit()
                             live_celexes = {entry["celex"] for entry in entries}
-                            existing_window_rows = db.execute(
-                                "SELECT celex FROM acts WHERE doc_type=? AND year=? "
-                                "AND status IN ('complete', 'non_textual')",
-                                (doc_type, year),
-                            ).fetchall()
-                            repealed = [
-                                (row["celex"],)
-                                for row in existing_window_rows
-                                if row["celex"] not in live_celexes
-                            ]
-                            if repealed:
-                                if not live_celexes and len(existing_window_rows) >= 20:
-                                    logger.warning(
-                                        "EUR-Lex discovery %s %s returned 0 acts vs %d archived; "
-                                        "skipping mass repeal marking",
-                                        doc_type, year, len(existing_window_rows),
-                                    )
-                                else:
-                                    db.executemany(
-                                        "UPDATE acts SET status='repealed', "
-                                        "error='no longer in force in CELLAR' WHERE celex=?",
-                                        repealed,
-                                    )
-                                    db.commit()
+                            if doc_type in SECTOR3_TYPES and not include_repealed:
+                                existing_window_rows = db.execute(
+                                    "SELECT celex FROM acts WHERE doc_type=? AND year=? "
+                                    "AND status IN ('complete', 'non_textual')",
+                                    (doc_type, year),
+                                ).fetchall()
+                                missing_celexes = [
+                                    row["celex"]
+                                    for row in existing_window_rows
+                                    if row["celex"] not in live_celexes
+                                ]
+                                if missing_celexes:
+                                    if not live_celexes and len(existing_window_rows) >= 20:
+                                        logger.warning(
+                                            "EUR-Lex discovery %s %s returned 0 acts vs %d archived; "
+                                            "skipping mass repeal marking",
+                                            doc_type, year, len(existing_window_rows),
+                                        )
+                                    else:
+                                        confirmed = client.confirm_repealed(missing_celexes)
+                                        if confirmed:
+                                            db.executemany(
+                                                "UPDATE acts SET status='repealed', in_force=0, "
+                                                "end_of_validity=COALESCE(?, end_of_validity), "
+                                                "error='no longer in force in CELLAR' WHERE celex=?",
+                                                [(end_date, celex) for celex, end_date in confirmed.items()],
+                                            )
+                                            db.commit()
+                                        unconfirmed = len(missing_celexes) - len(confirmed)
+                                        if unconfirmed:
+                                            logger.info(
+                                                "EUR-Lex %s %s: %d missing acts not confirmed repealed "
+                                                "(still in force or transient discovery gap)",
+                                                doc_type, year, unconfirmed,
+                                            )
                             existing_map = _load_existing_acts(
                                 db, [entry["celex"] for entry in entries],
                             )
@@ -1669,11 +2188,16 @@ def archive(
                                     assert record is not None
                                     db.execute(
                                         """INSERT OR REPLACE INTO acts
-                                           (celex, doc_type, year, target_celex, consolidated_date, status, record, error)
-                                           VALUES (?,?,?,?,?,'complete',?,NULL)""",
+                                           (celex, doc_type, year, target_celex, consolidated_date,
+                                            status, record, error, in_force, end_of_validity,
+                                            sector, base_celex, ecli)
+                                           VALUES (?,?,?,?,?,'complete',?,NULL,?,?,?,?,?)""",
                                         (
                                             record["celex"], doc_type, year, record["target_celex"],
                                             record["consolidated_date"], json.dumps(record, ensure_ascii=False),
+                                            record.get("in_force"), record.get("end_of_validity"),
+                                            record.get("sector"), record.get("base_celex"),
+                                            record.get("ecli"),
                                         ),
                                     )
                                     downloaded += 1
@@ -1681,11 +2205,16 @@ def archive(
                                 except NonTextualEurlexAct as exc:
                                     db.execute(
                                         """INSERT OR REPLACE INTO acts
-                                           (celex, doc_type, year, target_celex, consolidated_date, status, record, error)
-                                           VALUES (?,?,?,?,?,'non_textual',NULL,?)""",
+                                           (celex, doc_type, year, target_celex, consolidated_date,
+                                            status, record, error, in_force, end_of_validity,
+                                            sector, base_celex, ecli)
+                                           VALUES (?,?,?,?,?,'non_textual',NULL,?,?,?,?,?,?)""",
                                         (
                                             entry["celex"], doc_type, year, entry["target_celex"],
                                             entry.get("consolidated_date"), str(exc),
+                                            entry.get("in_force"), entry.get("end_of_validity"),
+                                            entry.get("sector") or TYPE_SECTORS[doc_type],
+                                            entry.get("base_celex"), entry.get("ecli"),
                                         ),
                                     )
                                     uncommitted += 1
@@ -1695,11 +2224,16 @@ def archive(
                                     failures += 1
                                     db.execute(
                                         """INSERT OR REPLACE INTO acts
-                                           (celex, doc_type, year, target_celex, consolidated_date, status, record, error)
-                                           VALUES (?,?,?,?,?,'failed',NULL,?)""",
+                                           (celex, doc_type, year, target_celex, consolidated_date,
+                                            status, record, error, in_force, end_of_validity,
+                                            sector, base_celex, ecli)
+                                           VALUES (?,?,?,?,?,'failed',NULL,?,?,?,?,?,?)""",
                                         (
                                             entry["celex"], doc_type, year, entry["target_celex"],
                                             entry.get("consolidated_date"), str(exc),
+                                            entry.get("in_force"), entry.get("end_of_validity"),
+                                            entry.get("sector") or TYPE_SECTORS[doc_type],
+                                            entry.get("base_celex"), entry.get("ecli"),
                                         ),
                                     )
                                     db.commit()
@@ -1723,16 +2257,26 @@ def archive(
                             if (not limited and not deadline_stopped) or first_error:
                                 status = "partial" if (failures or deadline_stopped) else "complete"
                                 db.execute(
-                                    "UPDATE windows SET status=?, checked_at=?, error=? WHERE doc_type=? AND year=?",
-                                    (status, datetime.now(timezone.utc).isoformat(), first_error, doc_type, year),
+                                    "UPDATE windows SET status=?, checked_at=?, error=?, "
+                                    "include_repealed=CASE WHEN ? THEN 1 ELSE include_repealed END "
+                                    "WHERE doc_type=? AND year=?",
+                                    (
+                                        status, datetime.now(timezone.utc).isoformat(), first_error,
+                                        int(include_repealed), doc_type, year,
+                                    ),
                                 )
                                 db.commit()
                             if failures:
                                 stopped = True
                         except Exception as exc:
                             db.execute(
-                                "INSERT OR REPLACE INTO windows VALUES (?,?,'failed',?,?)",
-                                (doc_type, year, datetime.now(timezone.utc).isoformat(), str(exc)),
+                                "INSERT OR REPLACE INTO windows "
+                                "(doc_type, year, status, checked_at, error, include_repealed) "
+                                "VALUES (?,?,'failed',?,?,?)",
+                                (
+                                    doc_type, year, datetime.now(timezone.utc).isoformat(),
+                                    str(exc), int(include_repealed),
+                                ),
                             )
                             db.commit()
                             logger.error("EUR-Lex window %s %s failed: %s", doc_type, year, exc)

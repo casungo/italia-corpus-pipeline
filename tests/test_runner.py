@@ -769,7 +769,8 @@ def test_eurlex_archive_loop_handles_backfill_failures_and_opt_in_hf(
     acq.mkdir()
     with eurlex_archive._database(acq) as db:
         db.execute(
-            "INSERT INTO acts VALUES ('32024R0001','R',2024,'32024R0001',NULL,'complete',?,NULL)",
+            "INSERT INTO acts (celex, doc_type, year, target_celex, consolidated_date, status, record, error) "
+            "VALUES ('32024R0001','R',2024,'32024R0001',NULL,'complete',?,NULL)",
             (json.dumps({"xml_sha256": "b" * 64}),),
         )
         db.commit()
@@ -1209,7 +1210,8 @@ def test_eurlex_watermark_tracks_code_modules_and_treaties(monkeypatch, tmp_path
 
     with eurlex_archive._database(tmp_path) as db:
         db.execute(
-            "INSERT INTO acts VALUES ('12016E/TXT','T',2016,'02016E/TXT-20160901',NULL,'complete',?,NULL)",
+            "INSERT INTO acts (celex, doc_type, year, target_celex, consolidated_date, status, record, error) "
+            "VALUES ('12016E/TXT','T',2016,'02016E/TXT-20160901',NULL,'complete',?,NULL)",
             (json.dumps({"xml_sha256": "c" * 64}),),
         )
         db.commit()

@@ -538,3 +538,82 @@ def test_acquire_act_does_not_steal_cited_law_number_from_h3_for_numberless_decr
     assert source["date"] == "1999-12-16"
     assert source["type"] == "DECRETO"
     assert source["number"] == ""
+
+
+def test_extract_s3_metadata_regions_provinces_bur_and_fallbacks():
+    toscana_rec = {
+        "urn": "urn:gu:s3:2008-03-08;008R0066",
+        "type": "LEGGE REGIONALE",
+        "date": "2007-12-11",
+        "number": "65",
+        "title": "Modifiche alla legge regionale 3 aprile 2006, n. 12.",
+    }
+    toscana_xml = (
+        "<akomaNtoso><act><body><article><p>"
+        "(Pubblicata nel Bollettino ufficiale della Regione Toscana n. 41 del 14 dicembre 2007)"
+        " IL CONSIGLIO REGIONALE Ha approvato</p></article></body></act></akomaNtoso>"
+    )
+    meta = gazzetta.extract_s3_metadata(toscana_rec, toscana_xml)
+    assert meta == {
+        "ente_tipo": "regione",
+        "ente_nome": "Toscana",
+        "ente_slug": "toscana",
+        "bur_date": "2007-12-14",
+        "bur_number": "41",
+        "doc_date": "2007-12-11",
+        "doc_number": "65",
+        "nir_urn_candidate": "urn:nir:regione.toscana:legge:2007-12-11;65",
+    }
+    assert toscana_rec["urn"] == "urn:gu:s3:2008-03-08;008R0066"
+
+    fvg_rec = {
+        "urn": "urn:gu:s3:2024-08-03;23R00549",
+        "type": "DECRETO DEL PRESIDENTE DELLA REGIONE",
+        "date": "",
+        "number": "",
+        "title": "Regolamento contributi.",
+    }
+    fvg_xml = (
+        "<akomaNtoso><act><body><article><p>"
+        "(Pubblicato nel Bollettino Ufficiale della Regione autonoma Friuli Venezia Giulia "
+        "dell'11 ottobre 2023, n. 41) ... Trieste, 2 ottobre 2023</p></article></body></act></akomaNtoso>"
+    )
+    fvg_meta = gazzetta.extract_s3_metadata(fvg_rec, fvg_xml)
+    assert fvg_meta["ente_tipo"] == "regione"
+    assert fvg_meta["ente_nome"] == "Friuli-Venezia Giulia"
+    assert fvg_meta["ente_slug"] == "friuli.venezia.giulia"
+    assert fvg_meta["bur_date"] == "2023-10-11"
+    assert fvg_meta["bur_number"] == "41"
+    assert fvg_meta["doc_date"] == "2023-10-02"
+    assert fvg_meta["nir_urn_candidate"] is None  # missing doc_number
+
+    trento_rec = {
+        "urn": "urn:gu:s3:1988-08-20;088R0426",
+        "type": "LEGGE PROVINCIALE",
+        "date": "1988-03-08",
+        "number": "12",
+        "title": "Norme della provincia autonoma di Trento.",
+    }
+    trento_xml = (
+        "<akomaNtoso><act><body><article><p>"
+        "(Pubblicata nel Bollettino ufficiale della Regione Trentino-Alto Adige n. 16 del 5 aprile 1988)"
+        " ... Trento, addi' 8 marzo 1988</p></article></body></act></akomaNtoso>"
+    )
+    trento_meta = gazzetta.extract_s3_metadata(trento_rec, trento_xml)
+    assert trento_meta["ente_tipo"] == "provincia_autonoma"
+    assert trento_meta["ente_nome"] == "Trento"
+    assert trento_meta["ente_slug"] == "trento"
+    assert trento_meta["bur_date"] == "1988-04-05"
+    assert trento_meta["bur_number"] == "16"
+    assert trento_meta["nir_urn_candidate"] == "urn:nir:provincia.autonoma.trento:legge:1988-03-08;12"
+
+    notice_rec = {
+        "urn": "urn:gu:s3:1994-05-01;094R0539",
+        "type": "AVVISO DI RETTIFICA",
+        "date": "",
+        "number": "",
+        "title": "Avviso di rettifica alla legge regionale della Toscana 12 gennaio 1994, n. 4.",
+    }
+    notice_meta = gazzetta.extract_s3_metadata(notice_rec, "<akomaNtoso><act><body></body></act></akomaNtoso>")
+    assert notice_meta["nir_urn_candidate"] is None
+

@@ -8,6 +8,7 @@ import re
 import threading
 import time
 import xml.etree.ElementTree as ET
+from collections.abc import Mapping
 from datetime import date, datetime, timedelta, timezone
 from functools import cache
 from html.parser import HTMLParser
@@ -74,6 +75,353 @@ _LOADING_PLACEHOLDER = re.compile(
     r"<h2\b[^>]*>\s*Gazzetta\s+in\s+fase\s+di\s+caricamento\s*</h2>",
     re.IGNORECASE,
 )
+
+# Canonical Italian regions and autonomous provinces for s3 metadata normalization.
+_S3_REGIONS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+    ("Abruzzo", "abruzzo", (r"abruzzo",)),
+    ("Basilicata", "basilicata", (r"basilicata",)),
+    ("Calabria", "calabria", (r"calabria",)),
+    ("Campania", "campania", (r"campania",)),
+    ("Emilia-Romagna", "emilia.romagna", (r"emilia[\s-]+romagna",)),
+    (
+        "Friuli-Venezia Giulia",
+        "friuli.venezia.giulia",
+        (r"friuli[\s-]+venezia\s+giulia",),
+    ),
+    ("Lazio", "lazio", (r"lazio",)),
+    ("Liguria", "liguria", (r"liguria",)),
+    ("Lombardia", "lombardia", (r"lombardia",)),
+    ("Marche", "marche", (r"marche",)),
+    ("Molise", "molise", (r"molise",)),
+    ("Piemonte", "piemonte", (r"piemonte",)),
+    ("Puglia", "puglia", (r"puglia",)),
+    ("Sardegna", "sardegna", (r"sardegna",)),
+    ("Sicilia", "sicilia", (r"sicilia(?:na)?",)),
+    ("Toscana", "toscana", (r"toscana",)),
+    (
+        "Trentino-Alto Adige",
+        "trentino.alto.adige",
+        (r"trentino[\s-]+alto\s*adige(?:/s[uü]dtirol)?", r"trento[\s-]+alto\s*adige"),
+    ),
+    ("Umbria", "umbria", (r"umbria",)),
+    (
+        "Valle d'Aosta",
+        "valle.aosta",
+        (r"valle\s+d['’]aosta(?:/vall[eé]e\s+d['’]aoste)?",),
+    ),
+    ("Veneto", "veneto", (r"veneto",)),
+)
+
+_S3_PROVINCES: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+    ("Bolzano", "bolzano", (r"bolzano(?:\s*-\s*alto\s+adige)?",)),
+    ("Trento", "trento", (r"trento",)),
+)
+
+_S3_CAPITAL_TO_ENTE: tuple[tuple[str, str, str, str], ...] = (
+    (r"l['’]aquila", "regione", "Abruzzo", "abruzzo"),
+    (r"potenza", "regione", "Basilicata", "basilicata"),
+    (r"catanzaro", "regione", "Calabria", "calabria"),
+    (r"napoli", "regione", "Campania", "campania"),
+    (r"bologna", "regione", "Emilia-Romagna", "emilia.romagna"),
+    (r"trieste", "regione", "Friuli-Venezia Giulia", "friuli.venezia.giulia"),
+    (r"genova", "regione", "Liguria", "liguria"),
+    (r"milano", "regione", "Lombardia", "lombardia"),
+    (r"ancona", "regione", "Marche", "marche"),
+    (r"campobasso", "regione", "Molise", "molise"),
+    (r"torino", "regione", "Piemonte", "piemonte"),
+    (r"bari", "regione", "Puglia", "puglia"),
+    (r"cagliari", "regione", "Sardegna", "sardegna"),
+    (r"palermo", "regione", "Sicilia", "sicilia"),
+    (r"firenze", "regione", "Toscana", "toscana"),
+    (r"perugia", "regione", "Umbria", "umbria"),
+    (r"aosta", "regione", "Valle d'Aosta", "valle.aosta"),
+    (r"venezia", "regione", "Veneto", "veneto"),
+)
+
+_S3_REGION_PATTERNS: tuple[tuple[str, str, re.Pattern[str]], ...] = tuple(
+    (
+        nome,
+        slug,
+        re.compile(
+            r"\b(?:" + "|".join(patterns) + r")\b",
+            re.IGNORECASE,
+        ),
+    )
+    for nome, slug, patterns in _S3_REGIONS
+)
+
+_S3_PROVINCE_PATTERNS: tuple[tuple[str, str, re.Pattern[str]], ...] = tuple(
+    (
+        nome,
+        slug,
+        re.compile(
+            r"\b(?:" + "|".join(patterns) + r")\b",
+            re.IGNORECASE,
+        ),
+    )
+    for nome, slug, patterns in _S3_PROVINCES
+)
+
+_S3_BUR_PAREN_RE = re.compile(
+    r"\((?:Pubblicat[ao]|Ripubblicat[ao])[^)]{5,320}\)",
+    re.IGNORECASE,
+)
+_S3_BUR_NUM_DATE_RE = re.compile(
+    rf"\bn\.?\s*(?P<num>[0-9A-Za-z/-]+)\s+del(?:l['’])?\s*"
+    rf"(?P<day>\d{{1,2}})[°º]?\s+(?P<month>{_MONTH_PATTERN})\s+(?P<year>\d{{4}})\b",
+    re.IGNORECASE,
+)
+_S3_BUR_DATE_NUM_RE = re.compile(
+    rf"\bdel(?:l['’])?\s*(?P<day>\d{{1,2}})[°º]?\s+(?P<month>{_MONTH_PATTERN})\s+(?P<year>\d{{4}})"
+    rf"\s*,?\s*n\.?\s*(?P<num>[0-9A-Za-z/-]+)\b",
+    re.IGNORECASE,
+)
+_S3_BUR_NUM_SLASH_DATE_RE = re.compile(
+    r"\bn\.?\s*(?P<num>[0-9A-Za-z/-]+)\s+del\s+(?P<day>\d{1,2})[-/](?P<month>\d{1,2})[-/](?P<year>\d{4})\b",
+    re.IGNORECASE,
+)
+_S3_BUR_DATE_ONLY_RE = re.compile(
+    rf"\bdel(?:l['’])?\s*(?P<day>\d{{1,2}})[°º]?\s+(?P<month>{_MONTH_PATTERN})\s+(?P<year>\d{{4}})\b",
+    re.IGNORECASE,
+)
+_S3_BUR_NUM_ONLY_RE = re.compile(r"\bn\.?\s*(?P<num>[0-9]+[A-Za-z0-9/-]*)\b", re.IGNORECASE)
+
+_S3_PROVINCIA_MENTION_RE = re.compile(
+    r"\bprovincia\s+autonoma\s+di\s+(bolzano|trento)\b"
+    r"|\b(?:giunta|consiglio|presidente\s+della)\s+provinciale\s+di\s+(bolzano|trento)\b",
+    re.IGNORECASE,
+)
+_S3_REGIONE_MENTION_RE = re.compile(
+    r"\bregione\s+(?:autonoma\s+)?(?:della\s+|del\s+|dello\s+|dell['’]\s*)?"
+    r"([A-Za-zÀ-ÿ'’\-]+(?:\s+[A-Za-zÀ-ÿ'’\-]+){0,3})",
+    re.IGNORECASE,
+)
+_S3_CLOSING_DATE_RE = re.compile(
+    rf"\b(?P<city>L['’]Aquila|Potenza|Catanzaro|Napoli|Bologna|Trieste|Roma|Genova|Milano|"
+    rf"Ancona|Campobasso|Torino|Bari|Cagliari|Palermo|Firenze|Trento|Bolzano|Perugia|Aosta|Venezia)"
+    rf"\s*,\s*(?:add[iì]['’]?\s+)?(?P<day>\d{{1,2}})[°º]?\s+(?P<month>{_MONTH_PATTERN})\s+(?P<year>\d{{4}})\b",
+    re.IGNORECASE,
+)
+_S3_XML_DOC_DATE_RE = re.compile(r'<docDate\b[^>]*\bdate="(\d{4}-\d{2}-\d{2})"')
+_S3_XML_DOC_NUMBER_RE = re.compile(r"<docNumber\b[^>]*>([^<]+)</docNumber>")
+_S3_SELF_NUMBER_RE = re.compile(
+    r"\b(?:parte\s+integrante\s+del\s+decreto|presente\s+(?:legge|decreto|regolamento))\b[^.;\n]{0,80}"
+    r"\bn\.?\s*(?P<num>[0-9][0-9A-Za-z/-]*)",
+    re.IGNORECASE,
+)
+
+_S3_NIR_TYPE_MAP: dict[str, str] = {
+    "LEGGE REGIONALE": "legge",
+    "LEGGE PROVINCIALE": "legge",
+    "LEGGE": "legge",
+    "LEGGE STATUTARIA REGIONALE": "legge.statutaria",
+    "LEGGE STATUTARIA": "legge.statutaria",
+    "STATUTO DELLA REGIONE": "statuto",
+    "REGOLAMENTO REGIONALE": "regolamento",
+    "REGOLAMENTO": "regolamento",
+    "DECRETO DEL PRESIDENTE DELLA GIUNTA REGIONALE": "decreto.presidente.giunta.regionale",
+    "DECRETO DEL PRESIDENTE DELLA REGIONE": "decreto.presidente.regione",
+    "DECRETO DEL PRESIDENTE DELLA GIUNTA PROVINCIALE": "decreto.presidente.giunta.provinciale",
+    "DECRETO DEL PRESIDENTE DELLA PROVINCIA": "decreto.presidente.provincia",
+    "DECRETO PRESIDENZIALE": "decreto.presidenziale",
+    "DECRETO": "decreto",
+    "DELIBERAZIONE DELLA GIUNTA PROVINCIALE": "deliberazione.giunta.provinciale",
+    "DELIBERAZIONE DEL CONSIGLIO REGIONALE": "deliberazione.consiglio.regionale",
+}
+
+
+def _strip_xml_body_text(xml_text: str) -> str:
+    body_idx = xml_text.find("<body")
+    fragment = xml_text[body_idx:] if body_idx != -1 else xml_text
+    cleaned = re.sub(r"<[^>]+>", " ", fragment)
+    return " ".join(cleaned.split())
+
+
+def _match_region_name(text: str) -> tuple[str, str] | None:
+    for nome, slug, pattern in _S3_REGION_PATTERNS:
+        if pattern.search(text):
+            return nome, slug
+    return None
+
+
+def _match_province_name(text: str) -> tuple[str, str] | None:
+    for nome, slug, pattern in _S3_PROVINCE_PATTERNS:
+        if pattern.search(text):
+            return nome, slug
+    return None
+
+
+def _is_iso_date(value: str | None) -> bool:
+    if not value or len(value) != 10:
+        return False
+    try:
+        date.fromisoformat(value)
+        return True
+    except ValueError:
+        return False
+
+
+def _extract_bur_reference(head: str) -> tuple[str | None, str | None, str | None]:
+    match = _S3_BUR_PAREN_RE.search(head)
+    if not match:
+        return None, None, None
+    paren = match.group(0)
+    bur_date: str | None = None
+    bur_number: str | None = None
+    if m := _S3_BUR_NUM_DATE_RE.search(paren):
+        bur_number = m.group("num").strip().rstrip(",.")
+        bur_date = _parse_italian_date(m.group("day"), m.group("month"), m.group("year")) or None
+    elif m := _S3_BUR_DATE_NUM_RE.search(paren):
+        bur_number = m.group("num").strip().rstrip(",.")
+        bur_date = _parse_italian_date(m.group("day"), m.group("month"), m.group("year")) or None
+    elif m := _S3_BUR_NUM_SLASH_DATE_RE.search(paren):
+        bur_number = m.group("num").strip().rstrip(",.")
+        try:
+            bur_date = date(int(m.group("year")), int(m.group("month")), int(m.group("day"))).isoformat()
+        except ValueError:
+            bur_date = None
+    else:
+        if m := _S3_BUR_DATE_ONLY_RE.search(paren):
+            bur_date = _parse_italian_date(m.group("day"), m.group("month"), m.group("year")) or None
+        if m := _S3_BUR_NUM_ONLY_RE.search(paren):
+            bur_number = m.group("num").strip().rstrip(",.")
+    return bur_date, bur_number, paren
+
+
+def _normalize_s3_nir_type(act_type: str | None) -> str | None:
+    normalized = " ".join((act_type or "").split()).upper()
+    if not normalized:
+        return None
+    if normalized in _S3_NIR_TYPE_MAP:
+        return _S3_NIR_TYPE_MAP[normalized]
+    # Handle occasional trailing ", n. X" artifacts in legacy headers.
+    stripped = re.sub(r"\s*,\s*N\.?\s*\S+.*$", "", normalized).strip()
+    return _S3_NIR_TYPE_MAP.get(stripped)
+
+
+def extract_s3_metadata(
+    record: Mapping[str, Any],
+    xml_text: str | None = None,
+) -> dict[str, Any]:
+    """Extract normalized regional/provincial metadata from a Gazzetta s3 record and XML.
+
+    Pure function: never mutates `record` and never alters the primary `urn:gu:s3:...` URN.
+    """
+    act_type = " ".join(str(record.get("type") or "").split())
+    title = " ".join(str(record.get("title") or "").split())
+    is_provincial_type = "PROVINCI" in act_type.upper()
+
+    body = _strip_xml_body_text(xml_text) if xml_text else ""
+    head = body[:600]
+    tail = body[-600:] if len(body) > 600 else body
+
+    bur_date, bur_number, bur_paren = _extract_bur_reference(head)
+
+    ente_tipo: str | None = None
+    ente_nome: str | None = None
+    ente_slug: str | None = None
+
+    # 1. Provincial acts: resolve Bolzano vs Trento without letting Trentino-Alto Adige BUR win.
+    if is_provincial_type:
+        for source_text in (title, head, tail, body[:2000]):
+            if not source_text:
+                continue
+            if m := _S3_PROVINCIA_MENTION_RE.search(source_text):
+                prov = (m.group(1) or m.group(2) or "").strip()
+                if matched := _match_province_name(prov):
+                    ente_tipo, ente_nome, ente_slug = "provincia_autonoma", matched[0], matched[1]
+                    break
+        if ente_tipo is None:
+            for source_text in (tail, title, head):
+                if not source_text:
+                    continue
+                if matched := _match_province_name(source_text):
+                    ente_tipo, ente_nome, ente_slug = "provincia_autonoma", matched[0], matched[1]
+                    break
+    else:
+        # 2. Explicit provincial mention even on generic types (e.g. AVVISO DI RETTIFICA).
+        for source_text in (title, head):
+            if m := _S3_PROVINCIA_MENTION_RE.search(source_text):
+                prov = (m.group(1) or m.group(2) or "").strip()
+                if matched := _match_province_name(prov):
+                    ente_tipo, ente_nome, ente_slug = "provincia_autonoma", matched[0], matched[1]
+                    break
+        # 3. BUR / GURS header parenthetical is the highest-signal source for regions.
+        if ente_tipo is None and bur_paren:
+            if matched := _match_region_name(bur_paren):
+                ente_tipo, ente_nome, ente_slug = "regione", matched[0], matched[1]
+        # 4. Explicit "Regione <X>" mention in tail (promulgation formula), title, or head.
+        if ente_tipo is None:
+            for source_text in (tail, title, head, body[:2500]):
+                if not source_text:
+                    continue
+                for m in _S3_REGIONE_MENTION_RE.finditer(source_text):
+                    if matched := _match_region_name(m.group(1)):
+                        ente_tipo, ente_nome, ente_slug = "regione", matched[0], matched[1]
+                        break
+                if ente_tipo is not None:
+                    break
+        # 5. Closing promulgation city fallback (e.g. "Firenze, 7 agosto 2020").
+        if ente_tipo is None and tail:
+            if m := _S3_CLOSING_DATE_RE.search(tail):
+                city_lower = m.group("city").casefold()
+                if city_lower == "roma":
+                    ente_tipo, ente_nome, ente_slug = "regione", "Lazio", "lazio"
+                else:
+                    for pattern, kind, nome, slug in _S3_CAPITAL_TO_ENTE:
+                        if re.fullmatch(pattern, city_lower):
+                            ente_tipo, ente_nome, ente_slug = kind, nome, slug
+                            break
+
+    # Fallback doc_date and doc_number when missing in record header.
+    raw_date = str(record.get("date") or "").strip()
+    doc_date: str | None = raw_date if _is_iso_date(raw_date) else None
+    if doc_date is None and xml_text:
+        if m := _S3_XML_DOC_DATE_RE.search(xml_text):
+            if _is_iso_date(m.group(1)):
+                doc_date = m.group(1)
+    if doc_date is None and tail and is_normative_act_type(act_type):
+        if m := _S3_CLOSING_DATE_RE.search(tail):
+            parsed = _parse_italian_date(m.group("day"), m.group("month"), m.group("year"))
+            if parsed:
+                doc_date = parsed
+
+    raw_number = str(record.get("number") or "").strip()
+    doc_number: str | None = raw_number or None
+    if doc_number is None and xml_text:
+        if m := _S3_XML_DOC_NUMBER_RE.search(xml_text):
+            candidate = " ".join(m.group(1).split())
+            if candidate:
+                doc_number = candidate
+    if doc_number is None and tail and is_normative_act_type(act_type):
+        if m := _S3_SELF_NUMBER_RE.search(tail):
+            doc_number = m.group("num").strip().rstrip(",.")
+
+    # Best-effort NIR URN candidate (never replaces primary urn:gu:s3:<pub_date>;<code>).
+    nir_urn_candidate: str | None = None
+    nir_type = _normalize_s3_nir_type(act_type)
+    if (
+        is_normative_act_type(act_type)
+        and ente_tipo
+        and ente_slug
+        and nir_type
+        and doc_date
+        and doc_number
+    ):
+        authority_prefix = "provincia.autonoma" if ente_tipo == "provincia_autonoma" else "regione"
+        clean_num = re.sub(r"\s+", "", doc_number).lower()
+        nir_urn_candidate = f"urn:nir:{authority_prefix}.{ente_slug}:{nir_type}:{doc_date};{clean_num}"
+
+    return {
+        "ente_tipo": ente_tipo,
+        "ente_nome": ente_nome,
+        "ente_slug": ente_slug,
+        "bur_date": bur_date,
+        "bur_number": bur_number,
+        "doc_date": doc_date,
+        "doc_number": doc_number,
+        "nir_urn_candidate": nir_urn_candidate,
+    }
 
 
 def normalize_gazzetta_xml(content: bytes) -> bytes:

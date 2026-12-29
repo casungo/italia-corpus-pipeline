@@ -1320,3 +1320,121 @@ def test_redirect_cannot_download_signed_publication(tmp_path, monkeypatch):
     monkeypatch.setattr(collector.session, "get", redirect)
     with pytest.raises(ValueError, match="unsigned PDF"):
         ga.download_publication(collector, url, "pdf")
+
+
+def test_backfill_s3_metadata_dry_run_apply_and_idempotent(tmp_path):
+    xml_rel = "xml/s3/2021-03-27-21R00035.xml"
+    xml_path = tmp_path / xml_rel
+    xml_path.parent.mkdir(parents=True, exist_ok=True)
+    xml_path.write_text(
+        "<akomaNtoso><act><body><article><p>"
+        "(Pubblicata nel Bollettino Ufficiale della Regione Toscana n. 132 del 18 dicembre 2020) "
+        "Firenze, 15 dicembre 2020"
+        "</p></article></body></act></akomaNtoso>",
+        encoding="utf-8",
+    )
+    record = {
+        "code": "21R00035",
+        "date": "",
+        "publication_date": "2021-03-27",
+        "number": "97",
+        "type": "LEGGE REGIONALE",
+        "title": "Misure straordinarie.",
+        "urn": "urn:gu:s3:2021-03-27;21R00035",
+        "path": xml_rel,
+        "articles": 1,
+        "series": "s3",
+    }
+    with closing(ga._database(tmp_path)) as db:
+        db.execute(
+            "INSERT INTO acts(url,status,record,series,urn,articles,source_id) "
+            "VALUES (?,'complete',?,'s3',?,1,'testuale-regioni')",
+            ("https://www.gazzettaufficiale.it/eli/id/2021/03/27/21R00035/s3", json.dumps(record), record["urn"]),
+        )
+        db.commit()
+
+    dry = ga.backfill_s3_metadata(tmp_path, apply=False)
+    assert dry["applied"] is False
+    assert dry["total"] == 1
+    assert dry["is_normative_backfilled"] == 1
+    assert dry["with_ente"] == 1
+    assert dry["doc_date_recovered"] == 1
+    assert dry["with_nir_urn_candidate"] == 1
+    assert dry["updated_rows"] == 1
+
+    # Dry-run must not mutate the database.
+    with closing(sqlite3.connect(tmp_path / "archive.sqlite")) as db:
+        raw = json.loads(db.execute("SELECT record FROM acts").fetchone()[0])
+        assert "is_normative" not in raw and "s3_metadata" not in raw
+
+    applied = ga.backfill_s3_metadata(tmp_path, apply=True)
+    assert applied["applied"] is True and applied["updated_rows"] == 1
+
+    with closing(sqlite3.connect(tmp_path / "archive.sqlite")) as db:
+        saved = json.loads(db.execute("SELECT record FROM acts").fetchone()[0])
+        assert saved["urn"] == "urn:gu:s3:2021-03-27;21R00035"
+        assert saved["is_normative"] is True
+        assert saved["date"] == "2020-12-15"
+        assert saved["s3_metadata"]["ente_slug"] == "toscana"
+        assert saved["s3_metadata"]["nir_urn_candidate"] == "urn:nir:regione.toscana:legge:2020-12-15;97"
+
+    # Second apply is a no-op (idempotent).
+    again = ga.backfill_s3_metadata(tmp_path, apply=True)
+    assert again["updated_rows"] == 0
+    assert again["is_normative_backfilled"] == 0
+
+
+def test_drain_pending_acts_drains_orphan_pending_without_windows(tmp_path, monkeypatch):
+    act_url = "https://www.gazzettaufficiale.it/eli/id/2025/01/10/25A00001/sg"
+    with closing(ga._database(tmp_path)) as db:
+        db.execute(
+            "INSERT INTO acts(url,status,error,series,source_id) "
+            "VALUES (?,'pending','requeued for act number extraction','sg',NULL)",
+            (act_url,),
+        )
+        db.commit()
+
+    def fake_fetch(collector, url, series, *, deadline_monotonic=None):
+        assert url == act_url and series == "sg"
+        xml_path = collector.destination / "xml" / "sg" / "2025-01-10-25A00001.xml"
+        xml_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = b"<akomaNtoso/>"
+        xml_path.write_bytes(payload)
+        return {
+            "urn": "urn:gu:sg:2025-01-10;25A00001",
+            "series": "sg",
+            "articles": 1,
+            "path": "xml/sg/2025-01-10-25A00001.xml",
+            "xml_bytes": len(payload),
+            "xml_sha256": hashlib.sha256(payload).hexdigest(),
+        }
+
+    monkeypatch.setattr(ga, "_fetch_act_record", fake_fetch)
+    result = ga.drain_pending_acts(tmp_path)
+    assert result == {
+        "found": 1,
+        "completed": 1,
+        "non_textual": 0,
+        "missing": 0,
+        "failed": 0,
+        "remaining": 0,
+        "stopped_by_deadline": False,
+    }
+    with closing(sqlite3.connect(tmp_path / "archive.sqlite")) as db:
+        status, urn = db.execute("SELECT status, urn FROM acts WHERE url=?", (act_url,)).fetchone()
+        assert status == "complete" and urn == "urn:gu:sg:2025-01-10;25A00001"
+
+
+def test_archive_status_explicitly_records_excluded_non_normative_sources(tmp_path, monkeypatch):
+    year = datetime.now(timezone.utc).year
+    setup_archive(tmp_path, monkeypatch, year)
+    result = ga.archive(tmp_path, since_year=year, kinds=("pdf",))
+    excluded = {item["source"]: item["series"] for item in result["excluded_sources"]}
+    assert excluded == {
+        "testuale-concorsi": "s4",
+        "testuale-parte_seconda": "p2",
+        "testuale-contratti": "s5",
+    }
+    status_file = json.loads((tmp_path / "archive-status.json").read_text(encoding="utf-8"))
+    assert status_file["excluded_sources"] == result["excluded_sources"]
+

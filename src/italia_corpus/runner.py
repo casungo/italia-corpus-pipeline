@@ -1401,6 +1401,7 @@ def run_eurlex_archive_loop(
     workers: int = 10,
     max_downloads: int | None = None,
     verify: bool = False,
+    include_repealed: bool = False,
 ) -> None:
     """Continuously backfill and incrementally update the local EUR-Lex Italian archive."""
     from . import eurlex_archive
@@ -1430,6 +1431,9 @@ def run_eurlex_archive_loop(
     effective_types = doc_types
     if env_types := _csv_env("EURLEX_TYPES"):
         effective_types = tuple(value.upper() for value in env_types)
+    if _truthy_env("EURLEX_INCLUDE_CORRIGENDA") and "COR" not in effective_types:
+        effective_types = (*effective_types, "COR")
+    effective_include_repealed = include_repealed or _truthy_env("EURLEX_INCLUDE_REPEALED")
 
     heartbeat = heartbeat_path()
     state = state_path(heartbeat)
@@ -1485,6 +1489,7 @@ def run_eurlex_archive_loop(
                 since_year=effective_since_year,
                 until_year=until_year,
                 doc_types=effective_types,
+                include_repealed=effective_include_repealed,
                 workers=effective_workers,
                 max_downloads=max_downloads,
                 verify=verify,

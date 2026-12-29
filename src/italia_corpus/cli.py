@@ -296,6 +296,32 @@ def build_parser() -> argparse.ArgumentParser:
         help="EUR-Lex Italian archive directory",
     )
     publish.add_argument(
+        "--parlamento", dest="parlamento_archive", type=Path,
+        help="Parlamento italiano archive directory",
+    )
+    publish.add_argument(
+        "--giurisprudenza", dest="giurisprudenza_archive", type=Path,
+        help="Giurisprudenza aperta archive directory",
+    )
+    publish.add_argument(
+        "--regioni", dest="regioni_archive", type=Path,
+        help="Legislazione regionale e Province autonome archive directory",
+    )
+    publish.add_argument(
+        "--prassi", dest="prassi_archive", type=Path,
+        help="Prassi amministrativa e Autorità indipendenti archive directory",
+    )
+    publish.add_argument(
+        "--lavoro-locali", dest="lavoro_locali_archive", type=Path,
+        help="Contrattazione collettiva (CNEL/ARAN) e fonti locali (DAIT) archive directory",
+    )
+    publish.add_argument(
+        "--include-openga",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="include OpenGA (CC BY 4.0) metadata records when exporting --giurisprudenza (default: enabled)",
+    )
+    publish.add_argument(
         "--normattiva-reference", type=Path,
         help="Normattiva snapshot used only to reconcile Gazzetta overlap without exporting normattiva",
     )
@@ -346,22 +372,191 @@ def build_parser() -> argparse.ArgumentParser:
     archive.add_argument("--verify", action="store_true", help="check archived binary hashes and requeue missing or damaged files")
     archive.add_argument("--prune-http-cache", action="store_true", help="delete stale raw HTML cache files under http/")
     archive.add_argument("--compact-db", action="store_true", help="trim redundant resource lists and VACUUM archive.sqlite")
+    archive.add_argument(
+        "--drain-pending",
+        action="store_true",
+        help="drain orphan/pending rows in acts without modifying window discovery",
+    )
     archive.add_argument("--loop", action="store_true", help="continuously backfill and re-check on schedule")
     archive.add_argument("--ipv4-only", action="store_true", help="disable IPv6 in this process for urllib3 connections")
     archive.set_defaults(handler=_gazzetta_archive)
+    backfill_s3 = sub.add_parser(
+        "gazzetta-backfill-s3",
+        help="backfill is_normative and normalized regional metadata on s3 acts in archive.sqlite",
+    )
+    backfill_s3.add_argument("destination", type=Path)
+    mode_group = backfill_s3.add_mutually_exclusive_group()
+    mode_group.add_argument(
+        "--dry-run",
+        action="store_true",
+        default=True,
+        help="inspect archive.sqlite in read-only mode and report coverage stats (default)",
+    )
+    mode_group.add_argument(
+        "--apply",
+        action="store_true",
+        help="persist normalized s3 metadata and is_normative updates into archive.sqlite",
+    )
+    backfill_s3.set_defaults(handler=_gazzetta_backfill_s3)
     eurlex = sub.add_parser(
         "eurlex",
-        help="resume in-force EU secondary legislation in Italian from EUR-Lex CELLAR",
+        help="resume EU legislation, corrigenda, preparatory acts and CJEU case-law in Italian from EUR-Lex CELLAR",
     )
     eurlex.add_argument("destination", type=Path)
     eurlex.add_argument("--since-year", type=int, default=1952)
     eurlex.add_argument("--until-year", type=int)
-    eurlex.add_argument("--types", nargs="+", choices=["R", "L", "D", "T"], default=["R", "L"])
+    eurlex.add_argument(
+        "--types",
+        nargs="+",
+        choices=["R", "L", "D", "T", "COR", "PC", "DC", "SC", "CJ", "CO", "CC"],
+        default=["R", "L"],
+    )
+    eurlex.add_argument(
+        "--include-repealed",
+        action="store_true",
+        help="include non-in-force / repealed sector 3 acts (R, L, D)",
+    )
+    eurlex.add_argument(
+        "--include-corrigenda",
+        action="store_true",
+        help="also acquire sector 3 corrigenda (COR / R( CELEX)",
+    )
     eurlex.add_argument("--workers", type=int, default=10)
     eurlex.add_argument("--max-downloads", type=int)
     eurlex.add_argument("--verify", action="store_true", help="check archived XML hashes and requeue damaged acts")
     eurlex.add_argument("--loop", action="store_true", help="continuously backfill and re-check on schedule")
     eurlex.set_defaults(handler=_eurlex_archive)
+    parlamento = sub.add_parser(
+        "parlamento",
+        help="resume Italian parliamentary works (Camera ELI-DL, Senato SPARQL & AKN XML)",
+    )
+    parlamento.add_argument("destination", type=Path)
+    parlamento.add_argument("--legislatures", nargs="+", type=int, default=[19])
+    parlamento.add_argument(
+        "--sources",
+        nargs="+",
+        choices=["camera-elidl", "senato-sparql", "senato-akn"],
+        default=["camera-elidl", "senato-sparql", "senato-akn"],
+    )
+    parlamento.add_argument("--max-items", type=int)
+    parlamento.add_argument(
+        "--normattiva-reference",
+        type=Path,
+        help="Normattiva snapshot (read-only) used to verify approved law URN coverage",
+    )
+    parlamento.add_argument(
+        "--verify", action="store_true", help="verify archived AKN XML checksums and requeue damaged files"
+    )
+    parlamento.set_defaults(handler=_parlamento_archive)
+    giurisprudenza = sub.add_parser(
+        "giurisprudenza",
+        help="resume open case-law archives (Corte costituzionale, OpenGA metadata, CEDU HUDOC)",
+    )
+    giurisprudenza.add_argument("destination", type=Path)
+    giurisprudenza.add_argument(
+        "--sources",
+        nargs="+",
+        choices=["corte-costituzionale", "openga", "hudoc"],
+        default=["corte-costituzionale", "openga", "hudoc"],
+    )
+    giurisprudenza.add_argument(
+        "--corte-partitions",
+        nargs="+",
+        choices=["2001_oggi", "1981_2000", "1956_1980"],
+        default=["2001_oggi"],
+    )
+    giurisprudenza.add_argument("--hudoc-language", help="optional HUDOC language ISO code (e.g. ENG, FRE, ITA)")
+    giurisprudenza.add_argument("--max-items", type=int)
+    giurisprudenza.add_argument(
+        "--normattiva-reference",
+        type=Path,
+        help="Normattiva snapshot (read-only) used to cross-link impugned/unconstitutional URNs",
+    )
+    giurisprudenza.add_argument("--verify", action="store_true", help="run SQLite integrity check")
+    giurisprudenza.set_defaults(handler=_giurisprudenza_archive)
+    prassi = sub.add_parser(
+        "prassi",
+        help="resume administrative guidance & independent authorities archives (AGCM, Banca d'Italia, ARERA, AGCOM, Stato-Regioni)",
+    )
+    prassi.add_argument("destination", type=Path)
+    prassi.add_argument(
+        "--sources",
+        nargs="+",
+        choices=[
+            "agcm-opendata",
+            "agcm-rss",
+            "bancaditalia-bds",
+            "bancaditalia-provvedimenti",
+            "arera-atti",
+            "agcom-provvedimenti",
+            "statoregioni-sedute",
+        ],
+        default=[
+            "agcm-opendata",
+            "agcm-rss",
+            "bancaditalia-bds",
+            "bancaditalia-provvedimenti",
+            "arera-atti",
+            "agcom-provvedimenti",
+            "statoregioni-sedute",
+        ],
+    )
+    prassi.add_argument("--max-items", type=int)
+    prassi.add_argument("--verify", action="store_true", help="run SQLite integrity check")
+    prassi.set_defaults(handler=_prassi_archive)
+    lavoro_locali = sub.add_parser(
+        "lavoro-locali",
+        help="resume CNEL/ARAN collective bargaining metadata and DAIT local-government open data/statutes",
+    )
+    lavoro_locali.add_argument("destination", type=Path)
+    lavoro_locali.add_argument(
+        "--sources",
+        nargs="+",
+        choices=["cnel-ccnl", "cnel-aran-pa", "dait-amministratori", "dait-statuti"],
+        default=["cnel-ccnl", "cnel-aran-pa", "dait-amministratori", "dait-statuti"],
+    )
+    lavoro_locali.add_argument("--cnel-types", nargs="+")
+    lavoro_locali.add_argument(
+        "--dait-datasets",
+        nargs="+",
+        choices=[
+            "ammreg",
+            "ammprov",
+            "ammmetropolitani",
+            "ammcom",
+            "maggiororgano",
+            "organistraordinariincarica",
+        ],
+        default=["ammreg", "ammprov", "ammmetropolitani", "ammcom"],
+    )
+    lavoro_locali.add_argument("--statuti-max-pages", type=int, default=5)
+    lavoro_locali.add_argument("--max-items", type=int)
+    lavoro_locali.add_argument("--verify", action="store_true", help="run SQLite integrity check")
+    lavoro_locali.set_defaults(handler=_lavoro_locali_archive)
+    from .regioni_archive import ALL_JURISDICTIONS, DEFAULT_JURISDICTIONS, DEFAULT_REQUEST_INTERVAL
+
+    regioni = sub.add_parser(
+        "regioni",
+        help="resume regional and autonomous provincial legislation archives (Trento, Calabria, Toscana, Piemonte)",
+    )
+    regioni.add_argument("destination", type=Path)
+    regioni.add_argument(
+        "--jurisdictions",
+        nargs="+",
+        choices=ALL_JURISDICTIONS,
+        default=list(DEFAULT_JURISDICTIONS),
+    )
+    regioni.add_argument("--since-year", type=int)
+    regioni.add_argument("--until-year", type=int)
+    regioni.add_argument("--max-items", type=int)
+    regioni.add_argument("--verify", action="store_true", help="verify SHA-256 checksums of archived files")
+    regioni.add_argument(
+        "--reconcile-s3",
+        type=Path,
+        help="Optional Gazzetta archive path (read-only) for s3 URN reconciliation",
+    )
+    regioni.add_argument("--request-interval", type=float, default=DEFAULT_REQUEST_INTERVAL)
+    regioni.set_defaults(handler=_regioni_archive)
     act = sub.add_parser("gazzetta-act", help="acquire one original act, including historical acts")
     act.add_argument("url")
     act.add_argument("destination", type=Path)
@@ -427,6 +622,12 @@ def _publish_hf(args: argparse.Namespace) -> int:
             normattiva_artifacts=args.normattiva_artifacts,
             gazzetta_archive=args.gazzetta_archive,
             eurlex_archive=args.eurlex_archive,
+            parlamento_archive=args.parlamento_archive,
+            giurisprudenza_archive=args.giurisprudenza_archive,
+            regioni_archive=args.regioni_archive,
+            prassi_archive=args.prassi_archive,
+            lavoro_locali_archive=args.lavoro_locali_archive,
+            include_openga=args.include_openga,
             normattiva_reference=args.normattiva_reference,
             max_chars=args.max_chars,
             dry_run=args.dry_run,
@@ -455,16 +656,33 @@ def _gazzetta(args):
 
 def _gazzetta_archive(args):
     from .gazzetta_archive import (
-        DEFAULT_TEXT_WORKERS, archive, compact_archive_db, prune_http_cache,
+        DEFAULT_TEXT_WORKERS,
+        archive,
+        compact_archive_db,
+        drain_pending_acts,
+        prune_http_cache,
     )
 
-    if getattr(args, "prune_http_cache", False) or getattr(args, "compact_db", False):
+    if (
+        getattr(args, "prune_http_cache", False)
+        or getattr(args, "compact_db", False)
+        or getattr(args, "drain_pending", False)
+    ):
         report: dict[str, object] = {}
+        if getattr(args, "drain_pending", False):
+            text_workers = DEFAULT_TEXT_WORKERS if args.text_workers is None else args.text_workers
+            report["drain_pending"] = drain_pending_acts(
+                args.destination,
+                max_acts=args.max_downloads,
+                text_workers=text_workers,
+            )
         if getattr(args, "prune_http_cache", False):
             report["prune_http_cache"] = prune_http_cache(args.destination)
         if getattr(args, "compact_db", False):
             report["compact_db"] = compact_archive_db(args.destination)
-        if not args.loop and not args.verify and args.max_downloads is None:
+        if not args.loop and not args.verify and (
+            args.max_downloads is None or getattr(args, "drain_pending", False)
+        ):
             _print(report, True)
             return 0
 
@@ -504,7 +722,19 @@ def _gazzetta_archive(args):
     return 1 if any(row["status"] in {"failed", "partial"} for row in result["windows"]) else 0
 
 
+def _gazzetta_backfill_s3(args):
+    from .gazzetta_archive import backfill_s3_metadata
+
+    result = backfill_s3_metadata(args.destination, apply=bool(args.apply))
+    _print(result, True)
+    return 0
+
+
 def _eurlex_archive(args):
+    doc_types = tuple(args.types)
+    if getattr(args, "include_corrigenda", False) and "COR" not in doc_types:
+        doc_types = (*doc_types, "COR")
+    include_repealed = bool(getattr(args, "include_repealed", False))
     if args.loop:
         from .runner import run_eurlex_archive_loop
 
@@ -512,10 +742,11 @@ def _eurlex_archive(args):
             args.destination,
             since_year=args.since_year,
             until_year=args.until_year,
-            doc_types=tuple(args.types),
+            doc_types=doc_types,
             workers=args.workers,
             max_downloads=args.max_downloads,
             verify=args.verify,
+            include_repealed=include_repealed,
         )
         return 0
     from .eurlex_archive import archive
@@ -524,13 +755,94 @@ def _eurlex_archive(args):
         args.destination,
         since_year=args.since_year,
         until_year=args.until_year,
-        doc_types=tuple(args.types),
+        doc_types=doc_types,
         workers=args.workers,
         max_downloads=args.max_downloads,
         verify=args.verify,
+        include_repealed=include_repealed,
     )
     _print(result, True)
     return 1 if any(row["status"] in {"failed", "partial"} for row in result["windows"]) else 0
+
+
+def _parlamento_archive(args):
+    from .parlamento_archive import archive
+
+    result = archive(
+        args.destination,
+        legislatures=tuple(args.legislatures),
+        sources=tuple(args.sources),
+        max_items=args.max_items,
+        verify=args.verify,
+        normattiva_reference=args.normattiva_reference,
+    )
+    _print(result, True)
+    return 1 if result["errors"] else 0
+
+
+def _giurisprudenza_archive(args):
+    from .giurisprudenza_archive import archive
+
+    result = archive(
+        args.destination,
+        sources=tuple(args.sources),
+        corte_partitions=tuple(args.corte_partitions),
+        max_items=args.max_items,
+        verify=args.verify,
+        normattiva_reference=args.normattiva_reference,
+        hudoc_language=args.hudoc_language,
+    )
+    _print(result, True)
+    return 1 if result["errors"] else 0
+
+
+def _prassi_archive(args):
+    from .prassi_archive import archive
+
+    result = archive(
+        args.destination,
+        sources=tuple(args.sources),
+        max_items=args.max_items,
+        verify=args.verify,
+    )
+    _print(result, True)
+    return 1 if result["errors"] else 0
+
+
+def _lavoro_locali_archive(args):
+    from .lavoro_locali_archive import archive
+
+    result = archive(
+        args.destination,
+        sources=tuple(args.sources),
+        cnel_types=tuple(args.cnel_types) if args.cnel_types else None,
+        dait_datasets=tuple(args.dait_datasets),
+        statuti_max_pages=args.statuti_max_pages,
+        max_items=args.max_items,
+        verify=args.verify,
+    )
+    _print(result, True)
+    return 1 if result["errors"] else 0
+
+
+def _regioni_archive(args):
+    from .dataset import write_json
+    from .regioni_archive import archive, reconcile_with_s3
+
+    result = archive(
+        args.destination,
+        jurisdictions=tuple(args.jurisdictions),
+        since_year=args.since_year,
+        until_year=args.until_year,
+        max_items=args.max_items,
+        verify=args.verify,
+        request_interval=args.request_interval,
+    )
+    if args.reconcile_s3:
+        result["reconcile_s3"] = reconcile_with_s3(args.destination, args.reconcile_s3, apply=True)
+        write_json(args.destination / "archive-status.json", result)
+    _print(result, True)
+    return 1 if result["errors"] else 0
 
 
 def _gazzetta_act(args):

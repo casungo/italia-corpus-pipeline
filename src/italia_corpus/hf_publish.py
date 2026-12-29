@@ -27,11 +27,33 @@ from .dataset import (
 from .frontmatter import MissingFrontmatterError, ParseError, read_frontmatter
 from .gazzetta import normalize_gazzetta_xml
 
-CONFIGS = ("normattiva", "gazzetta", "eurlex")
+CORE_CONFIGS = ("normattiva", "gazzetta", "eurlex")
+ARCHIVE_CONFIGS = ("parlamento", "giurisprudenza", "regioni", "prassi", "lavoro_locali")
+CONFIGS = CORE_CONFIGS + ARCHIVE_CONFIGS
 IDENTITY_FILE = "normattiva-identities.json"
 SPLITS = ("documents", "chunks")
+ARCHIVE_SPLITS = ("documents",)
+ARCHIVE_DOCUMENT_FIELDS = (
+    "id",
+    "urn",
+    "record_type",
+    "source",
+    "authority",
+    "title",
+    "date",
+    "identifier",
+    "language",
+    "format",
+    "text",
+    "text_complete",
+    "official_url",
+    "license",
+    "sha256",
+    "metadata_json",
+)
 GAZZETTA_SERIES = ("sg", "s1", "s2", "s3")  # The two Serie Generale catalogs share sg.
-EURLEX_TYPES = ("R", "L", "D", "T")
+EURLEX_TYPES = ("R", "L", "D", "T", "COR", "PC", "DC", "SC", "CJ", "CO", "CC")
+_LEGACY_EURLEX_TYPES = ["R", "L", "D", "T"]
 SOURCE_CONDITIONS = "SOURCE_CONDITIONS.md"
 BATCH_TEXT_BYTES = 64 * 1024 * 1024
 PARALLEL_XML_BATCH = 32
@@ -217,10 +239,15 @@ def _build_eurlex_record(item: tuple[str, str]) -> dict:
     body, stats = body_to_markdown(root, RefContext({}, source["path"]))
     if metadata.urn != urn or metadata.fonte != "EUR-Lex" or not stats.articles:
         raise ValueError(f"EUR-Lex XML identity or text mismatch for {urn}")
+    raw_in_force = source.get("in_force")
+    in_force: bool | None = None if raw_in_force is None else bool(raw_in_force)
     return document_record_from_akn(
         source["path"], metadata, body, collections=[source["doc_type"]],
         covered_by_normattiva=False,
         text_complete=True,
+        doc_type=source["doc_type"],
+        in_force=in_force,
+        end_of_validity=source.get("end_of_validity"),
     )
 
 
@@ -399,11 +426,12 @@ def eurlex_records(archive: Path) -> Iterator[dict]:
     archive = archive.resolve()
     archive_str = str(archive)
     database = (archive / "archive.sqlite").as_uri() + "?mode=ro"
+    placeholders = ",".join("?" for _ in EURLEX_TYPES)
     with closing(sqlite3.connect(database, uri=True)) as db:
         rows = db.execute(
-            """
+            f"""
             SELECT record FROM acts
-            WHERE status='complete' AND doc_type IN (?, ?, ?, ?)
+            WHERE status='complete' AND doc_type IN ({placeholders})
             ORDER BY celex
             """,
             EURLEX_TYPES,
@@ -486,11 +514,12 @@ def _eurlex_columnar_batches(
     archive = archive.resolve()
     archive_str = str(archive)
     database = (archive / "archive.sqlite").as_uri() + "?mode=ro"
+    placeholders = ",".join("?" for _ in EURLEX_TYPES)
     with closing(sqlite3.connect(database, uri=True)) as db:
         rows = db.execute(
-            """
+            f"""
             SELECT record FROM acts
-            WHERE status='complete' AND doc_type IN (?, ?, ?, ?)
+            WHERE status='complete' AND doc_type IN ({placeholders})
             ORDER BY celex
             """,
             EURLEX_TYPES,
@@ -632,11 +661,384 @@ def _normattiva_columnar_batches(
             )
 
 
-def _verify_parquet(destination: Path, counts: dict) -> None:
+def _config_splits(config: str) -> tuple[str, ...]:
+    return SPLITS if config in CORE_CONFIGS else ARCHIVE_SPLITS
+
+
+def archive_parquet_schema():
+    import pyarrow as pa
+
+    return pa.schema([
+        (field, pa.bool_() if field == "text_complete" else pa.string())
+        for field in ARCHIVE_DOCUMENT_FIELDS
+    ])
+
+
+def _record_sha256(text: str | None, payload: dict[str, object]) -> str:
+    if text:
+        return hashlib.sha256(text.encode("utf-8")).hexdigest()
+    canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _normalize_archive_row(
+    *,
+    record_id: str,
+    urn: str | None,
+    record_type: str,
+    source: str,
+    authority: str | None,
+    title: str | None,
+    date: str | None,
+    identifier: str | None,
+    language: str | None,
+    fmt: str,
+    text: str | None,
+    text_complete: bool,
+    official_url: str | None,
+    license_name: str,
+    sha256: str | None = None,
+    metadata: dict[str, object] | None = None,
+) -> dict[str, object]:
+    meta = {k: v for k, v in (metadata or {}).items() if v is not None}
+    metadata_json = json.dumps(meta, ensure_ascii=False, sort_keys=True, default=str)
+    row: dict[str, object] = {
+        "id": str(record_id),
+        "urn": str(urn) if urn else None,
+        "record_type": str(record_type),
+        "source": str(source),
+        "authority": str(authority) if authority else None,
+        "title": str(title) if title else None,
+        "date": str(date) if date else None,
+        "identifier": str(identifier) if identifier else None,
+        "language": str(language) if language else None,
+        "format": str(fmt),
+        "text": str(text) if text is not None else None,
+        "text_complete": bool(text_complete),
+        "official_url": str(official_url) if official_url else None,
+        "license": str(license_name),
+        "metadata_json": metadata_json,
+    }
+    row["sha256"] = str(sha256) if sha256 else _record_sha256(
+        row["text"] if isinstance(row["text"], str) else None, row
+    )
+    return row
+
+
+def parlamento_records(archive: Path) -> Iterator[dict[str, object]]:
+    from . import parlamento_archive
+
+    for rec in parlamento_archive.iter_records(archive):
+        source = str(rec.get("source") or "parlamento")
+        authority = (
+            "Camera dei deputati" if source == "camera-elidl" else "Senato della Repubblica"
+        )
+        license_name = "CC BY" if source == "camera-elidl" else "CC BY 3.0"
+        yield _normalize_archive_row(
+            record_id=str(rec["record_id"]),
+            urn=rec.get("normattiva_urn"),
+            record_type=str(rec.get("record_type") or "bill"),
+            source=source,
+            authority=authority,
+            title=rec.get("title"),
+            date=rec.get("presentation_date"),
+            identifier=rec.get("act_number"),
+            language="it",
+            fmt=str(rec.get("format") or "metadata"),
+            text=rec.get("text"),
+            text_complete=bool(rec.get("text_complete")),
+            official_url=rec.get("official_url"),
+            license_name=license_name,
+            metadata={
+                "legislature": rec.get("legislature"),
+                "chamber": rec.get("chamber"),
+                "status": rec.get("status"),
+                "normattiva_in_corpus": rec.get("normattiva_in_corpus"),
+            },
+        )
+
+
+def giurisprudenza_records(
+    archive: Path,
+    *,
+    include_openga: bool = True,
+    stats: dict[str, int] | None = None,
+) -> Iterator[dict[str, object]]:
+    from . import giurisprudenza_archive
+
+    licenses = {
+        "corte-costituzionale": "CC BY-SA 3.0",
+        "openga": "CC BY 4.0",
+        "hudoc": "Council of Europe / ECHR (informational non-official reproduction)",
+    }
+    for rec in giurisprudenza_archive.iter_records(archive):
+        source = str(rec.get("source") or "giurisprudenza")
+        if source == "openga" and not include_openga:
+            if stats is not None:
+                stats["excluded_openga_records"] = stats.get("excluded_openga_records", 0) + 1
+            continue
+        ecli = rec.get("ecli")
+        yield _normalize_archive_row(
+            record_id=str(rec["record_id"]),
+            urn=ecli,
+            record_type=str(rec.get("record_type") or "decision"),
+            source=source,
+            authority=rec.get("court"),
+            title=rec.get("title"),
+            date=rec.get("decision_date"),
+            identifier=ecli or rec.get("number"),
+            language=rec.get("language") or "it",
+            fmt=str(rec.get("format") or "metadata"),
+            text=rec.get("text"),
+            text_complete=bool(rec.get("text_complete")),
+            official_url=rec.get("official_url"),
+            license_name=licenses.get(source, "Informational non-official reproduction"),
+            metadata={
+                "court": rec.get("court"),
+                "ecli": ecli,
+                "year": rec.get("year"),
+                "number": rec.get("number"),
+                "decision_type": rec.get("decision_type"),
+                "dispositivo": rec.get("dispositivo"),
+            },
+        )
+
+
+def regioni_records(archive: Path) -> Iterator[dict[str, object]]:
+    from . import regioni_archive
+
+    for rec in regioni_archive.iter_records(archive):
+        jur = str(rec.get("jurisdiction") or "")
+        cfg = regioni_archive.JURISDICTIONS.get(jur)
+        authority = cfg.name if cfg is not None else (rec.get("ente_slug") or jur or None)
+        yield _normalize_archive_row(
+            record_id=str(rec["record_id"]),
+            urn=rec.get("urn"),
+            record_type=str(rec.get("record_type") or "regional_act"),
+            source=f"regioni:{jur}" if jur else "regioni",
+            authority=authority,
+            title=rec.get("title"),
+            date=rec.get("doc_date"),
+            identifier=rec.get("doc_number"),
+            language="it",
+            fmt=str(rec.get("format") or "akn-xml"),
+            text=rec.get("text"),
+            text_complete=bool(rec.get("text_complete")),
+            official_url=rec.get("official_url"),
+            license_name=str(rec.get("license") or (cfg.license_name if cfg else "CC BY 4.0")),
+            sha256=rec.get("sha256"),
+            metadata={
+                "jurisdiction": jur or None,
+                "ente_tipo": rec.get("ente_tipo"),
+                "ente_slug": rec.get("ente_slug"),
+                "act_type": rec.get("act_type"),
+                "pub_date": rec.get("pub_date"),
+                "bur_date": rec.get("bur_date"),
+                "bur_number": rec.get("bur_number"),
+                "vigenza_status": rec.get("vigenza_status"),
+                "source_priority": rec.get("source_priority"),
+                "s3_urn": rec.get("s3_urn"),
+                "s3_match_method": rec.get("s3_match_method"),
+                "source_format": rec.get("source_format"),
+                "relative_path": rec.get("relative_path"),
+                "raw_relative_path": rec.get("raw_relative_path"),
+                "raw_sha256": rec.get("raw_sha256"),
+                "articles": rec.get("articles"),
+            },
+        )
+
+
+def prassi_records(archive: Path) -> Iterator[dict[str, object]]:
+    from . import prassi_archive
+
+    for rec in prassi_archive.iter_records(archive):
+        source = str(rec.get("source") or "prassi")
+        raw_license = rec.get("license")
+        if source == "statoregioni-sedute":
+            license_name = "CC BY 3.0 IT"
+        elif raw_license:
+            license_name = str(raw_license)
+        else:
+            license_name = "Informational non-official reproduction"
+        yield _normalize_archive_row(
+            record_id=str(rec["record_id"]),
+            urn=None,
+            record_type=str(rec.get("record_type") or "record"),
+            source=source,
+            authority=rec.get("authority"),
+            title=rec.get("title"),
+            date=rec.get("published_date"),
+            identifier=rec.get("identifier"),
+            language="it",
+            fmt=str(rec.get("format") or "metadata"),
+            text=rec.get("text"),
+            text_complete=bool(rec.get("text_complete")),
+            official_url=rec.get("official_url"),
+            license_name=license_name,
+            metadata={
+                "description": rec.get("description"),
+                "download_urls": rec.get("download_urls"),
+                "metadata": rec.get("metadata"),
+            },
+        )
+
+
+def lavoro_locali_records(archive: Path) -> Iterator[dict[str, object]]:
+    from . import lavoro_locali_archive
+
+    for rec in lavoro_locali_archive.iter_records(archive):
+        source = str(rec.get("source") or "lavoro-locali")
+        record_type = str(rec.get("record_type") or "record")
+        if source == "cnel-aran-pa":
+            authority = "CNEL / ARAN"
+        elif source == "cnel-ccnl":
+            authority = "CNEL"
+        elif source.startswith("dait-"):
+            authority = "Ministero dell'Interno — DAIT"
+        else:
+            authority = source
+
+        if record_type == "contract":
+            title = rec.get("title")
+            date = rec.get("stipula_date") or rec.get("pubblicazione_date")
+            identifier = rec.get("codice_ccnl") or rec.get("record_id")
+            fmt = str(rec.get("format") or "metadata")
+            license_name = str(rec.get("license") or "IODL v2.0")
+            meta = {
+                "dataset_type": rec.get("dataset_type"),
+                "codice_ccnl": rec.get("codice_ccnl"),
+                "ambito": rec.get("ambito"),
+                "comparto": rec.get("comparto"),
+                "stipula_date": rec.get("stipula_date"),
+                "decorrenza_date": rec.get("decorrenza_date"),
+                "scadenza_date": rec.get("scadenza_date"),
+                "pubblicazione_date": rec.get("pubblicazione_date"),
+            }
+        elif record_type == "local_entity":
+            entity_name = rec.get("entity_name")
+            role = rec.get("role")
+            title = f"{entity_name} — {role}" if entity_name and role else (entity_name or role)
+            date = rec.get("effective_date")
+            identifier = rec.get("municipality_code") or rec.get("province_code") or rec.get("region_code")
+            fmt = "csv"
+            license_name = "CC BY 4.0"
+            meta = {
+                "dataset_name": rec.get("dataset_name"),
+                "entity_type": rec.get("entity_type"),
+                "entity_name": entity_name,
+                "region_code": rec.get("region_code"),
+                "province_code": rec.get("province_code"),
+                "province_abbr": rec.get("province_abbr"),
+                "municipality_code": rec.get("municipality_code"),
+                "role": role,
+                "person_name": rec.get("person_name"),
+            }
+        else:
+            entity_name = rec.get("entity_name")
+            delibera_year = rec.get("delibera_year")
+            title = f"Statuto {entity_name}" if entity_name else rec.get("record_id")
+            date = str(delibera_year) if delibera_year else None
+            identifier = rec.get("record_id")
+            fmt = str(rec.get("format") or "metadata")
+            license_name = "Ministero dell'Interno — DAIT (metadata and official link)"
+            meta = {
+                "entity_name": entity_name,
+                "entity_type": rec.get("entity_type"),
+                "province": rec.get("province"),
+                "delibera_year": delibera_year,
+                "pdf_url": rec.get("pdf_url"),
+            }
+
+        yield _normalize_archive_row(
+            record_id=str(rec["record_id"]),
+            urn=None,
+            record_type=record_type,
+            source=source,
+            authority=authority,
+            title=title,
+            date=date,
+            identifier=identifier,
+            language="it",
+            fmt=fmt,
+            text=None,
+            text_complete=bool(rec.get("text_complete", False)),
+            official_url=rec.get("official_url"),
+            license_name=license_name,
+            metadata=meta,
+        )
+
+
+def _write_archive_config(
+    destination: Path,
+    records: Iterator[dict[str, object]],
+    provenance: dict[str, object],
+) -> dict[str, object]:
+    import pyarrow as pa
     import pyarrow.parquet as pq
 
-    schema = parquet_schema(DOCUMENT_FIELDS + CHUNK_FIELDS)
-    for split in SPLITS:
+    pa.set_cpu_count(WORKER_PROCESSES)
+    destination.mkdir()
+    schema = archive_parquet_schema()
+    doc_path = destination / "documents.parquet"
+    columns: dict[str, list[object]] = {field: [] for field in ARCHIVE_DOCUMENT_FIELDS}
+    batch_len = 0
+    batch_bytes = 0
+    doc_count = 0
+    text_complete_count = 0
+    seen_sources: set[str] = set()
+
+    with pq.ParquetWriter(
+        doc_path, schema, compression="zstd", compression_level=3
+    ) as writer:
+        def flush() -> None:
+            nonlocal columns, batch_len, batch_bytes
+            if not batch_len:
+                return
+            writer.write_table(pa.Table.from_pydict(columns, schema=schema))
+            columns = {field: [] for field in ARCHIVE_DOCUMENT_FIELDS}
+            batch_len = 0
+            batch_bytes = 0
+
+        for row in records:
+            text_val = row.get("text")
+            row_bytes = len(text_val.encode("utf-8")) if isinstance(text_val, str) else 0
+            if batch_len and (batch_len >= 4096 or batch_bytes + row_bytes > BATCH_TEXT_BYTES):
+                flush()
+            for field in ARCHIVE_DOCUMENT_FIELDS:
+                columns[field].append(row.get(field))
+            batch_len += 1
+            batch_bytes += row_bytes
+            doc_count += 1
+            if row.get("text_complete"):
+                text_complete_count += 1
+            if isinstance(row.get("source"), str):
+                seen_sources.add(str(row["source"]))
+        flush()
+
+    result: dict[str, object] = {
+        "schema_version": 1,
+        "documents": doc_count,
+        "text_complete_documents": text_complete_count,
+        "sources": sorted(seen_sources),
+        "source_conditions": f"../{SOURCE_CONDITIONS}",
+        "provenance": provenance,
+    }
+    _verify_parquet(destination, result, config=destination.name)
+    write_json(destination / "dataset.json", result)
+    return result
+
+
+def _verify_parquet(destination: Path, counts: dict, *, config: str | None = None) -> None:
+    import pyarrow.parquet as pq
+
+    config_name = config or destination.name
+    splits = _config_splits(config_name)
+    schema = (
+        parquet_schema(DOCUMENT_FIELDS + CHUNK_FIELDS)
+        if config_name in CORE_CONFIGS
+        else archive_parquet_schema()
+    )
+    for split in splits:
         count = counts.get(split)
         path = destination / f"{split}.parquet"
         with pq.ParquetFile(path) as parquet:
@@ -811,7 +1213,7 @@ def _card(
         if config not in configs:
             continue
         lines += [f"- config_name: {config}", "  data_files:"]
-        for split in SPLITS:
+        for split in _config_splits(config):
             lines += [f"  - split: {split}", f"    path: {config}/{split}.parquet"]
     lines += ["---", "", "# Italia Corpus", "", "## Sources and coverage", ""]
     if "normattiva" in configs:
@@ -834,18 +1236,74 @@ def _card(
             "to their `urn:nir:` act. The archive and snapshot can be updated independently.",
         ]
     if "eurlex" in configs:
-        names = {"R": "Regulations", "L": "Directives", "D": "Decisions", "T": "Treaties"}
+        names = {
+            "R": "Regulations",
+            "L": "Directives",
+            "D": "Decisions",
+            "T": "Treaties",
+            "COR": "Corrigenda",
+            "PC": "Legislative Proposals",
+            "DC": "Preparatory Communications",
+            "SC": "Staff Working Documents",
+            "CJ": "CJEU Judgments",
+            "CO": "CJEU Orders",
+            "CC": "Advocate General Opinions",
+        }
         if not eurlex_types:
             raise ValueError("Missing EUR-Lex document types")
         coverage = ", ".join(f"{names[code]} `{code}`" for code in eurlex_types)
         lines += [
-            f"- `eurlex` contains in-force EU secondary legislation ({coverage}) "
-            "in Italian from EUR-Lex CELLAR, preferring the latest "
-            "consolidated version (`fonte_versione: vigente`) with fallback to the original "
-            "Official Journal text (`originale`). Its [manifest summary](eurlex/dataset.json) "
+            f"- `eurlex` contains EU legislation, preparatory acts and CJEU case-law ({coverage}) "
+            "in Italian from EUR-Lex CELLAR, filterable by `doc_type` and `in_force`, "
+            "preferring the latest consolidated version (`fonte_versione: vigente`) with fallback "
+            "to the original Official Journal text (`originale`). Its "
+            "[manifest summary](eurlex/dataset.json) describes the export.",
+        ]
+    if "parlamento" in configs:
+        lines += [
+            "- `parlamento` contains Italian parliamentary legislative works from Senato "
+            "della Repubblica (OSR SPARQL & AkomaNtosoBulkData, CC BY 3.0) and Camera dei "
+            "deputati (ELI-DL Lab, CC BY). Its [manifest summary](parlamento/dataset.json) "
             "describes the export.",
         ]
-    return "\n".join(lines) + """
+    if "giurisprudenza" in configs:
+        lines += [
+            "- `giurisprudenza` contains open case-law records from Corte costituzionale "
+            "(CC BY-SA 3.0), Giustizia Amministrativa OpenGA metadata (CC BY 4.0, when included), "
+            "and ECHR HUDOC Italy decisions. Its [manifest summary](giurisprudenza/dataset.json) "
+            "describes the export.",
+        ]
+    if "regioni" in configs:
+        lines += [
+            "- `regioni` contains structured regional and autonomous provincial legislation "
+            "(P.A. Trento, Calabria, Piemonte under CC BY 4.0; Toscana Akoma Ntoso 2.0) with "
+            "Gazzetta Ufficiale s3 reconciliation metadata. Its "
+            "[manifest summary](regioni/dataset.json) describes the export.",
+        ]
+    if "prassi" in configs:
+        lines += [
+            "- `prassi` contains structured open data and metadata from Italian independent "
+            "authorities and administrative bodies (AGCM, Banca d'Italia, ARERA, AGCOM, "
+            "Conferenza Stato-Regioni). Its [manifest summary](prassi/dataset.json) describes "
+            "the export.",
+        ]
+    if "lavoro_locali" in configs:
+        lines += [
+            "- `lavoro_locali` contains CNEL / ARAN-CNEL collective bargaining metadata "
+            "(IODL v2.0) and Ministero dell'Interno DAIT local-government open data (CC BY 4.0) "
+            "and statute links. Its [manifest summary](lavoro_locali/dataset.json) describes "
+            "the export.",
+        ]
+    has_archive_configs = bool(configs & set(ARCHIVE_CONFIGS))
+    archive_schema_note = (
+        "\n- Extended archive configs (`parlamento`, `giurisprudenza`, `regioni`, `prassi`, "
+        "`lavoro_locali`) expose a single `documents` split with typed fields (`id`, `urn`, "
+        "`record_type`, `source`, `authority`, `title`, `date`, `identifier`, `language`, "
+        "`format`, `text`, `text_complete`, `official_url`, `license`, `sha256`, `metadata_json`)."
+        if has_archive_configs
+        else ""
+    )
+    return "\n".join(lines) + f"""
 
 ## Schema
 
@@ -857,7 +1315,7 @@ def _card(
   checksums record provenance and overlap across sources. In the Gazzetta config,
   `collections` identifies the series and `text_complete` tracks extraction.
 - `valid_from` and `valid_to` are ISO dates where the source supports them. Consult
-  `temporal_known` before using a passage for point-in-time queries.
+  `temporal_known` before using a passage for point-in-time queries.{archive_schema_note}
 
 ## Source conditions
 
@@ -961,6 +1419,12 @@ def stage_hf(
     normattiva_artifacts: Path | None = None,
     gazzetta_archive: Path | None = None,
     eurlex_archive: Path | None = None,
+    parlamento_archive: Path | None = None,
+    giurisprudenza_archive: Path | None = None,
+    regioni_archive: Path | None = None,
+    prassi_archive: Path | None = None,
+    lavoro_locali_archive: Path | None = None,
+    include_openga: bool = True,
     normattiva_reference: Path | None = None,
     max_chars: int = DEFAULT_CHUNK_MAX_CHARS,
 ) -> dict:
@@ -969,8 +1433,16 @@ def stage_hf(
         and normattiva_artifacts is None
         and gazzetta_archive is None
         and eurlex_archive is None
+        and parlamento_archive is None
+        and giurisprudenza_archive is None
+        and regioni_archive is None
+        and prassi_archive is None
+        and lavoro_locali_archive is None
     ):
-        raise ValueError("Provide --normattiva, --normattiva-artifacts, --gazzetta, or --eurlex")
+        raise ValueError(
+            "Provide at least one source (--normattiva, --normattiva-artifacts, --gazzetta, "
+            "--eurlex, --parlamento, --giurisprudenza, --regioni, --prassi, or --lavoro-locali)"
+        )
     if max_chars < 100:
         raise ValueError("max_chars must be at least 100")
     if destination.is_symlink() or (destination.exists() and (
@@ -1048,6 +1520,47 @@ def stage_hf(
             eurlex_types = _eurlex_types(stage / "eurlex")
             configs["eurlex"]["provenance"]["doc_types"] = eurlex_types
             write_json(stage / "eurlex" / "dataset.json", configs["eurlex"])
+        if parlamento_archive is not None:
+            configs["parlamento"] = _write_archive_config(
+                stage / "parlamento",
+                parlamento_records(parlamento_archive),
+                {"source": "Parlamento italiano archive (Camera ELI-DL, Senato SPARQL & AKN)"},
+            )
+        if giurisprudenza_archive is not None:
+            openga_stats: dict[str, int] = {"excluded_openga_records": 0}
+            giur_provenance: dict[str, object] = {
+                "source": "Giurisprudenza aperta archive (Corte costituzionale, OpenGA, HUDOC)",
+                "include_openga": include_openga,
+            }
+            configs["giurisprudenza"] = _write_archive_config(
+                stage / "giurisprudenza",
+                giurisprudenza_records(
+                    giurisprudenza_archive,
+                    include_openga=include_openga,
+                    stats=openga_stats,
+                ),
+                giur_provenance,
+            )
+            giur_provenance["excluded_openga_records"] = openga_stats["excluded_openga_records"]
+            write_json(stage / "giurisprudenza" / "dataset.json", configs["giurisprudenza"])
+        if regioni_archive is not None:
+            configs["regioni"] = _write_archive_config(
+                stage / "regioni",
+                regioni_records(regioni_archive),
+                {"source": "Legislazione regionale e Province autonome archive"},
+            )
+        if prassi_archive is not None:
+            configs["prassi"] = _write_archive_config(
+                stage / "prassi",
+                prassi_records(prassi_archive),
+                {"source": "Prassi amministrativa e Autorità indipendenti archive"},
+            )
+        if lavoro_locali_archive is not None:
+            configs["lavoro_locali"] = _write_archive_config(
+                stage / "lavoro_locali",
+                lavoro_locali_records(lavoro_locali_archive),
+                {"source": "CNEL / ARAN e DAIT fonti locali archive"},
+            )
         (stage / SOURCE_CONDITIONS).write_bytes(SOURCE_CONDITIONS_BYTES)
         (stage / "README.md").write_text(
             _card(set(configs), eurlex_types=eurlex_types), encoding="utf-8"
@@ -1059,7 +1572,9 @@ def stage_hf(
 
 
 def _config_files(config: str) -> list[str]:
-    return [f"{config}/{split}.parquet" for split in SPLITS] + [f"{config}/dataset.json"]
+    return [f"{config}/{split}.parquet" for split in _config_splits(config)] + [
+        f"{config}/dataset.json"
+    ]
 
 
 def _verify_stage(destination: Path) -> dict[str, dict]:
@@ -1071,7 +1586,7 @@ def _verify_stage(destination: Path) -> dict[str, dict]:
                 metadata = load_json(config_dir / "dataset.json")
                 if not isinstance(metadata, dict) or metadata.get("schema_version") != 1:
                     raise ValueError(f"Invalid dataset metadata for {config}")
-                _verify_parquet(config_dir, metadata)
+                _verify_parquet(config_dir, metadata, config=config)
                 configs[config] = metadata
         card = (destination / "README.md").read_text(encoding="utf-8")
         declared = None
@@ -1079,7 +1594,7 @@ def _verify_stage(destination: Path) -> dict[str, dict]:
             declared = _declared_eurlex_types(configs["eurlex"])
             actual = _eurlex_types(destination / "eurlex")
             # Older stages declared every supported type. Correct only the upload copy.
-            if declared not in (actual, list(EURLEX_TYPES)):
+            if declared not in (actual, list(EURLEX_TYPES), _LEGACY_EURLEX_TYPES):
                 raise ValueError("Invalid staged EUR-Lex document types")
             configs["eurlex"]["provenance"]["doc_types"] = actual
         if not configs or card not in (
@@ -1165,6 +1680,12 @@ def publish_hf(
     normattiva_artifacts: Path | None = None,
     gazzetta_archive: Path | None = None,
     eurlex_archive: Path | None = None,
+    parlamento_archive: Path | None = None,
+    giurisprudenza_archive: Path | None = None,
+    regioni_archive: Path | None = None,
+    prassi_archive: Path | None = None,
+    lavoro_locali_archive: Path | None = None,
+    include_openga: bool = True,
     normattiva_reference: Path | None = None,
     max_chars: int = DEFAULT_CHUNK_MAX_CHARS,
     dry_run: bool = False,
@@ -1185,11 +1706,15 @@ def publish_hf(
             or normattiva_artifacts is not None
             or gazzetta_archive is not None
             or eurlex_archive is not None
+            or parlamento_archive is not None
+            or giurisprudenza_archive is not None
+            or regioni_archive is not None
+            or prassi_archive is not None
+            or lavoro_locali_archive is not None
             or normattiva_reference is not None
         ):
             raise ValueError(
-                "--reuse-stage does not take --normattiva, --normattiva-artifacts, --gazzetta, "
-                "--eurlex, or --normattiva-reference"
+                "--reuse-stage does not take source archive flags or --normattiva-reference"
             )
         configs = _verify_stage(destination)
     else:
@@ -1199,6 +1724,12 @@ def publish_hf(
             normattiva_artifacts=normattiva_artifacts,
             gazzetta_archive=gazzetta_archive,
             eurlex_archive=eurlex_archive,
+            parlamento_archive=parlamento_archive,
+            giurisprudenza_archive=giurisprudenza_archive,
+            regioni_archive=regioni_archive,
+            prassi_archive=prassi_archive,
+            lavoro_locali_archive=lavoro_locali_archive,
+            include_openga=include_openga,
             normattiva_reference=normattiva_reference,
             max_chars=max_chars,
         )

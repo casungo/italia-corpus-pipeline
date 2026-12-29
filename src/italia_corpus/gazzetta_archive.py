@@ -14,12 +14,13 @@ import time
 import xml.etree.ElementTree as ET
 from array import array
 from collections.abc import Callable, Mapping
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from datetime import date, datetime, timedelta, timezone
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from html.parser import HTMLParser
 from itertools import groupby
 from pathlib import Path
+from typing import Any
 from urllib.parse import parse_qs, urljoin, urlparse, urlunparse
 
 import requests
@@ -38,6 +39,8 @@ from .gazzetta import (
     NonTextualPublication,
     Page,
     act_url_identity,
+    extract_s3_metadata,
+    is_normative_act_type,
     official_url,
     reject_error_page,
 )
@@ -63,6 +66,12 @@ NORMATIVE_SOURCE_SINCE_YEARS: dict[str, int] = {
     "testuale-corte_costituzionale": 1956,
     "testuale-regioni": 1988,
     "atto-serie_generale-originario": 1861,
+}
+
+EXCLUDED_NON_NORMATIVE_SOURCES: dict[str, str] = {
+    "testuale-concorsi": "s4",
+    "testuale-parte_seconda": "p2",
+    "testuale-contratti": "s5",
 }
 
 _act_url_identity = act_url_identity
@@ -551,6 +560,222 @@ def compact_archive_db(destination: Path) -> dict[str, int]:
         db.close()
     bytes_after = db_path.stat().st_size
     return {"updated_rows": updated, "bytes_before": bytes_before, "bytes_after": bytes_after}
+
+
+def backfill_s3_metadata(destination: Path, *, apply: bool = False) -> dict[str, Any]:
+    """Backfill `is_normative` and normalized `s3_metadata` for completed `s3` acts.
+
+    Opens `archive.sqlite` read-only when `apply=False` (dry-run). Idempotent when `apply=True`.
+    """
+    db_path = destination / "archive.sqlite"
+    if not db_path.is_file():
+        raise FileNotFoundError(f"Gazzetta archive database not found: {db_path}")
+
+    stats: dict[str, Any] = {
+        "applied": bool(apply),
+        "total": 0,
+        "updated_rows": 0,
+        "is_normative_backfilled": 0,
+        "is_normative_true": 0,
+        "is_normative_false": 0,
+        "with_ente": 0,
+        "by_ente_tipo": {"regione": 0, "provincia_autonoma": 0},
+        "with_bur_date": 0,
+        "with_bur_number": 0,
+        "with_bur_both": 0,
+        "with_doc_date": 0,
+        "doc_date_recovered": 0,
+        "with_doc_number": 0,
+        "doc_number_recovered": 0,
+        "with_nir_urn_candidate": 0,
+        "missing_xml": 0,
+    }
+
+    conn: sqlite3.Connection
+    if apply:
+        conn = _database(destination)
+    else:
+        conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
+        conn.row_factory = sqlite3.Row
+
+    with closing(conn) as db:
+        rows = db.execute(
+            "SELECT rowid, record FROM acts WHERE series='s3' AND status='complete' ORDER BY rowid"
+        )
+        batch: list[tuple[str, int]] = []
+        for row in rows:
+            try:
+                rec = json.loads(row["record"])
+            except (TypeError, ValueError):
+                continue
+            stats["total"] += 1
+            xml_text: str | None = None
+            rel_path = rec.get("path")
+            if isinstance(rel_path, str) and rel_path:
+                xml_file = destination / rel_path
+                if xml_file.is_file():
+                    xml_text = xml_file.read_text(encoding="utf-8", errors="replace")
+                else:
+                    stats["missing_xml"] += 1
+            else:
+                stats["missing_xml"] += 1
+
+            is_norm = is_normative_act_type(rec.get("type"))
+            if rec.get("is_normative") is None:
+                stats["is_normative_backfilled"] += 1
+            if is_norm:
+                stats["is_normative_true"] += 1
+            else:
+                stats["is_normative_false"] += 1
+
+            had_date = bool(str(rec.get("date") or "").strip())
+            had_number = bool(str(rec.get("number") or "").strip())
+            meta = extract_s3_metadata(rec, xml_text)
+
+            if meta["ente_tipo"]:
+                stats["with_ente"] += 1
+                stats["by_ente_tipo"][meta["ente_tipo"]] += 1
+            if meta["bur_date"]:
+                stats["with_bur_date"] += 1
+            if meta["bur_number"]:
+                stats["with_bur_number"] += 1
+            if meta["bur_date"] and meta["bur_number"]:
+                stats["with_bur_both"] += 1
+            if meta["doc_date"]:
+                stats["with_doc_date"] += 1
+                if not had_date:
+                    stats["doc_date_recovered"] += 1
+            if meta["doc_number"]:
+                stats["with_doc_number"] += 1
+                if not had_number:
+                    stats["doc_number_recovered"] += 1
+            if meta["nir_urn_candidate"]:
+                stats["with_nir_urn_candidate"] += 1
+
+            updated_rec = dict(rec)
+            updated_rec["is_normative"] = is_norm
+            updated_rec["s3_metadata"] = meta
+            if not had_date and meta["doc_date"]:
+                updated_rec["date"] = meta["doc_date"]
+            if not had_number and meta["doc_number"]:
+                updated_rec["number"] = meta["doc_number"]
+
+            if updated_rec != rec:
+                stats["updated_rows"] += 1
+                if apply:
+                    batch.append((json.dumps(updated_rec, ensure_ascii=False), row["rowid"]))
+                    if len(batch) >= 500:
+                        with db:
+                            db.executemany("UPDATE acts SET record=? WHERE rowid=?", batch)
+                        batch.clear()
+        if apply and batch:
+            with db:
+                db.executemany("UPDATE acts SET record=? WHERE rowid=?", batch)
+    return stats
+
+
+def _infer_series_from_url(url: str) -> str | None:
+    parsed = urlparse(url)
+    path_parts = [part for part in parsed.path.split("/") if part]
+    if len(path_parts) >= 2 and path_parts[0] == "atto":
+        for code, name in SERIES.items():
+            if path_parts[1] == name:
+                return code
+    if len(path_parts) >= 6 and path_parts[0] == "eli" and path_parts[1] == "id":
+        code = path_parts[5].lower()
+        if code in SERIES:
+            return code
+    return None
+
+
+def drain_pending_acts(
+    destination: Path,
+    *,
+    series_filter: tuple[str, ...] = (),
+    max_acts: int | None = None,
+    text_workers: int = DEFAULT_TEXT_WORKERS,
+    deadline_monotonic: float | None = None,
+) -> dict[str, Any]:
+    """Explicitly drain orphan/pending rows in `acts` without touching window discovery."""
+    import fcntl
+
+    if max_acts is not None and max_acts < 1:
+        raise ValueError("max_acts must be positive")
+    if text_workers < 1 or text_workers > MAX_TEXT_WORKERS:
+        raise ValueError(f"text_workers must be between 1 and {MAX_TEXT_WORKERS}")
+    destination.mkdir(parents=True, exist_ok=True)
+    with (destination / ".archive.lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        db = _database(destination)
+        checkpoint = ArchiveCheckpoint(db)
+        completed = 0
+        non_textual = 0
+        missing = 0
+        failed = 0
+        deadline_hit = False
+        try:
+            sql = "SELECT url, series, source_id FROM acts WHERE status='pending'"
+            params: list[Any] = []
+            if series_filter:
+                placeholders = ",".join("?" for _ in series_filter)
+                sql += f" AND series IN ({placeholders})"
+                params.extend(series_filter)
+            sql += " ORDER BY url"
+            if max_acts is not None:
+                sql += " LIMIT ?"
+                params.append(max_acts)
+            pending_rows = db.execute(sql, params).fetchall()
+            found = len(pending_rows)
+            if found:
+                pacer = PDFRequestPacer(interval=DEFAULT_TEXT_INTERVAL, rate_increment=1.0)
+                collector = Collector(
+                    destination, pacer=pacer, cache_http=False, fast_full_act=True,
+                )
+                for row in pending_rows:
+                    if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+                        deadline_hit = True
+                        break
+                    act_url = row["url"]
+                    series = row["series"] or _infer_series_from_url(act_url) or "sg"
+                    source_id = row["source_id"]
+                    try:
+                        _acquire_archived_act(
+                            collector,
+                            db,
+                            act_url,
+                            series,
+                            source_id,
+                            deadline_monotonic=deadline_monotonic,
+                        )
+                        completed += 1
+                    except DeadlineReached:
+                        deadline_hit = True
+                        break
+                    except NonTextualPublication:
+                        non_textual += 1
+                    except MissingPublication:
+                        missing += 1
+                    except Exception:
+                        failed += 1
+                    checkpoint.save()
+                checkpoint.save(force=True)
+            remaining = db.execute(
+                "SELECT count(*) FROM acts WHERE status='pending'"
+            ).fetchone()[0]
+            return {
+                "found": found,
+                "completed": completed,
+                "non_textual": non_textual,
+                "missing": missing,
+                "failed": failed,
+                "remaining": remaining,
+                "stopped_by_deadline": deadline_hit,
+            }
+        finally:
+            try:
+                db.commit()
+            finally:
+                db.close()
 
 
 class PDFRequestPacer:
@@ -1752,6 +1977,14 @@ def archive(
                                      "until_year": end,
                                      "kinds": list(kinds), "sources": list(source_filter)},
                        "excluded_formats": ["p7m"],
+                       "excluded_sources": [
+                           {
+                               "source": source_id,
+                               "series": series,
+                               "reason": "excluded from normative legal corpus",
+                           }
+                           for source_id, series in EXCLUDED_NON_NORMATIVE_SOURCES.items()
+                       ],
                        "pdf_workers": pdf_workers, "text_workers": text_workers, "pdf_first": True,
                        "requested_source_years": len(tasks),
                        "downloaded_this_run": downloaded,

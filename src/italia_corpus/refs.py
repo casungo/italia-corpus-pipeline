@@ -4,11 +4,17 @@ from __future__ import annotations
 
 import os
 import re
+import sqlite3
+from collections import Counter
+from collections.abc import Iterable
+from contextlib import closing
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Literal, overload
+from pathlib import Path
+from typing import Any, Literal, overload
 
 NORMATTIVA_URI_RES = "https://www.normattiva.it/uri-res/N2Ls"
+EURLEX_TXT_URL_TEMPLATE = "https://eur-lex.europa.eu/legal-content/IT/TXT/?uri=CELEX:{celex}"
 
 # Risoluzione di forme alias: gli atti citano URN con tipi "amichevoli" o segmenti mancanti
 # (es. codice.civile:1942-03-16;262 per l'atto catalogato come regio.decreto:1942-03-16;262).
@@ -43,6 +49,13 @@ _EU_NIR_URN = re.compile(
     re.IGNORECASE,
 )
 _EU_DOC_CODES = {"direttiva": "L", "regolamento": "R", "decisione": "D"}
+_STANDARD_NIR_URN = re.compile(
+    r"^urn:nir:[a-z0-9][a-z0-9._-]*:[a-z0-9][a-z0-9._-]*:\d{4}(?:-\d{2}(?:-\d{2})?)?;[^;\s]+$",
+    re.IGNORECASE,
+)
+_TRAILING_DOT_AUTHORITY = re.compile(r"^urn:nir:[^:]*\.:", re.IGNORECASE)
+_UNQUALIFIED_REGOLAMENTO = re.compile(r"^urn:nir:([^:]+):regolamento:", re.IGNORECASE)
+_UNQUALIFIED_DELIBERA = re.compile(r"^urn:nir:([^:]+):delibera:", re.IGNORECASE)
 
 
 def normalize_fragment(fragment: str) -> str:
@@ -174,6 +187,10 @@ def resolve_ref(
     if not target and (celex := urn_nir_eu_to_celex(lookup_urn)):
         target = ctx.urn_index.get(f"urn:eurlex:celex:{celex}")
     if target:
+        if target.startswith(("https://", "http://")):
+            link = f"{target}#{fragment}" if fragment else target
+            rendered = f"[{label}]({link})"
+            return (rendered, "external") if with_kind else rendered
         link = _relative_link(ctx.source_repo_path, target)
         if fragment:
             stable_fragment = (
@@ -188,3 +205,83 @@ def resolve_ref(
     rendered = f"[{label}]({_normattiva_url(lookup_urn, fragment)})"
     kind = "external" if lookup_urn else "unresolved"
     return (rendered, kind) if with_kind else rendered
+
+
+def load_eurlex_urn_targets(
+    eurlex_archive: Path,
+    *,
+    url_template: str = EURLEX_TXT_URL_TEMPLATE,
+) -> dict[str, str]:
+    """Load `urn:eurlex:celex:<CELEX> -> target` from a EUR-Lex archive in read-only mode."""
+    db_path = eurlex_archive if eurlex_archive.is_file() else eurlex_archive / "archive.sqlite"
+    if not db_path.is_file():
+        raise FileNotFoundError(f"EUR-Lex archive database not found: {db_path}")
+    uri = f"{db_path.resolve().as_uri()}?mode=ro"
+    targets: dict[str, str] = {}
+    with closing(sqlite3.connect(uri, uri=True)) as db:
+        rows = db.execute(
+            "SELECT celex, json_extract(record, '$.urn') FROM acts WHERE status = 'complete'"
+        )
+        for celex, raw_urn in rows:
+            if not celex:
+                continue
+            urn = raw_urn or f"urn:eurlex:celex:{celex}"
+            targets[urn] = url_template.format(celex=celex, urn=urn)
+    return targets
+
+
+def classify_malformed_urn(urn: str) -> str | None:
+    """Classify malformed upstream Normattiva urn:nir references, or return None if well-formed."""
+    if not urn or not urn.startswith("urn:nir:"):
+        return None
+    if "::" in urn:
+        return "double_colon"
+    lowered = urn.casefold()
+    if ":ministero.:" in lowered:
+        return "incomplete_ministero"
+    if ":regione.:" in lowered:
+        return "incomplete_regione"
+    if _TRAILING_DOT_AUTHORITY.match(urn):
+        return "incomplete_authority"
+    if match := _UNQUALIFIED_REGOLAMENTO.match(urn):
+        if match.group(1).casefold() != "eu":
+            return "unqualified_regolamento"
+    if _UNQUALIFIED_DELIBERA.match(urn):
+        return "unqualified_delibera"
+    if not _STANDARD_NIR_URN.match(urn):
+        return "invalid_structure"
+    return None
+
+
+def diagnose_external_urns(
+    urns: Iterable[str],
+    *,
+    sample_limit: int = 5,
+) -> dict[str, Any]:
+    """Summarize EU-resolvable and malformed external urn:nir references."""
+    total = 0
+    eu_resolvable = 0
+    counts: Counter[str] = Counter()
+    samples: dict[str, list[str]] = {}
+    for raw in urns:
+        urn = raw.partition("#")[0].strip()
+        if not urn:
+            continue
+        total += 1
+        if urn_nir_eu_to_celex(urn) is not None:
+            eu_resolvable += 1
+            continue
+        category = classify_malformed_urn(urn)
+        if category is None:
+            continue
+        counts[category] += 1
+        bucket = samples.setdefault(category, [])
+        if len(bucket) < sample_limit and urn not in bucket:
+            bucket.append(urn)
+    return {
+        "total": total,
+        "eu_resolvable": eu_resolvable,
+        "malformed_total": sum(counts.values()),
+        "by_category": dict(counts.most_common()),
+        "samples": samples,
+    }

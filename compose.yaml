@@ -92,6 +92,120 @@ services:
       start_period: 5m
       retries: 1
 
+  parlamento:
+    build: .
+    profiles: ["parlamento"]
+    init: true
+    restart: "no"
+    cpus: 1.0
+    env_file: ${ITALIA_CORPUS_ENV_FILE:-.env}
+    environment:
+      NORMATTIVA_REFERENCE_PATH: ${NORMATTIVA_REFERENCE_PATH:-/normattiva-data/reference}
+      GITHUB_TOKEN_FILE: ""
+      PUBLISH_TOKEN_FILE: ""
+      HF_TOKEN_FILE: ""
+    command:
+      - python
+      - -u
+      - -m
+      - italia_corpus
+      - parlamento
+      - /data/acquisition
+      - --normattiva-reference
+      - /normattiva-data/reference
+    volumes:
+      - ${PARLAMENTO_ARCHIVE_DATA_DIR:-./parlamento-data}:/data
+      - ${NORMATTIVA_DATA_DIR:-${ITALIA_CORPUS_DATA_DIR:-normattiva-data}}:/normattiva-data:ro
+
+  giurisprudenza:
+    build: .
+    profiles: ["giurisprudenza"]
+    init: true
+    restart: "no"
+    cpus: 1.0
+    env_file: ${ITALIA_CORPUS_ENV_FILE:-.env}
+    environment:
+      NORMATTIVA_REFERENCE_PATH: ${NORMATTIVA_REFERENCE_PATH:-/normattiva-data/reference}
+      GITHUB_TOKEN_FILE: ""
+      PUBLISH_TOKEN_FILE: ""
+      HF_TOKEN_FILE: ""
+    command:
+      - python
+      - -u
+      - -m
+      - italia_corpus
+      - giurisprudenza
+      - /data/acquisition
+      - --normattiva-reference
+      - /normattiva-data/reference
+    volumes:
+      - ${GIURISPRUDENZA_ARCHIVE_DATA_DIR:-./giurisprudenza-data}:/data
+      - ${NORMATTIVA_DATA_DIR:-${ITALIA_CORPUS_DATA_DIR:-normattiva-data}}:/normattiva-data:ro
+
+  prassi:
+    build: .
+    profiles: ["prassi"]
+    init: true
+    restart: "no"
+    cpus: 1.0
+    env_file: ${ITALIA_CORPUS_ENV_FILE:-.env}
+    environment:
+      GITHUB_TOKEN_FILE: ""
+      PUBLISH_TOKEN_FILE: ""
+      HF_TOKEN_FILE: ""
+    command:
+      - python
+      - -u
+      - -m
+      - italia_corpus
+      - prassi
+      - /data/acquisition
+    volumes:
+      - ${PRASSI_ARCHIVE_DATA_DIR:-./prassi-data}:/data
+
+  lavoro-locali:
+    build: .
+    profiles: ["lavoro-locali"]
+    init: true
+    restart: "no"
+    cpus: 1.0
+    env_file: ${ITALIA_CORPUS_ENV_FILE:-.env}
+    environment:
+      GITHUB_TOKEN_FILE: ""
+      PUBLISH_TOKEN_FILE: ""
+      HF_TOKEN_FILE: ""
+    command:
+      - python
+      - -u
+      - -m
+      - italia_corpus
+      - lavoro-locali
+      - /data/acquisition
+    volumes:
+      - ${LAVORO_LOCALI_ARCHIVE_DATA_DIR:-./lavoro-locali-data}:/data
+
+  regioni:
+    build: .
+    profiles: ["regioni"]
+    init: true
+    restart: "no"
+    cpus: 1.0
+    env_file: ${ITALIA_CORPUS_ENV_FILE:-.env}
+    environment:
+      GITHUB_TOKEN_FILE: ""
+      PUBLISH_TOKEN_FILE: ""
+      HF_TOKEN_FILE: ""
+    command:
+      - python
+      - -u
+      - -m
+      - italia_corpus
+      - regioni
+      - /data/acquisition
+    volumes:
+      - ${REGIONI_ARCHIVE_DATA_DIR:-./regioni-data}:/data
+      - ${GAZZETTA_ARCHIVE_DATA_DIR:-./gazzetta-data}:/gazzetta-data:ro
+
 secrets:
   github_token:
     file: ${GITHUB_TOKEN_SECRET_FILE:-./github_token}
