@@ -548,6 +548,122 @@ def test_penal_review_refreshed_archive_with_2026_12_10_consolidation(tmp_path: 
         assert future_active[0][3] == digest(corrected)
 
 
+def test_penal_review_accepts_art_609_nonies_heading_fix(tmp_path: Path) -> None:
+    """Direct exports updated on 2026-12-29 fix Art. 609 novies -> nonies while
+    pre-refresh archive ZIPs still carry novies; accept only that exact heading fix."""
+    import hashlib
+    import zlib
+    from italia_corpus.history_review import (
+        PENAL_MEMBER_SHA256,
+        before_note_404,
+        review_penal,
+    )
+
+    def digest(value: str) -> str:
+        return hashlib.sha256(value.encode()).hexdigest()
+
+    baseline = '<a id="art-586" data-akn-name="article"></a>\nfatto prevenuto come'
+    corrected = baseline.replace("prevenuto", "preveduto")
+    old_heading = '<a id="art-609-novies" data-akn-name="article"></a>\n## Art. 609 novies'
+    new_heading = '<a id="art-609-nonies" data-akn-name="article"></a>\n## Art. 609 nonies'
+    note_404 = (
+        "\n------------\n\nAGGIORNAMENTO (404)\n\nSuccessivamente la Corte Costituzionale "
+        "con sentenza n. 196 (in G.U. 1ª s.s. 18/11/2026, n. 46) ha dichiarato...\n"
+    )
+    note_405 = (
+        "\n------------\n\nAGGIORNAMENTO (405)\n\nLa Corte Costituzionale, "
+        "con sentenza 19 ottobre - 3 dicembre 2026, n. 209 (in G.U. 1ª s.s. 9/12/2026, n. 49), "
+        "ha dichiarato...\n"
+    )
+
+    def annotated(text: str, heading: str) -> str:
+        return (
+            corrected
+            + "\n"
+            + heading
+            + "\n"
+            + text
+            + "\n ((374))\n \n (404) (355)\n"
+            + note_404
+        )
+
+    def annotated_405(text: str, heading: str) -> str:
+        return (
+            corrected
+            + "\n"
+            + heading
+            + "\n"
+            + text
+            + "\n (374) ((405))\n \n (404) (355)\n"
+            + note_404
+            + note_405
+        )
+
+    september_archive = before_note_404(annotated("A", old_heading))
+    nov_18_archive = annotated("C", old_heading)
+    dec_10_archive = annotated_405("C", old_heading)
+
+    replies = {
+        "1970-01-01": corrected,
+        "2026-10-22": annotated("A", new_heading),
+        "2026-10-23": annotated("B", new_heading),
+        "2026-10-30": annotated("B", new_heading),
+        "2026-10-31": annotated("C", new_heading),
+        "2026-11-17": annotated("C", new_heading),
+        "2026-11-18": annotated("C", new_heading),
+        "2026-12-10": annotated_405("C", new_heading),
+        "2026-12-29": annotated_405("C", new_heading),
+    }
+
+    def direct(day: str) -> tuple[str, str]:
+        return replies[day], digest(replies[day])
+
+    with sqlite3.connect(tmp_path / "events.sqlite") as db:
+        db.execute(
+            "CREATE TABLE versions (archive,member,code,urn,day,event,articles,source_sha256,"
+            "body_sha256,markdown_sha256,markdown,PRIMARY KEY (archive,member))"
+        )
+
+        def build_active(archive: str, heading_entries: list[tuple[str, str, str]]) -> list[tuple]:
+            result = []
+            for day, body, sha in heading_entries:
+                md = "---\nurn: test\n---\n" + body + "\n"
+                row = db.execute(
+                    "INSERT INTO versions VALUES (?,?, '030U1398','test',?,'versione',1,?,?,?,?)",
+                    (archive, day + ".xml", day, sha, digest(body), digest(md), zlib.compress(md.encode())),
+                )
+                result.append((day, "030U1398", "versione", digest(body), row.lastrowid, digest(md)))
+            return result
+
+        # Refreshed archive rows with novies match direct exports with nonies.
+        refreshed = build_active(
+            "Regi-M",
+            [
+                ("1969-12-11", baseline, "hash-base"),
+                ("2026-09-30", september_archive, PENAL_MEMBER_SHA256),
+                ("2026-10-23", september_archive, PENAL_MEMBER_SHA256),
+                ("2026-10-31", nov_18_archive, "hash-402"),
+                ("2026-12-10", dec_10_archive, "hash-403"),
+            ],
+        )
+        evidence = review_penal(db, refreshed, direct, digest(dec_10_archive), "2026-12-29")
+        assert evidence["note_405_publication"] == "2026-12-10"
+
+        # Any unrelated difference still fails closed.
+        tampered = build_active(
+            "Tampered-M",
+            [
+                ("1969-12-11", baseline, "hash-base"),
+                ("2026-09-30", september_archive + " extra", PENAL_MEMBER_SHA256),
+                ("2026-10-23", september_archive + " extra", PENAL_MEMBER_SHA256),
+                ("2026-10-31", nov_18_archive, "hash-402"),
+                ("2026-12-10", dec_10_archive, "hash-403"),
+            ],
+        )
+        with pytest.raises(QualityGateError, match="Conflicting dated exports for the Penal Code"):
+            review_penal(db, tampered, direct, digest(dec_10_archive), "2026-12-29")
+
+
 def test_history_db_markdown_blobs_deduplication_and_compact_legacy_migration(tmp_path: Path) -> None:
     import zlib
     from italia_corpus import history

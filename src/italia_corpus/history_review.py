@@ -718,6 +718,26 @@ def _digest(body: str) -> str:
     return hashlib.sha256(body.encode()).hexdigest()
 
 
+def _penal_body_digests(body: str) -> set[str]:
+    """Accepted archive digests for a reviewed Penal Code direct export.
+
+    On 29 December 2026 Normattiva fixed the attachment wrapper heading of
+    Art. 609-nonies in direct AKN exports from ``Codice Penale-art. 609 novies``
+    to ``Codice Penale-art. 609 nonies`` (matching ``Art. 609-nonies.`` in the
+    article body). Archive ZIPs predating that refresh still carry ``novies``,
+    so accept either exact spelling when comparing a direct export against
+    archive rows.
+    """
+    digests = {_digest(body)}
+    old = '<a id="art-609-novies" data-akn-name="article"></a>\n## Art. 609 novies'
+    new = '<a id="art-609-nonies" data-akn-name="article"></a>\n## Art. 609 nonies'
+    if body.count(new) == 1 and old not in body:
+        digests.add(_digest(body.replace(new, old, 1)))
+    elif body.count(old) == 1 and new not in body:
+        digests.add(_digest(body.replace(old, new, 1)))
+    return digests
+
+
 def review_penal(
     db: sqlite3.Connection,
     active: list[tuple],
@@ -757,7 +777,7 @@ def review_penal(
     last = before_note_404(read(october[1]))
     annotated = read("2026-11-18")
     if (
-        active[idx][3] != _digest(september)
+        active[idx][3] not in _penal_body_digests(september)
         or first != before_note_404(read("2026-10-30"))
         or last != before_note_404(annotated)
         or last != before_note_404(read("2026-11-17"))
@@ -774,21 +794,20 @@ def review_penal(
             if read("2026-12-10") != current_export or before_note_405(current_export) != annotated:
                 raise QualityGateError("Conflicting dated exports for the Penal Code")
             consolidated_405 = current_export
-        if _digest(last) != current_digest:
+        if current_digest not in _penal_body_digests(last):
             raise QualityGateError("Conflicting dated exports for the Penal Code")
     else:
         consolidated_405 = read("2026-12-10")
         if (
             before_note_405(consolidated_405) != annotated
-            or active[idx + 2][3] != _digest(annotated)
-            or active[idx + 3][3] != _digest(consolidated_405)
+            or active[idx + 2][3] not in _penal_body_digests(annotated)
+            or active[idx + 3][3] not in _penal_body_digests(consolidated_405)
         ):
             raise QualityGateError("Conflicting dated exports for the Penal Code")
         if idx + 4 == len(active):
-            if read(until) != consolidated_405 or current_digest not in {
-                _digest(last),
-                _digest(consolidated_405),
-            }:
+            if read(until) != consolidated_405 or current_digest not in (
+                _penal_body_digests(last) | _penal_body_digests(consolidated_405)
+            ):
                 raise QualityGateError("Conflicting dated exports for the Penal Code")
 
     # The 1970 export differs from the baseline in precisely one word. Carry
