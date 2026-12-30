@@ -428,6 +428,42 @@ def test_total_regression_exception_expires(tmp_path: Path) -> None:
         validate_report(report, previous, exceptions_path=exceptions)
 
 
+def test_repo_quality_exceptions_schema_and_internal_links_abrogation_exception(
+    tmp_path: Path,
+) -> None:
+    from italia_corpus.snapshot import _allowed_regressions
+
+    repo_exceptions = Path(__file__).parents[1] / "quality-exceptions.json"
+    assert isinstance(_allowed_regressions(repo_exceptions), list)
+
+    previous = {"counts": {
+        "acts": 204778, "articles": 1097023,
+        "internal_links": 1386347, "external_links": 43008,
+    }}
+
+    def report(internal: int) -> ConversionReport:
+        return ConversionReport(
+            xml_received=204779, converted=204779, urns=204779, editorial_codes=204779,
+            articles=1097031, internal_links=internal, external_links=43005,
+        )
+
+    exceptions = tmp_path / "exceptions.json"
+    exceptions.write_text(json.dumps([{
+        "metric": "internal_links",
+        "collection": "*",
+        "expected_value": 1386090,
+        "reason": "audited upstream abrogation of 005G0244 and partial abrogation of 17G00103",
+        "expires": "2999-01-01",
+    }]))
+    validate_report(report(1386090), previous, exceptions_path=exceptions)
+    with pytest.raises(QualityGateError, match="internal_links regressed from 1386347 to 1386089"):
+        validate_report(report(1386089), previous, exceptions_path=exceptions)
+    with pytest.raises(QualityGateError, match="internal_links regressed from 1386347 to 1386091"):
+        validate_report(report(1386091), previous, exceptions_path=exceptions)
+    with pytest.raises(QualityGateError, match="internal_links regressed from 1386347 to 1386090"):
+        validate_report(report(1386090), previous)
+
+
 def test_vigenza_render_loses_no_source_reference(tmp_path: Path) -> None:
     """Il calo dei link interni dipende solo dalla fonte (la VIGENZA contiene meno
     <ref> dell'ORIGINALE): il renderer non deve mai perdere un ref di nessuna delle
