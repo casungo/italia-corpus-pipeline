@@ -544,6 +544,18 @@ CURRENT_EXCEPTIONS = {
                   "assente in V; sola differenza di punteggiatura finale ('.' contro ';') "
                   "prima della lettera f-ter.1.",
     },
+    (
+        "b81ea1885ebc27768457cc3161d2b001fcf2ab1594e081b0a31366e43d9984a1",
+        "d3bdaf9a4830843adf429cbfc22d59676e56dc5cc3e2c9a9757b469b911a88bb",
+        "e7f302153c33b275bde78a2e121676ab5408e30ead30827414f9a185f7a196a6",
+    ): {
+        "selected": "M",
+        "reason": "042U0262: M e diretta recano entrambe la vigenza 2026-12-30 "
+                  "(AGGIORNAMENTO 356 all'art. 1284, decreto 14 dicembre 2026) assente "
+                  "in Codici-V (2026-11-20); la diretta corregge solo l'intestazione "
+                  "ripetuta 'Art. 1159.' -> 'Art. 1159-bis.' sotto '## Art. 1159 bis' "
+                  "e gli spazi attorno agli aggiornamenti (43) e (96).",
+    },
 }
 
 
@@ -1119,6 +1131,13 @@ _RD_COMMA_299 = OverlapException(
     "precedente; la resa Codici coincide con la versione concorde del 19 novembre 2026.",
 )
 
+_RD_ART_1159BIS = OverlapException(
+    None,
+    "La resa Regi decreti V (2026-12-30) coincide con l'esportazione diretta e corregge "
+    "l'intestazione ripetuta 'Art. 1159.' -> 'Art. 1159-bis.' sotto '## Art. 1159 bis' "
+    "ancora presente in Codici-M.",
+)
+
 OVERLAP_EXCEPTIONS.update({
     # 008G0098, 2026-02-18.
     "ea2aa0085a9480b5e0fbd27f000d1ee0185b05391193e489048d7e30c70a1ec2": _DPCM_008G0098,
@@ -1198,11 +1217,12 @@ OVERLAP_EXCEPTIONS.update({
     "1b5ec75f35a4dd52df76177de8a8651b5225c34c6453895a1b161518a415f718": _LD_NUMERI_23G,
     "c4d1a87c89b4406cd3766b78e980d798c776d35f105703179db3e21324f3486b": _LD_NUMERI_23G,
     "f1eefc4eb8ac37863c455bd757c829aa13c1946611fa602350c33a466474473f": _LD_NUMERI_23G,
-    # 042U0262, 2025-07-03 al 2026-04-29.
+    # 042U0262, 2025-07-03 al 2026-04-29 e 2026-12-30.
     "4c4b8c70f32cc33e38f5d922ae43442482175595cb44769cfb2e97174e7160dc": _RD_OMESSO_336A,
     "bce3a8376ad9e63bf7e01235360842f65de1e8ca83246c57576d6162da4a3e69": _RD_OMESSO_336A,
     "070a3ebac8b4f9a7d613eb2587f7c6887b39d6e83cb26a6d66777d09d5569f90": _RD_OMESSO_336A,
     "336b6443b01130469548b3269835c0dc5e98ea0f51da4aee4c6b72bf2a286a53": _RD_COMMA_299,
+    "8351f20fdf5c57e26c2091bd5a4ba77c18f13d7099647ddde17ab3d19122e3c8": _RD_ART_1159BIS,
 })
 
 # Temporary digest-pinned, expiring baseline overrides for pre-history-sync
