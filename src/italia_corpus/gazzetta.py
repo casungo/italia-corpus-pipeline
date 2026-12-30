@@ -101,7 +101,7 @@ _S3_REGIONS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     (
         "Trentino-Alto Adige",
         "trentino.alto.adige",
-        (r"trentino[\s-]+alto\s*adige(?:/s[uü]dtirol)?", r"trento[\s-]+alto\s*adige"),
+        (r"trentino[\s-]+alto[\s-]*adige(?:/s[uü]dtirol)?", r"trento[\s-]+alto\s*adige"),
     ),
     ("Umbria", "umbria", (r"umbria",)),
     (
@@ -167,17 +167,17 @@ _S3_BUR_PAREN_RE = re.compile(
     re.IGNORECASE,
 )
 _S3_BUR_NUM_DATE_RE = re.compile(
-    rf"\bn\.?\s*(?P<num>[0-9A-Za-z/-]+)\s+del(?:l['’])?\s*"
+    rf"\bn\.?\s*(?P<num>[0-9][0-9A-Za-z/-]*)\s+del(?:l['’])?\s*"
     rf"(?P<day>\d{{1,2}})[°º]?\s+(?P<month>{_MONTH_PATTERN})\s+(?P<year>\d{{4}})\b",
     re.IGNORECASE,
 )
 _S3_BUR_DATE_NUM_RE = re.compile(
     rf"\bdel(?:l['’])?\s*(?P<day>\d{{1,2}})[°º]?\s+(?P<month>{_MONTH_PATTERN})\s+(?P<year>\d{{4}})"
-    rf"\s*,?\s*n\.?\s*(?P<num>[0-9A-Za-z/-]+)\b",
+    rf"\s*,?\s*n\.?\s*(?P<num>[0-9][0-9A-Za-z/-]*)\b",
     re.IGNORECASE,
 )
 _S3_BUR_NUM_SLASH_DATE_RE = re.compile(
-    r"\bn\.?\s*(?P<num>[0-9A-Za-z/-]+)\s+del\s+(?P<day>\d{1,2})[-/](?P<month>\d{1,2})[-/](?P<year>\d{4})\b",
+    r"\bn\.?\s*(?P<num>[0-9][0-9A-Za-z/-]*)\s+del\s+(?P<day>\d{1,2})[-/](?P<month>\d{1,2})[-/](?P<year>\d{4})\b",
     re.IGNORECASE,
 )
 _S3_BUR_DATE_ONLY_RE = re.compile(
@@ -199,7 +199,8 @@ _S3_REGIONE_MENTION_RE = re.compile(
 _S3_CLOSING_DATE_RE = re.compile(
     rf"\b(?P<city>L['’]Aquila|Potenza|Catanzaro|Napoli|Bologna|Trieste|Roma|Genova|Milano|"
     rf"Ancona|Campobasso|Torino|Bari|Cagliari|Palermo|Firenze|Trento|Bolzano|Perugia|Aosta|Venezia)"
-    rf"\s*,\s*(?:add[iì]['’]?\s+)?(?P<day>\d{{1,2}})[°º]?\s+(?P<month>{_MONTH_PATTERN})\s+(?P<year>\d{{4}})\b",
+    rf"(?:\s*,\s*(?:add[iì]['’]?\s+)?|\s+add[iì]['’]?\s+)"
+    rf"(?P<day>\d{{1,2}})[°º]?\s+(?P<month>{_MONTH_PATTERN})\s+(?P<year>\d{{4}})\b",
     re.IGNORECASE,
 )
 _S3_XML_DOC_DATE_RE = re.compile(r'<docDate\b[^>]*\bdate="(\d{4}-\d{2}-\d{2})"')
@@ -285,7 +286,20 @@ def _extract_bur_reference(head: str) -> tuple[str | None, str | None, str | Non
             bur_date = _parse_italian_date(m.group("day"), m.group("month"), m.group("year")) or None
         if m := _S3_BUR_NUM_ONLY_RE.search(paren):
             bur_number = m.group("num").strip().rstrip(",.")
+    # A supplement has its own number. Use the issue after "Bollettino
+    # Ufficiale", without the section suffix (e.g. "n. 24/Sez. Gen.").
+    if issue := re.search(r"\bBollettino Ufficiale\b(.*)", paren, re.IGNORECASE):
+        if m := _S3_BUR_NUM_ONLY_RE.search(issue[1]):
+            bur_number = re.sub(r"/Sez$", "", m["num"], flags=re.IGNORECASE)
+            if bur_date:
+                bur_number = bur_number.removesuffix("/" + bur_date[:4])
     return bur_date, bur_number, paren
+
+
+def s3_has_trentino_bur(xml_text: str) -> bool:
+    """Check the publication reference, ignoring mentions elsewhere in the act."""
+    _, _, paren = _extract_bur_reference(_strip_xml_body_text(xml_text)[:600])
+    return bool(paren and (region := _match_region_name(paren)) and region[1] == "trentino.alto.adige")
 
 
 def _normalize_s3_nir_type(act_type: str | None) -> str | None:
@@ -322,7 +336,17 @@ def extract_s3_metadata(
     ente_slug: str | None = None
 
     # 1. Provincial acts: resolve Bolzano vs Trento without letting Trentino-Alto Adige BUR win.
-    if is_provincial_type:
+    # Some regional laws are labelled LEGGE PROVINCIALE in the GU index.
+    # Require both a regional assembly and a BUR outside the shared Trentino BUR.
+    if (
+        act_type.upper() == "LEGGE PROVINCIALE"
+        and bur_paren
+        and (region := _match_region_name(bur_paren))
+        and region[1] != "trentino.alto.adige"
+        and re.search(r"\b(?:consiglio|assemblea legislativa) regionale\b", head, re.IGNORECASE)
+    ):
+        ente_tipo, ente_nome, ente_slug = "regione", region[0], region[1]
+    elif is_provincial_type:
         for source_text in (title, head, tail, body[:2000]):
             if not source_text:
                 continue
@@ -381,7 +405,13 @@ def extract_s3_metadata(
             if _is_iso_date(m.group(1)):
                 doc_date = m.group(1)
     if doc_date is None and tail and is_normative_act_type(act_type):
-        if m := _S3_CLOSING_DATE_RE.search(tail):
+        m = _S3_CLOSING_DATE_RE.search(tail)
+        if not m and ente_tipo == "regione":
+            # Annexes can push the promulgation formula far outside the last 600 characters.
+            closing = re.search(r"come legge della Regione [^.;]{1,60}\. ", body, re.I)
+            if closing:
+                m = _S3_CLOSING_DATE_RE.match(body, closing.end())
+        if m:
             parsed = _parse_italian_date(m.group("day"), m.group("month"), m.group("year"))
             if parsed:
                 doc_date = parsed

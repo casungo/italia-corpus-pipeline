@@ -21,6 +21,7 @@ import logging
 import re
 import sqlite3
 import time
+import unicodedata
 import xml.etree.ElementTree as ET
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -39,7 +40,7 @@ from .akn import AKN_NS, ELI_NS
 from .archive_files import archive_sha256, matches_archive_size
 from .converter import _ILLEGAL_XML10_BYTES
 from .dataset import write_json
-from .gazzetta import extract_s3_metadata
+from .gazzetta import extract_s3_metadata, is_normative_act_type, s3_has_trentino_bur
 from .source_conditions import SOURCE_CONDITIONS_TEXT
 
 logger = logging.getLogger(__name__)
@@ -77,7 +78,7 @@ _DEMETRA_URN_RE = re.compile(
     r"er:assemblealegislativa:([a-z0-9._-]+):(\d{4});([0-9A-Za-z-]+)$",
     re.IGNORECASE,
 )
-_DEMETRA_NUM_RE = re.compile(r"\bn\.?\s*([0-9A-Za-z/-]+)\b", re.IGNORECASE)
+_DEMETRA_NUM_RE = re.compile(r"\bn\.?\s*([0-9][0-9A-Za-z/-]*)\b", re.IGNORECASE)
 _ARTICLE_LINE_RE = re.compile(
     r"^\s*Art(?:icolo|\.)\s+([0-9]+(?:\s*(?:[-/]\s*[A-Za-z0-9]+|\s+(?:bis|ter|quater|quinquies|sexies|septies|octies|novies|decies)))?)\b\.?\s*(.*)$",
     re.IGNORECASE,
@@ -551,6 +552,11 @@ def parse_mfr_leggi_xml(xml_bytes: bytes, config: JurisdictionConfig) -> list[Ca
             )
         )
     return entries
+
+
+def _trento_bur(text: str) -> tuple[str | None, str | None]:
+    match = re.search(r"\(b\.?\s*u\.?\s+(\d{1,2}°? \w+ \d{4}),\s*n\.\s*(\d+)\b", text[:2000], re.I)
+    return (_normalize_iso_date(match[1]), match[2]) if match else (None, None)
 
 
 def parse_plain_text_articles(text: str) -> list[tuple[str, str]]:
@@ -1675,9 +1681,15 @@ class RegioniClient:
             text = _decode_text_bytes(raw_bytes)
             articles = parse_plain_text_articles(text)
             raw_sha = hashlib.sha256(raw_bytes).hexdigest()
-            akn_xml = build_akn3_xml(entry, articles, config=config, raw_sha256=raw_sha)
+            bur_date, bur_number = _trento_bur(text) if config.slug == "trento" else (None, None)
+            akn_xml = build_akn3_xml(
+                entry, articles, config=config, raw_sha256=raw_sha,
+                bur_date=bur_date, bur_number=bur_number,
+            )
             return ParsedAct(
                 entry=entry,
+                bur_date=bur_date,
+                bur_number=bur_number,
                 articles=articles,
                 akn_xml=akn_xml,
                 raw_payload=raw_bytes,
@@ -2131,6 +2143,71 @@ def _resolve_sqlite_path(path: Path) -> tuple[Path, Path]:
     return path, path.parent
 
 
+def _s3_title(title: str) -> str:
+    """Compare the original titles without GU references or Demetra amendment lists."""
+    title = re.split(r"\(GU 3a Serie Speciale\b", title, maxsplit=1, flags=re.I)[0]
+    title = re.split(r"\s+(?:\(1\)\s+)?Testo coordinato con le\b", title, maxsplit=1, flags=re.I)[0]
+    title = re.sub(r"^Regolamento (?:regionale recante|concernente)[: ]+[\"«“]", "", title, flags=re.I)
+    title = re.sub(r"\blegge regionale n\.\s*(?=\d+/\d{4})", "l.r. ", title, flags=re.I)
+    title = re.sub(r"\barticolo\b", "art", title, flags=re.I)
+    title = unicodedata.normalize("NFD", title.casefold().replace("º", ""))
+    # Ignore broken word spacing, but keep 1/23 distinct from 12/3.
+    title = re.sub(r"(?<=\d)\W+(?=\d)", "/", title)
+    return re.sub(r"[^\w/]", "", title)
+
+
+def _s3_type_matches(row: sqlite3.Row, kind: str) -> bool:
+    # A decree promulgating a regulation can share its date and number with a law.
+    if kind == row["act_type"]:
+        return True
+    if kind in {
+        "DECRETO DEL PRESIDENTE DELLA PROVINCIA",
+        "DECRETO DEL PRESIDENTE DELLA GIUNTA PROVINCIALE",
+    }:
+        return row["jurisdiction"] == "trento" and row["act_type"] == "REGOLAMENTO"
+    if kind == "DECRETO DEL PRESIDENTE DELLA GIUNTA REGIONALE":
+        return row["act_type"] in ("REGOLAMENTO DELLA GIUNTA", "REGOLAMENTO")
+    return False
+
+
+def _s3_title_method(
+    row: sqlite3.Row, meta: Mapping[str, Any], kind: str, reg_root: Path, xml_text: str | None,
+) -> str | None:
+    """A title alone is insufficient, even when unique in the current archive."""
+    slug = meta["ente_slug"]
+    if slug and slug != row["ente_slug"]:
+        return None
+    if not _s3_type_matches(row, kind):
+        return None
+
+    if meta["doc_number"]:
+        number = _urn_number_token(row["doc_number"])
+        if row["act_type"] == "REGOLAMENTO DELLA GIUNTA":
+            number = number.removesuffix("/r")
+        if number != _urn_number_token(meta["doc_number"]):
+            return None
+    if slug and meta["doc_date"] and meta["doc_date"] == row["doc_date"]:
+        return "ente_date_title"
+
+    if not meta["bur_date"] or not meta["bur_number"]:
+        return None
+    if not slug:
+        # Some provincial decrees name only the shared Trentino-Alto Adige BUR.
+        # Require the complete issue and title, never infer Trento from the BUR alone.
+        if kind != "DECRETO DEL PRESIDENTE DELLA PROVINCIA" or not s3_has_trentino_bur(xml_text or ""):
+            return None
+    bur = row["bur_date"], row["bur_number"]
+    if row["jurisdiction"] == "trento" and not bur[0] and row["raw_relative_path"]:
+        # Older MFR imports retained the BUR only in the original text.
+        path = reg_root / row["raw_relative_path"]
+        if path.is_file():
+            with path.open("rb") as source:
+                bur = _trento_bur(_decode_text_bytes(source.read(4096)))
+    if bur == (meta["bur_date"], meta["bur_number"]):
+        return "bur_title"
+    return None
+
+
 def reconcile_with_s3(
     archive_path: Path,
     gazzetta_archive_path: Path,
@@ -2140,9 +2217,9 @@ def reconcile_with_s3(
     """Associate regional acts with matching Gazzetta ``s3`` acts (read-only on Gazzetta DB).
 
     Matches by ``nir_urn_candidate`` first, then by ``(ente_slug, doc_date, doc_number)``,
-    using :func:`italia_corpus.gazzetta.extract_s3_metadata`. Never modifies the Gazzetta DB.
+    then by unique title with matching document date or BUR. Never modifies the Gazzetta DB.
     """
-    reg_db_path, _ = _resolve_sqlite_path(archive_path)
+    reg_db_path, reg_root = _resolve_sqlite_path(archive_path)
     gaz_db_path, gaz_root = _resolve_sqlite_path(gazzetta_archive_path)
     if not reg_db_path.is_file():
         raise FileNotFoundError(f"regional archive not found: {reg_db_path}")
@@ -2163,14 +2240,18 @@ def reconcile_with_s3(
 
     try:
         reg_rows = reg_db.execute(
-            "SELECT item_id, jurisdiction, ente_slug, urn, doc_date, doc_number, source_priority "
+            "SELECT item_id, jurisdiction, ente_slug, urn, doc_date, doc_number, "
+            "title, act_type, bur_date, bur_number, raw_relative_path "
             "FROM acts WHERE status='complete'"
         ).fetchall()
 
         by_urn: dict[str, list[sqlite3.Row]] = {}
         by_key: dict[tuple[str, str, str], list[sqlite3.Row]] = {}
+        by_title: dict[str, list[sqlite3.Row]] = {}
         target_dates: set[str] = set()
         for row in reg_rows:
+            if title := _s3_title(row["title"] or ""):
+                by_title.setdefault(title, []).append(row)
             if row["urn"]:
                 by_urn.setdefault(row["urn"].casefold(), []).append(row)
             if row["ente_slug"] and row["doc_date"] and row["doc_number"]:
@@ -2179,6 +2260,7 @@ def reconcile_with_s3(
                 target_dates.add(row["doc_date"])
 
         matched: dict[str, tuple[str, str, str]] = {}  # item_id -> (s3_urn, method, jurisdiction)
+        title_matches: dict[str, list[tuple[str, str, str]]] = {}
         s3_scanned = 0
 
         if reg_rows:
@@ -2198,10 +2280,13 @@ def reconcile_with_s3(
                 if not s3_urn:
                     continue
 
-                # Fast pre-filter: if the s3 record already declares an ISO date that is
-                # not among any regional act's doc_date, skip reading XML from disk.
+                # A matching title can still identify the BUR when the GU date differs.
+                kind = _clean_whitespace(rec.get("type")).upper()
+                if not is_normative_act_type(kind):
+                    continue
                 rec_date = _normalize_iso_date(str(rec.get("date") or ""))
-                if target_dates and rec_date and rec_date not in target_dates:
+                title_rows = by_title.get(_s3_title(rec.get("title") or ""), [])
+                if target_dates and rec_date and rec_date not in target_dates and not title_rows:
                     continue
 
                 xml_text: str | None = None
@@ -2222,16 +2307,40 @@ def reconcile_with_s3(
                     continue
 
                 ente_slug = meta.get("ente_slug")
+                if kind == "LEGGE PROVINCIALE" and meta["ente_tipo"] == "regione":
+                    kind = "LEGGE REGIONALE"
                 doc_date = meta.get("doc_date")
                 doc_number = meta.get("doc_number")
                 if ente_slug and doc_date and doc_number:
                     key = (ente_slug.casefold(), doc_date, _urn_number_token(doc_number))
-                    if key in by_key:
-                        for reg_row in by_key[key]:
-                            matched.setdefault(
-                                reg_row["item_id"],
-                                (s3_urn, "ente_date_number", reg_row["jurisdiction"]),
-                            )
+                    key_rows = by_key.get(key, [])
+                    if kind in {"LEGGE REGIONALE", "LEGGE PROVINCIALE"} or kind.startswith(
+                        "DECRETO DEL PRESIDENTE DELLA"
+                    ):
+                        key_rows = [r for r in key_rows if _s3_type_matches(r, kind)]
+                    if len(key_rows) == 1:
+                        reg_row = key_rows[0]
+                        matched.setdefault(
+                            reg_row["item_id"],
+                            (s3_urn, "ente_date_number", reg_row["jurisdiction"]),
+                        )
+                        continue
+
+                candidates = [
+                    (reg_row, method) for reg_row in title_rows
+                    if (method := _s3_title_method(reg_row, meta, kind, reg_root, xml_text))
+                ]
+                if len(candidates) == 1:
+                    reg_row, method = candidates[0]
+                    title_matches.setdefault(reg_row["item_id"], []).append(
+                        (s3_urn, method, reg_row["jurisdiction"])
+                    )
+
+        # A partial regional backfill can hide competing acts. Never resolve a
+        # collision by scan order or replace an exact match with a title match.
+        for item_id, options in title_matches.items():
+            if len(options) == 1:
+                matched.setdefault(item_id, options[0])
 
         if apply and matched:
             now = _utc_now()
@@ -2242,21 +2351,19 @@ def reconcile_with_s3(
             reg_db.commit()
 
         by_jurisdiction: dict[str, int] = {}
-        matched_by_urn = 0
-        matched_by_key = 0
+        by_method: dict[str, int] = {}
         for _item_id, (_s3_urn, method, jur) in matched.items():
             by_jurisdiction[jur] = by_jurisdiction.get(jur, 0) + 1
-            if method == "nir_urn_candidate":
-                matched_by_urn += 1
-            else:
-                matched_by_key += 1
+            by_method[method] = by_method.get(method, 0) + 1
+        matched_by_urn = by_method.get("nir_urn_candidate", 0)
 
         return {
             "regional_acts_checked": len(reg_rows),
             "s3_acts_scanned": s3_scanned,
             "matched_total": len(matched),
             "matched_by_urn": matched_by_urn,
-            "matched_by_key": matched_by_key,
+            "matched_by_key": len(matched) - matched_by_urn,
+            "by_method": by_method,
             "by_jurisdiction": by_jurisdiction,
             "source_priority_order": list(SOURCE_PRIORITY_ORDER),
             "applied": apply,

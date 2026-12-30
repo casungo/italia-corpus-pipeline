@@ -617,3 +617,41 @@ def test_extract_s3_metadata_regions_provinces_bur_and_fallbacks():
     notice_meta = gazzetta.extract_s3_metadata(notice_rec, "<akomaNtoso><act><body></body></act></akomaNtoso>")
     assert notice_meta["nir_urn_candidate"] is None
 
+
+
+def test_s3_bur_issue_not_supplement_or_section():
+    rec = {"type": "DECRETO DEL PRESIDENTE DELLA PROVINCIA"}
+    for reference, number in [
+        ("Supplemento n. 2 al Bollettino Ufficiale della Regione Trentino-Alto Adige "
+         "n. 15/Sez. gen. del 13 aprile 2023", "15"),
+        ("Bollettino Ufficiale della Regione Trentino Alto-Adige n. 24/Sez. Gen. "
+         "del 15 giugno 2020, Numero Straordinario n. 2", "24"),
+        ("Numero straordinario n. 1 del 21 marzo 2025, al Bollettino Ufficiale "
+         "della Regione Trentino-Alto Adige n. 12/2025 - Sez. Gen.", "12"),
+    ]:
+        xml = f"<body>(Pubblicato nel {reference})</body>"
+        meta = gazzetta.extract_s3_metadata(rec, xml)
+        assert meta["bur_number"] == number
+        assert meta["ente_slug"] is None
+        assert gazzetta.s3_has_trentino_bur(xml)
+
+
+def test_s3_regional_promulgation_despite_provincial_label():
+    xml = (
+        "<body>(Pubblicata nel Bollettino Ufficiale della Regione Liguria "
+        "- Parte I - n. 12 Supplemento II del 3 agosto 2022) "
+        "Il Consiglio regionale ha approvato. Data a Genova addi' 1° agosto 2022</body>"
+    )
+    meta = gazzetta.extract_s3_metadata({"type": "LEGGE PROVINCIALE"}, xml)
+    assert (meta["ente_tipo"], meta["ente_slug"]) == ("regione", "liguria")
+    assert meta["doc_date"] == "2022-08-01"
+    assert meta["doc_number"] is None
+
+
+def test_s3_promulgation_before_annex():
+    xml = (
+        "<body>(Pubblicata nel Bollettino Ufficiale della Regione Emilia-Romagna "
+        "n. 198 del 25 luglio 2025) ... come legge della Regione Emilia-Romagna. "
+        "Bologna, 25 luglio 2025 DE PASCALE Allegato A " + "..." * 300 + "</body>"
+    )
+    assert gazzetta.extract_s3_metadata({"type": "LEGGE REGIONALE"}, xml)["doc_date"] == "2025-07-25"

@@ -691,3 +691,100 @@ def test_emilia_romagna_demetra_search_and_html_parser() -> None:
     assert len(root.findall(f".//{{{AKN_NS}}}article")) == 2
 
 
+
+
+def test_demetra_novembre_is_not_an_act_number() -> None:
+    config = JURISDICTIONS["emilia-romagna"]
+    entries, _ = parse_demetra_search_results(
+        DEMETRA_SEARCH_HTML.replace("dicembre", "novembre"), "https://example.org/", config
+    )
+    parsed = parse_demetra_html(
+        DEMETRA_ARTICLE_HTML.replace(b"dicembre", b"novembre"), config=config, entry=entries[0]
+    )
+    assert entries[0].doc_number == parsed.entry.doc_number == "12"
+    assert parsed.entry.urn == "urn:nir:regione.emilia.romagna:legge:2025-11-29;12"
+
+
+def test_reconcile_s3_titles_and_bur(tmp_path: Path) -> None:
+    reg = tmp_path / "regioni"
+    gaz = tmp_path / "gazzetta"
+    gaz.mkdir()
+    archive(reg, jurisdictions=ALL_JURISDICTIONS, max_items=1, client=_FakeRegioniClient())
+    with sqlite3.connect(reg / "archive.sqlite") as db:
+        db.execute(
+            "UPDATE acts SET title=?, doc_date='2025-03-31' WHERE jurisdiction='emilia-romagna'",
+            ("DISPOSIZIONI IN MATERIA TRIBUTARIA (1) Testo coordinato con le modifiche apportate da: L.R. 9",),
+        )
+        db.execute(
+            "UPDATE acts SET title='Modifiche alla l.r. 61/2024', doc_date='2025-01-21', "
+            "bur_date='2025-01-22', bur_number='7' WHERE jurisdiction='toscana'"
+        )
+        db.execute(
+            "UPDATE acts SET title='Attività di acconciatore', act_type='REGOLAMENTO', "
+            "urn='urn:nir:provincia.autonoma.trento:regolamento:2026-12-10;12', "
+            "raw_relative_path='trento.txt' WHERE jurisdiction='trento'"
+        )
+        db.execute(
+            "INSERT INTO acts (item_id, jurisdiction, ente_tipo, ente_slug, urn, act_type, "
+            "doc_date, doc_number, title, source_priority, license, status) "
+            "VALUES ('to-reg', 'toscana', 'regione', 'toscana', "
+            "'urn:nir:regione.toscana:regolamento.giunta:2026-06-23;10/r', "
+            "'REGOLAMENTO DELLA GIUNTA', '2026-06-23', '10/R', "
+            "'Regolamento in materia di persone giuridiche private', "
+            "'regional_consolidated', 'CC BY', 'complete')"
+        )
+    (reg / "trento.txt").write_text("Attività di acconciatore\n(b.u. 26 agosto 2021, n. 34)")
+    with sqlite3.connect(gaz / "archive.sqlite") as db:
+        db.execute("CREATE TABLE acts (url TEXT PRIMARY KEY, status TEXT, series TEXT, urn TEXT, record TEXT)")
+
+        def insert(code: str, kind: str, date: str, title: str, bur: str, number: str = "") -> None:
+            record = {"type": kind, "date": date, "title": title, "number": number, "path": code}
+            (gaz / code).write_text(f"<body>(Pubblicata nel Bollettino Ufficiale della Regione {bur})</body>")
+            db.execute("INSERT INTO acts VALUES (?, 'complete', 's3', ?, ?)", (code, code, json.dumps(record)))
+
+        regional = "LEGGE REGIONALE"
+        insert("er", regional, "2025-03-31", "Disposizioni in materia tributaria. "
+               "(GU 3a Serie Speciale - Regioni n. 20)", "Emilia-Romagna n. 74 del 31 marzo 2025")
+        title = "Modifiche alla legge regionale n. 61/2024."
+        insert("to", regional, "2025-01-17", title, "Toscana n. 7 del 22 gennaio 2025")
+        insert("tn", "DECRETO DEL PRESIDENTE DELLA PROVINCIA", "", "Attivita' di acconciatore.",
+               "Trentino-Alto Adige n. 34/Sez. Gen. del 26 agosto 2021")
+        insert("to-reg", "DECRETO DEL PRESIDENTE DELLA GIUNTA REGIONALE", "2026-06-23",
+               "Regolamento in materia di persone giuridiche private.", "Toscana n. 37 del 7 luglio 2026", "10")
+        insert("wrong-law", "LEGGE PROVINCIALE", "2026-12-10",
+               "Bilancio della Provincia autonoma di Trento", "Trentino-Alto Adige", "12")
+        insert("wrong-decree", "DECRETO DEL PRESIDENTE DELLA GIUNTA REGIONALE", "2025-01-21",
+               "Disciplina di altri interventi", "Toscana n. 7 del 22 gennaio 2025", "39")
+        insert("wrong-issue", regional, "", title, "Toscana n. 8 del 22 gennaio 2025")
+        insert("wrong-number", regional, "2025-01-21", title, "Toscana n. 7 del 22 gennaio 2025", "99")
+        insert("wrong-ente", regional, "2025-01-21", title, "Liguria n. 7 del 22 gennaio 2025")
+        insert("wrong-type", "AVVISO DI RETTIFICA", "2025-01-21", title, "Toscana n. 7 del 22 gennaio 2025")
+        insert("different-act", regional, "", "Modifiche alla l.r. 6/12024", "Toscana n. 7 del 22 gennaio 2025")
+        db.commit()
+        dry = reconcile_with_s3(reg, gaz, apply=False)
+        assert dry["by_method"] == {"ente_date_title": 2, "bur_title": 2}
+        assert {x["s3_urn"]: x["method"] for x in dry["matches"]} == {
+            "er": "ente_date_title", "to": "bur_title", "tn": "bur_title", "to-reg": "ente_date_title",
+        }
+        assert all(not x["s3_urn"] for x in iter_records(reg))
+        insert("duplicate", regional, "", title, "Toscana n. 7 del 22 gennaio 2025")
+        db.commit()
+    report = reconcile_with_s3(reg, gaz, apply=True)
+    assert {x["s3_urn"] for x in report["matches"]} == {"er", "tn", "to-reg"}
+
+    # Older issues call the same office "Presidente della Giunta provinciale".
+    with sqlite3.connect(gaz / "archive.sqlite") as db:
+        insert("tn-number", "DECRETO DEL PRESIDENTE DELLA GIUNTA PROVINCIALE", "2026-12-10",
+               "Regolamento della Provincia autonoma di Trento", "Trentino-Alto Adige", "12")
+    report = reconcile_with_s3(reg, gaz, apply=False)
+    assert {x["s3_urn"] for x in report["matches"]} == {"er", "tn-number", "to-reg"}
+
+
+def test_trento_mfr_retains_bur_from_original_text(monkeypatch: pytest.MonkeyPatch) -> None:
+    config = JURISDICTIONS["trento"]
+    entry = parse_mfr_leggi_xml(TRENTO_XML, config)[0]
+    client = RegioniClient(request_interval=0.0)
+    text = TRENTO_TXT.replace("Art. 1", "(b. u. 15 dicembre 2026, n. 50, suppl. n. 2)\r\nArt. 1")
+    monkeypatch.setattr(client, "get_bytes", lambda url: text.encode())
+    parsed = client.fetch_and_parse(entry, config)
+    assert (parsed.bur_date, parsed.bur_number) == ("2026-12-15", "50")
