@@ -1,10 +1,1 @@
-[
-  {
-    "metric": "internal_links",
-    "collection": "*",
-    "expected_value": 1386090,
-    "reason": "2026-12-30 Normattiva refresh: entry into force of D.Lgs. 15 dicembre 2026, n. 231 (26G00251, already in corpus with 482 internal links) abrogated D.Lgs. 13 ottobre 2005, n. 217 (005G0244, Art. 245, internal_links 646->333, -313; external_links 7->0) and 33 provisions of D.Lgs. 29 maggio 2017, n. 97 (17G00103, Art. 238, internal_links 327->294, -33), partially offset by +89 internal links across 26G00254 (+66), 006G0158 (+17), 099G0441 (+5), and 042U0262 (+1), yielding net internal_links -257 (1386347->1386090) with zero unresolved links and 100% source <ref> retention (333/333 in 005G0244, 302/302 in 17G00103)",
-    "expires": "2027-01-06"
-  }
-]
-
+[]

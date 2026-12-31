@@ -2468,39 +2468,6 @@ def test_december_24_2026_direct_export_reviews_are_pinned():
         assert code in review["reason"]
 
 
-def test_december_30_2026_civil_code_review_and_overlap_are_pinned():
-    from italia_corpus.history_review import (
-        CURRENT_EXCEPTIONS,
-        OVERLAP_EXCEPTIONS,
-        overlap_digest,
-    )
-
-    m_sha = "b81ea1885ebc27768457cc3161d2b001fcf2ab1594e081b0a31366e43d9984a1"
-    v_sha = "d3bdaf9a4830843adf429cbfc22d59676e56dc5cc3e2c9a9757b469b911a88bb"
-    direct_sha = "e7f302153c33b275bde78a2e121676ab5408e30ead30827414f9a185f7a196a6"
-    review = CURRENT_EXCEPTIONS[(m_sha, v_sha, direct_sha)]
-    assert review["selected"] == "M"
-    assert "expires" not in review
-    assert "042U0262" in review["reason"]
-
-    identity = ("urn:nir:stato:regio.decreto:1942-03-16;262", "042U0262", "1942-04-04")
-    regi_v = (
-        "9b29c041e990dbc635a3f923f9f16cd54a10f11280b3e0d6251461e5f6e7940d-V",
-        direct_sha,
-        "976708bcec0889fc93b78dd62627531b417ff7a82461604703753cfd9c1d5b67",
-    )
-    codici_m = (
-        "Codici-M",
-        m_sha,
-        "c6c8bf51ed94a63606d18802aa6a9b0e4b906befedb3b575f225d63b0ef6b3f2",
-    )
-    forward = overlap_digest((identity, "2026-12-30", regi_v, codici_m))
-    reverse = overlap_digest((identity, "2026-12-30", codici_m, regi_v))
-    assert forward in OVERLAP_EXCEPTIONS
-    assert OVERLAP_EXCEPTIONS[forward].expires is None
-    assert reverse not in OVERLAP_EXCEPTIONS
-
-
 def test_history_review_content_pins_have_no_calendar_expiry():
     from italia_corpus import history_review as hr
 
