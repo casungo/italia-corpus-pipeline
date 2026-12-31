@@ -1038,6 +1038,28 @@ def test_abruzzo_skips_catalog_entry_with_inconsistent_year(caplog: pytest.LogCa
     assert "1978: L.R. 11 agosto 1977, n. 89 (passo=../abruzzo_lr/1978/lr78089.htm)" in caplog.text
 
 
+@pytest.mark.parametrize("year,raw_label,expected_date,extra_pages", [
+    (1987, "L.R. 26 novembre 987, n. 78", "1987-11-26", []),
+    (1982, "L.R. 23 luglio l982, n. 50", "1982-07-23", []),
+    (1978, "L.R. l agosto 1978, n. 41", "1978-08-01", []),
+    (1978, "L.R. 28 aprile L978, n. 22", "1978-04-28", []),
+    (1976, "L.R. 15 dicembre I 976, n. 65", "1976-12-15", []),
+    (1979, "L.R. dicembre 1979, n. 63", "1979-12-05", ["<p>L.R. 5 dicembre 1979, n. 63.</p>"]),
+])
+def test_abruzzo_normalizes_historical_ocr_dates(
+    year: int, raw_label: str, expected_date: str, extra_pages: list[str],
+) -> None:
+    number = raw_label.rsplit("n. ", 1)[1]
+    page = (
+        f'<p><b><a href="insieme.asp?numero={number}&anno={year}&passo=../abruzzo_lr/{year}/lr{year % 100:02d}{int(number):03d}.htm">'
+        f'{raw_label}</a></b><br>Titolo di prova</p>'
+    )
+    law, = _PortalClient([page, *extra_pages]).discover_catalog(
+        JURISDICTIONS["abruzzo"], since_year=year, until_year=year,
+    )
+    assert (law.doc_date, law.doc_number) == (expected_date, number)
+
+
 def test_puglia_inconsistent_year_keeps_other_laws(caplog: pytest.LogCaptureFixture) -> None:
     page = _WAVE_TWO["puglia"][1]
     mismatch = page.replace("17/02/2025", "01/01/2026").replace("<td>1</td>", "<td>33</td>")
@@ -1235,6 +1257,20 @@ def test_akm_discovery_rejects_truncated_year() -> None:
         client.discover_catalog(JURISDICTIONS["toscana"], since_year=2026, until_year=2026)
 
 
+def test_akm_discovery_allows_duplicate_urn_on_same_page(caplog: pytest.LogCaptureFixture) -> None:
+    row = (
+        '<tr><td>Leggi regionali</td><td>1984</td><td>10</td>'
+        '<td><a href="articolo?urndoc=urn:nir:regione.toscana:legge:1984-02-06;10">Legge 10</a></td>'
+        '<td>testo storico</td></tr>'
+    )
+    page = f"La ricerca ha prodotto 2 risultati<table>{row}{row}</table>"
+    rows = _PortalClient(["Home", page]).discover_catalog(
+        JURISDICTIONS["toscana"], since_year=1984, until_year=1984,
+    )
+    assert [r.urn for r in rows] == ["urn:nir:regione.toscana:legge:1984-02-06;10"]
+    assert "duplicate URNs: declared=2, rows=2, unique=1" in caplog.text
+
+
 def test_welex_pagination_and_native_multilingual_archive(tmp_path: Path) -> None:
     config = JURISDICTIONS["bolzano"]
     assert {"bolzano", "trentino-alto-adige"}.issubset(DEFAULT_JURISDICTIONS)
@@ -1374,9 +1410,13 @@ def test_veneto_normative_filters_pagination_and_original_text() -> None:
         (bur n. 10 del 18/01/2025)">Atto</a></dt><dd>Misure regionali</dd></dl>'''
 
     config = JURISDICTIONS["veneto"]
+    statute = '''<input name="navigazione1$ctl04" value="1" />
+        <span class="allPageNum">di 1</span><dl><dt>
+        <a href="?id=419869" title="legge regionale statutaria n. 1 del 12/05/2025
+        (bur n. 67 del 12/05/2025)">Statuto</a></dt><dd>Modifiche allo statuto</dd></dl>'''
     client = _PortalClient([
         results(1, 2, "DettaglioLegge", 1), results(2, 2, "DettaglioLegge", 2),
-        results(1, 1, "DettaglioRegolamento", 1), "Nessun atto trovato in base ai criteri",
+        results(1, 1, "DettaglioRegolamento", 1), statute,
         """<h2 class='cust-dettaglio-tipo-atto'>Legge regionale</h2>
         <p class='cust-dettaglio-articoli'><p>Art. 1<br>Rubrica</p><p>1. Testo.</p></p>
         <p class='cust-dettaglio-indice'><p>Art. 2 - Indice</p></p></form>""",
@@ -1385,7 +1425,11 @@ def test_veneto_normative_filters_pagination_and_original_text() -> None:
     assert [entry.urn for entry in entries] == [
         "urn:nir:regione.veneto:legge:2025-01-15;1", "urn:nir:regione.veneto:legge:2025-01-15;2",
         "urn:nir:regione.veneto:regolamento:2025-01-15;1",
+        "urn:nir:regione.veneto:statuto:2025-05-12;1",
     ]
+    assert entries[-1].source_page_url == (
+        "https://bur.regione.veneto.it/BurvServices/pubblica/DettaglioLeggeStatutaria.aspx?id=419869"
+    )
     assert [("tipo=11" in url, "index=2" in url) for url in client.urls[:2]] == [(True, False), (True, True)]
     assert "tipo=14" in client.urls[2] and "tipo=16" in client.urls[3]
     assert config.source_priority == "regional_original"

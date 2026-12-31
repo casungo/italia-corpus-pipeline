@@ -831,7 +831,6 @@ def parse_akm_search_results(
 ) -> tuple[list[CatalogEntry], str | None]:
     """Parse Toscana/Liguria ``hit-page`` search HTML and return entries + next page URL."""
     entries: list[CatalogEntry] = []
-    seen_urns: set[str] = set()
 
     class _HitTableParser(HTMLParser):
         def __init__(self) -> None:
@@ -909,9 +908,8 @@ def parse_akm_search_results(
         page_url = urljoin(base_url, href)
         query = parse_qs(urlparse(page_url).query)
         raw_urn = (query.get("urndoc") or [""])[0].strip()
-        if not raw_urn or raw_urn in seen_urns:
+        if not raw_urn:
             continue
-        seen_urns.add(raw_urn)
 
         urn_match = _URN_NIR_RE.search(raw_urn)
         nir_type = urn_match.group(2).lower() if urn_match else "legge"
@@ -1805,16 +1803,24 @@ def _molise_catalog(config: JurisdictionConfig, page: str, url: str, kind: str) 
         )
 
 
+_BURV_DETAIL_PAGES = {
+    "legge": "DettaglioLegge.aspx",
+    "regolamento": "DettaglioRegolamento.aspx",
+    "statuto": "DettaglioLeggeStatutaria.aspx",
+}
+
+
 def _burv_catalog(
     config: JurisdictionConfig, page: str, url: str, kind: str,
 ) -> Iterator[CatalogEntry]:
     for row in re.findall(r"<dt>(.*?)</dd>", page, re.S | re.I):
         link = re.search(
-            r'<a href="(Dettaglio(?:Legge(?:Statutaria)?|Regolamento)\.aspx\?id=\d+)"[^>]*\btitle="([^"]+)"',
+            r'<a href="((?:Dettaglio(?:Legge(?:Statutaria)?|Regolamento)\.aspx)?\?id=\d+)"[^>]*\btitle="([^"]+)"',
             row, re.I,
         )
         if not link:
             continue
+        href = f"{_BURV_DETAIL_PAGES[kind]}{link[1]}" if link[1].startswith("?") else link[1]
         citation = _html_label(link[2])
         number = _DEMETRA_NUM_RE.search(citation)
         bur = re.search(r"\(bur\s+n\.\s*([0-9A-Za-z/-]+)\s+del\s+([^)]*)\)", citation, re.I)
@@ -1823,7 +1829,7 @@ def _burv_catalog(
             raise ValueError(f"Veneto: riga di catalogo non riconosciuta ({link[1]})")
         date_text = citation[:bur.start()] if bur else citation
         yield _regional_entry(
-            config, kind, date_text, number[1], _html_label(title[1]), urljoin(url, link[1]),
+            config, kind, date_text, number[1], _html_label(title[1]), urljoin(url, href),
             bur_date=bur[2] if bur else None, bur_number=bur[1] if bur else None, status="storico",
         )
 
@@ -2611,12 +2617,27 @@ class RegioniClient:
                 query = parse_qs(urlparse(html.unescape(link)).query)
                 path = query["passo"][0]
                 normalized_label = re.sub(r"\bZ2\b", "22", label)
+                normalized_label = re.sub(r"\b[lI]\s+(?=[A-Za-z])", "1 ", normalized_label)
+                normalized_label = re.sub(r"\b[lLiI]\s?(\d{3})\b", r"1\1", normalized_label)
+                normalized_label = re.sub(
+                    r"([A-Za-zÀ-ÖØ-öø-ÿ]\s+)(\d{3})\b",
+                    lambda m: f"{m[1]}1{m[2]}" if f"1{m[2]}" == str(year) else m[0],
+                    normalized_label,
+                )
                 date = _normalize_iso_date(normalized_label)
+                if not re.fullmatch(rf"\.\./abruzzo_lr/{year}/lr\d+\.htm", path, re.I):
+                    continue
+                if date is None:
+                    detail_text = _html_label(_decode_text_bytes(self.get_bytes(urljoin(base, path))))
+                    if header_date := re.search(
+                        rf"L\.R\.\s+(\d{{1,2}}\s+[A-Za-zÀ-ÖØ-öø-ÿ]+\s+{year})\s*,?\s*n\.\s*{re.escape(query['numero'][0])}\b",
+                        detail_text, re.I,
+                    ):
+                        normalized_label = f"L.R. {header_date[1]}, n. {query['numero'][0]}"
+                        date = _normalize_iso_date(normalized_label)
                 if date and not date.startswith(str(year)):
                     logger.warning("Skipping inconsistent Abruzzo law for year %s: %s (passo=%s)",
                                    year, _html_label(label), path)
-                    continue
-                if not re.fullmatch(rf"\.\./abruzzo_lr/{year}/lr\d+\.htm", path, re.I):
                     continue
                 yield _law(config, normalized_label, query["numero"][0], title.split("&nbsp;")[0],
                            urljoin(base, path), status="abrogato" if "abrogata" in title.lower() else "vigente")
