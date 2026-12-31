@@ -1271,6 +1271,26 @@ def test_akm_discovery_allows_duplicate_urn_on_same_page(caplog: pytest.LogCaptu
     assert "duplicate URNs: declared=2, rows=2, unique=1" in caplog.text
 
 
+def test_welex_bolzano_partitions_by_year() -> None:
+    seen: list[tuple[str, str]] = []
+
+    class RecordingWelex(RegioniClient):
+        def get_bytes(self, url: str, **kwargs: Any) -> bytes:
+            query = parse_qs(urlparse(url).query)
+            seen.append((query["documentSubtype"][0], query["workDate"][0]))
+            return b'{"value": [], "count": 0}'
+
+    assert RecordingWelex(request_interval=0).discover_catalog(
+        JURISDICTIONS["bolzano"], since_year=2024, until_year=2025,
+    ) == []
+    assert seen == [
+        ("lp", "2025-01-01,2025-12-31"),
+        ("lp", "2024-01-01,2024-12-31"),
+        ("reg", "2025-01-01,2025-12-31"),
+        ("reg", "2024-01-01,2024-12-31"),
+    ]
+
+
 def test_welex_pagination_and_native_multilingual_archive(tmp_path: Path) -> None:
     config = JURISDICTIONS["bolzano"]
     assert {"bolzano", "trentino-alto-adige"}.issubset(DEFAULT_JURISDICTIONS)

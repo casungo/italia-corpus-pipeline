@@ -2263,21 +2263,33 @@ class RegioniClient:
             {"workAuthor": author},
         ]
         works = []
+        years: Sequence[int | None] = range(end, start - 1, -1) if is_province else (None,)
         for filters in searches:
-            params: dict[str, str | Sequence[str]] = {
-                **filters,
-                "workDate": f"{start:04d}-01-01,{end:04d}-12-31",
-                "orderBy": ("workFRBRdate,DESC", "workFRBRnumber,DESC"),
-            }
-            for row in self._welex_search(params, max_items):
-                types = filters.get("documentSubtype", "|".join(subtypes))
-                if not re.fullmatch(rf"/akn/{country}/act/(?:{types})/{author}/\d{{4}}-\d{{2}}-\d{{2}}/[\w.-]+",
-                                    row["workFRBRuri"]):
-                    raise ValueError(f"opera Welex fuori dal catalogo {config.slug}: {row['workFRBRuri']}")
-                entries = _welex_entries(row, config)
-                if any(not entry.doc_date or not start <= int(entry.doc_date[:4]) <= end for entry in entries):
-                    raise ValueError(f"opera Welex fuori intervallo: {row['workFRBRuri']}")
-                works.append(entries)
+            found = 0
+            # Partition provincial searches by year so Welex avoids 504 timeouts on multi-decade sorted offsets.
+            for year in years:
+                remaining = None if max_items is None else max_items - found
+                if remaining is not None and remaining <= 0:
+                    break
+                date_range = (
+                    f"{year:04d}-01-01,{year:04d}-12-31" if year is not None
+                    else f"{start:04d}-01-01,{end:04d}-12-31"
+                )
+                params: dict[str, str | Sequence[str]] = {
+                    **filters,
+                    "workDate": date_range,
+                    "orderBy": ("workFRBRdate,DESC", "workFRBRnumber,DESC"),
+                }
+                for row in self._welex_search(params, remaining):
+                    types = filters.get("documentSubtype", "|".join(subtypes))
+                    if not re.fullmatch(rf"/akn/{country}/act/(?:{types})/{author}/\d{{4}}-\d{{2}}-\d{{2}}/[\w.-]+",
+                                        row["workFRBRuri"]):
+                        raise ValueError(f"opera Welex fuori dal catalogo {config.slug}: {row['workFRBRuri']}")
+                    entries = _welex_entries(row, config)
+                    if any(not entry.doc_date or not start <= int(entry.doc_date[:4]) <= end for entry in entries):
+                        raise ValueError(f"opera Welex fuori intervallo: {row['workFRBRuri']}")
+                    works.append(entries)
+                    found += 1
         if not is_province and start <= 1972 <= end:
             # The special statute is a state decree, indexed separately from the regional author.
             rows = list(self._welex_search({"workUri": _WELEX_STATUTE, "workFRBRuri": _WELEX_STATUTE}, None))
