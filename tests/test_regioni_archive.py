@@ -1546,3 +1546,29 @@ def test_new_source_respects_robots_and_crawl_delay(monkeypatch: pytest.MonkeyPa
         (f"{base}/robots.txt", 100), (f"{base}/dataset/leggiregionali", 110),
         (f"{base}/dataset/leggiregionali/resource/123", 120),
     ]
+
+
+def test_new_source_retries_transient_504_with_backoff(monkeypatch: pytest.MonkeyPatch) -> None:
+    session = requests.Session()
+    client = RegioniClient(session=session, request_interval=0)
+    statuses = iter([200, 504, 200])
+    calls: list[float] = []
+    current = 100.0
+
+    def sleep(seconds: float) -> None:
+        nonlocal current
+        current += seconds
+
+    def get(url: str, *, timeout: Any, verify: bool, allow_redirects: bool) -> requests.Response:
+        assert verify is True and allow_redirects is False
+        calls.append(current)
+        response = requests.Response()
+        response.status_code = next(statuses)
+        response._content = b"User-agent: *\nAllow: /\n" if url.endswith("/robots.txt") else b'{"value":[]}'
+        return response
+
+    monkeypatch.setattr(time, "monotonic", lambda: current)
+    monkeypatch.setattr(time, "sleep", sleep)
+    monkeypatch.setattr(session, "get", get)
+    assert client.get_bytes("https://welex.provinz.bz.it/dbe/core/v2/search") == b'{"value":[]}'
+    assert calls == [100.0, 101.0, 106.0]

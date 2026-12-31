@@ -2195,7 +2195,16 @@ class RegioniClient:
             raise ValueError(f"{host}: percorso vietato da robots.txt ({urlparse(url).path})")
         # The CKAN portal declares its crawl delay in a second wildcard group.
         interval = max(10 if host == "dati.regione.marche.it" else 1, int(robot.crawl_delay(agent) or 1))
-        response = self._paced_source_get(host, url, timeout, interval)
+        for attempt in range(4):
+            response = self._paced_source_get(host, url, timeout, interval)
+            if response.status_code not in {502, 503, 504} or attempt == 3:
+                break
+            backoff = max(interval, 5.0 * (2 ** attempt))
+            logger.warning(
+                "%s: HTTP %d per %s, retry %d/3 tra %.0fs",
+                host, response.status_code, urlparse(url).path, attempt + 1, backoff,
+            )
+            time.sleep(backoff)
         response.raise_for_status()
         if response.status_code != 200:
             raise ValueError(f"{host}: HTTP {response.status_code} per {urlparse(url).path}")
