@@ -39,8 +39,9 @@ from .github_client import get_or_create_repo
 from .law_history import _SUPPLEMENTAL_COLLECTIONS, _act_key, snapshot_revisions
 from .normattiva import collection_download_params, fetch_predefined_collections, merge_collections_by_name
 from .snapshot import (
-    QualityGateError, build_artifacts, build_legacy_archive, safe_zip_members, validate_report,
-    validate_required_coverage, write_delta, write_indexes, sha256_file,
+    QualityGateError, audit_upstream_internal_link_drops, build_artifacts, build_legacy_archive,
+    safe_zip_members, validate_report, validate_required_coverage, write_delta, write_indexes,
+    sha256_file,
 )
 from .supplemental import OPENDATA_COLLECTION, fetch_missing_sources, fetch_opendata_missing
 
@@ -2201,6 +2202,24 @@ def publish_normattiva_snapshot(
             {**{c.metadata.urn or "": c.repo_path for c in canonical}, **carried_index},
         )
         requirements = Path(__file__).parents[2] / "coverage-requirements.json"
+        if previous is not None:
+            report.verified_internal_link_drops = audit_upstream_internal_link_drops(
+                source_dir, snapshot, report, previous
+            )
+            if report.verified_internal_link_drops:
+                total_drops = sum(report.verified_internal_link_drops.values())
+                top = sorted(
+                    report.verified_internal_link_drops.items(),
+                    key=lambda item: (-item[1], item[0]),
+                )[:5]
+                summary = ", ".join(f"{path} (-{drop})" for path, drop in top)
+                logger.info(
+                    "Verified %d upstream internal link drops across %d updated vigente "
+                    "documents (%s)",
+                    total_drops,
+                    len(report.verified_internal_link_drops),
+                    summary,
+                )
         # prima la coerenza del report: un render error reale non deve essere sepolto dal gate di copertura.
         validate_report(report, previous, Path(__file__).parents[2] / "quality-exceptions.json")
         known_gaps = [] if smoke_test else validate_required_coverage(report, requirements, snapshot)

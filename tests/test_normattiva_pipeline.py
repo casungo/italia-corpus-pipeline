@@ -3727,3 +3727,203 @@ def test_select_canonical_ranks_predefined_above_opendata_same_format_but_keeps_
     assert by_urn[urn_other].repo_path == "atti/001U0006.md"
     assert by_urn[urn_upgrade].collection == OPENDATA_COLLECTION
     assert by_urn[urn_upgrade].source_format == "V"
+
+
+def _write_doc(root: Path, rel_path: str, fonte_versione: str, body: str) -> str:
+    content = (
+        "---\n"
+        'tipo: "DECRETO LEGISLATIVO"\n'
+        f"fonte_versione: {fonte_versione}\n"
+        "---\n"
+        f"{body}\n"
+    )
+    target = root / rel_path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(content, encoding="utf-8")
+    return hashlib.sha256(content.encode("utf-8")).hexdigest()
+
+
+def test_audit_upstream_internal_link_drops_allows_abrogated_vigente_acts(tmp_path: Path) -> None:
+    from italia_corpus.snapshot import audit_upstream_internal_link_drops
+
+    source_dir = tmp_path / "previous"
+    snapshot = tmp_path / "snapshot"
+
+    old_h1 = _write_doc(
+        source_dir,
+        "atti/005G0244.md",
+        "vigente",
+        '<a id="art-1" data-akn-name="article"></a>\n'
+        "## Art. 1.\n\n"
+        "Si applicano [art. 1](001.md#art-1), [art. 2](002.md#art-2), "
+        "[art. 3](003.md#art-3) e [ext](https://www.normattiva.it/uri-res/N2Ls?urn:x).\n",
+    )
+    new_h1 = _write_doc(
+        snapshot,
+        "atti/005G0244.md",
+        "vigente",
+        '<a id="art-1" data-akn-name="article"></a>\n'
+        "## Art. 1.\n\n"
+        "((PROVVEDIMENTO ABROGATO DAL D.LGS. 15 DICEMBRE 2026, N. 231))\n",
+    )
+    # Second act loses 2 internal links from an amended paragraph while adding 1 new external link:
+    # only min(2, (2+0)-(0+1)) = 1 is credited as pure link reduction.
+    old_h2 = _write_doc(
+        source_dir,
+        "atti/17G00103.md",
+        "vigente",
+        '<a id="art-1" data-akn-name="article"></a>\n'
+        "## Art. 1.\n\n"
+        "Testo vigente con [rif 1](010.md) e [rif 2](011.md).\n",
+    )
+    new_h2 = _write_doc(
+        snapshot,
+        "atti/17G00103.md",
+        "vigente",
+        '<a id="art-1" data-akn-name="article"></a>\n'
+        "## Art. 1.\n\n"
+        "((ARTICOLO ABROGATO DAL [D.LGS. 231/2026](https://www.normattiva.it/uri-res/N2Ls?urn:y)))\n",
+    )
+
+    previous = {
+        "counts": {
+            "acts": 2,
+            "articles": 2,
+            "internal_links": 100,
+            "external_links": 10,
+            "unresolved_links": 0,
+        },
+        "files": {"atti/005G0244.md": old_h1, "atti/17G00103.md": old_h2},
+    }
+    report = ConversionReport(
+        xml_received=2,
+        converted=2,
+        urns=2,
+        editorial_codes=2,
+        articles=2,
+        internal_links=96,
+        external_links=10,
+        unresolved_links=0,
+    )
+    report.hashes = {"atti/005G0244.md": new_h1, "atti/17G00103.md": new_h2}
+    report.document_links = {
+        "atti/005G0244.md": (0, 0, 0),
+        "atti/17G00103.md": (0, 1, 0),
+    }
+
+    drops = audit_upstream_internal_link_drops(source_dir, snapshot, report, previous)
+    assert drops == {"atti/005G0244.md": 3, "atti/17G00103.md": 1}
+
+    report.verified_internal_link_drops = drops
+    validate_report(report, previous)
+
+    # Even 1 extra unexplained internal link drop beyond the verified 4 still fails closed.
+    report.internal_links = 95
+    with pytest.raises(QualityGateError, match="internal_links regressed from 100 to 95"):
+        validate_report(report, previous)
+
+    # Verified drops also credit gross internal growth when genuine external links grow (2026-12-24 pattern).
+    report_ext = ConversionReport(
+        xml_received=2,
+        converted=2,
+        urns=2,
+        editorial_codes=2,
+        articles=2,
+        internal_links=101,
+        external_links=15,
+        unresolved_links=0,
+    )
+    report_ext.hashes = report.hashes
+    report_ext.verified_internal_link_drops = {"atti/18G00076.md": 15, "atti/23G00159.md": 11}
+    validate_report(report_ext, previous)
+
+
+def test_audit_upstream_internal_link_drops_rejects_regressions(tmp_path: Path) -> None:
+    from italia_corpus.snapshot import (
+        MAX_VERIFIED_INTERNAL_LINK_DROP_DOCS,
+        audit_upstream_internal_link_drops,
+    )
+
+    source_dir = tmp_path / "previous"
+    snapshot = tmp_path / "snapshot"
+
+    # 1. Internal-to-external downgrade (total links unchanged -> 0 verified drop).
+    old_h_ext = _write_doc(source_dir, "atti/EXT.md", "vigente", "Vedi [art. 1](001.md) ora.")
+    new_h_ext = _write_doc(
+        snapshot, "atti/EXT.md", "vigente",
+        "Vedi [art. 1](https://www.normattiva.it/uri-res/N2Ls?urn:a) modificato.",
+    )
+    # 2. Link stripped from unchanged prose (same plain text).
+    old_h_strip = _write_doc(
+        source_dir, "atti/STRIP.md", "vigente",
+        "Riga invariata con [art. 1](001.md).\nRiga rimossa con [art. 2](002.md).",
+    )
+    new_h_strip = _write_doc(
+        snapshot, "atti/STRIP.md", "vigente",
+        "Riga invariata con art. 1.\nRiga nuova senza link.",
+    )
+    # 3. Format downgrade (originale -> vigente).
+    old_h_fmt = _write_doc(source_dir, "atti/FMT.md", "originale", "Vecchio [art. 1](001.md).")
+    new_h_fmt = _write_doc(snapshot, "atti/FMT.md", "vigente", "((ABROGATO))")
+    # 4. Unresolved link present.
+    old_h_unres = _write_doc(source_dir, "atti/UNRES.md", "vigente", "Vecchio [art. 1](001.md).")
+    new_h_unres = _write_doc(snapshot, "atti/UNRES.md", "vigente", "((ABROGATO))")
+
+    previous = {
+        "counts": {"acts": 4, "articles": 4, "internal_links": 100, "external_links": 0},
+        "files": {
+            "atti/EXT.md": old_h_ext,
+            "atti/STRIP.md": old_h_strip,
+            "atti/FMT.md": old_h_fmt,
+            "atti/UNRES.md": old_h_unres,
+        },
+    }
+    report = ConversionReport(
+        xml_received=4, converted=4, urns=4, editorial_codes=4, articles=4,
+        internal_links=95, external_links=1, unresolved_links=0,
+    )
+    report.hashes = {
+        "atti/EXT.md": new_h_ext,
+        "atti/STRIP.md": new_h_strip,
+        "atti/FMT.md": new_h_fmt,
+        "atti/UNRES.md": new_h_unres,
+    }
+    report.document_links = {
+        "atti/EXT.md": (0, 1, 0),
+        "atti/STRIP.md": (0, 0, 0),
+        "atti/FMT.md": (0, 0, 0),
+        "atti/UNRES.md": (0, 0, 1),
+    }
+    assert audit_upstream_internal_link_drops(source_dir, snapshot, report, previous) == {}
+
+    # Unresolved link growth fails closed directly in validate_report.
+    report_unres = ConversionReport(
+        xml_received=4, converted=4, urns=4, editorial_codes=4, articles=4,
+        internal_links=100, external_links=0, unresolved_links=1,
+    )
+    report_unres.hashes = report.hashes
+    with pytest.raises(QualityGateError, match="unresolved_links increased from 0 to 1"):
+        validate_report(report_unres, previous)
+
+    # Blast-radius ratio cap (> 1% of prior_internal) fails closed even if drops were verified.
+    large_previous = {
+        "counts": {"acts": 1000, "articles": 5000, "internal_links": 100_000, "external_links": 0},
+    }
+    report_ratio = ConversionReport(
+        xml_received=1000, converted=1000, urns=1000, editorial_codes=1000, articles=5000,
+        internal_links=98_500, external_links=0,
+    )
+    report_ratio.verified_internal_link_drops = {"atti/BIG.md": 1500}
+    with pytest.raises(QualityGateError, match="internal_links regressed from 100000 to 98500"):
+        validate_report(report_ratio, large_previous)
+
+    # Blast-radius document count cap (> MAX_VERIFIED_INTERNAL_LINK_DROP_DOCS) fails closed.
+    report_docs = ConversionReport(
+        xml_received=1000, converted=1000, urns=1000, editorial_codes=1000, articles=5000,
+        internal_links=99_700, external_links=0,
+    )
+    report_docs.verified_internal_link_drops = {
+        f"atti/DOC{i}.md": 1 for i in range(MAX_VERIFIED_INTERNAL_LINK_DROP_DOCS + 1)
+    }
+    with pytest.raises(QualityGateError, match="internal_links regressed from 100000 to 99700"):
+        validate_report(report_docs, large_previous)

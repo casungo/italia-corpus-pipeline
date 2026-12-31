@@ -162,6 +162,7 @@ class ConversionReport:
     document_articles: dict[str, int] = field(default_factory=dict)
     document_urns: dict[str, str] = field(default_factory=dict)
     document_links: dict[str, tuple[int, int, int]] = field(default_factory=dict)
+    verified_internal_link_drops: dict[str, int] = field(default_factory=dict)
     document_anchors: dict[str, list[str]] = field(default_factory=dict)
     article_intervals: dict[str, list[dict[str, str | None]]] = field(default_factory=dict)
     collections: dict[str, dict[str, int]] = field(default_factory=dict)

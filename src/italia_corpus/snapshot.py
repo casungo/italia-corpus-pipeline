@@ -24,8 +24,13 @@ from zipfile import ZipFile, ZipInfo
 from .source_conditions import SOURCE_CONDITIONS_BYTES
 from .config import WORKER_PROCESSES, logger
 from .converter import Candidate, ConversionReport, SnapshotDeadlineReached, worker_mp_context
+from .frontmatter import MissingFrontmatterError, ParseError, parse_frontmatter
 
 SCHEMA_VERSION = 4
+_MD_LINK_RE = re.compile(r"\[([^\[\]]*)\]\(([^)\s]+)\)")
+MAX_VERIFIED_INTERNAL_LINK_DROP_RATIO = 0.01
+MAX_VERIFIED_INTERNAL_LINK_DROP_DOCS = 250
+MIN_VERIFIED_INTERNAL_LINK_DROP_FLOOR = 500
 
 
 class QualityGateError(RuntimeError):
@@ -146,6 +151,119 @@ def _allowed_error_indexes(rows: list[dict], errors: list) -> set[int]:
     return allowed
 
 
+def _split_markdown_body(markdown: str) -> str | None:
+    if not markdown.startswith("---"):
+        return None
+    end = markdown.find("\n---", 3)
+    if end == -1:
+        return None
+    nl = markdown.find("\n", end + 4)
+    return markdown[nl + 1:] if nl != -1 else ""
+
+
+def _analyze_markdown_links(body: str) -> tuple[int, int, str, dict[str, list[int]]]:
+    internal = 0
+    external = 0
+    plain_parts: list[str] = []
+    lines_by_plain: dict[str, list[int]] = {}
+    for line in body.splitlines():
+        stripped = line.strip()
+        if not stripped or (stripped.startswith("<a ") and stripped.endswith("</a>")):
+            continue
+        line_internal = 0
+        for match in _MD_LINK_RE.finditer(stripped):
+            if match.group(2).startswith(("http://", "https://")):
+                external += 1
+            else:
+                internal += 1
+                line_internal += 1
+        plain = " ".join(_MD_LINK_RE.sub(r"\1", stripped).split())
+        if plain:
+            plain_parts.append(plain)
+            lines_by_plain.setdefault(plain, []).append(line_internal)
+    for counts in lines_by_plain.values():
+        counts.sort()
+    return internal, external, "\n".join(plain_parts), lines_by_plain
+
+
+def audit_upstream_internal_link_drops(
+    source_dir: Path,
+    snapshot: Path,
+    report: ConversionReport,
+    previous: dict,
+) -> dict[str, int]:
+    """Verify per-document internal link drops caused strictly by upstream vigente text changes.
+
+    A document's internal link drop is verified only when:
+    - Its content hash changed relative to the previous snapshot.
+    - Both published and new versions are ``fonte_versione: vigente`` (no format downgrade).
+    - The new render has zero unresolved links and matches its parsed Markdown link counts.
+    - Net total links also decreased (internal-to-external downgrades yield zero credit).
+    - Plain text genuinely changed and no surviving unchanged line lost internal links.
+    """
+    previous_files = previous.get("files")
+    if not isinstance(previous_files, dict):
+        return {}
+    verified: dict[str, int] = {}
+    for path, new_hash in report.hashes.items():
+        old_hash = previous_files.get(path)
+        if old_hash is None or old_hash == new_hash:
+            continue
+        link_stats = report.document_links.get(path)
+        if link_stats is None:
+            continue
+        new_internal, new_external, new_unresolved = link_stats
+        if new_unresolved > 0:
+            continue
+        old_file = source_dir / path
+        new_file = snapshot / path
+        if not old_file.is_file() or not new_file.is_file():
+            continue
+        old_md = old_file.read_text(encoding="utf-8")
+        new_md = new_file.read_text(encoding="utf-8")
+        try:
+            old_fm = parse_frontmatter(old_md, old_file)
+            new_fm = parse_frontmatter(new_md, new_file)
+        except (MissingFrontmatterError, ParseError):
+            continue
+        if (
+            old_fm.get("fonte_versione") != "vigente"
+            or new_fm.get("fonte_versione") != "vigente"
+        ):
+            continue
+        old_body = _split_markdown_body(old_md)
+        new_body = _split_markdown_body(new_md)
+        if old_body is None or new_body is None:
+            continue
+        old_internal, old_external, old_plain, old_lines = _analyze_markdown_links(old_body)
+        parsed_new_internal, parsed_new_external, new_plain, new_lines = _analyze_markdown_links(
+            new_body
+        )
+        if parsed_new_internal != new_internal or parsed_new_external != new_external:
+            continue
+        internal_drop = old_internal - new_internal
+        total_drop = (old_internal + old_external) - (new_internal + new_external)
+        verified_drop = min(internal_drop, total_drop)
+        if verified_drop <= 0 or old_plain == new_plain:
+            continue
+        stripped = False
+        for plain_line, old_counts in old_lines.items():
+            new_counts = new_lines.get(plain_line)
+            if not new_counts:
+                continue
+            shared = min(len(old_counts), len(new_counts))
+            if any(
+                new_count < old_count
+                for old_count, new_count in zip(old_counts[:shared], new_counts[-shared:])
+            ):
+                stripped = True
+                break
+        if stripped:
+            continue
+        verified[path] = verified_drop
+    return verified
+
+
 def validate_report(report: ConversionReport, previous: dict | None = None,
                     exceptions_path: Path | None = None) -> None:
     allowed = _allowed_regressions(exceptions_path)
@@ -169,22 +287,58 @@ def validate_report(report: ConversionReport, previous: dict | None = None,
         failures.append("empty corpus")
     if previous:
         old = previous.get("counts", {})
+        prior_internal = int(old.get("internal_links", 0))
+        prior_external = int(old.get("external_links", 0))
+        prior_unresolved = int(old.get("unresolved_links", 0))
+        if (
+            report.unresolved_links > prior_unresolved
+            and not _is_allowed(allowed, "unresolved_links", "*", report.unresolved_links)
+        ):
+            failures.append(
+                f"unresolved_links increased from {prior_unresolved} to {report.unresolved_links}"
+            )
+        verified_drops = report.verified_internal_link_drops
+        valid_verified_drops = (
+            bool(verified_drops)
+            and all(type(value) is int and value > 0 for value in verified_drops.values())
+        )
+        verified_drop_total = sum(verified_drops.values()) if valid_verified_drops else 0
+        max_auto_drop = max(
+            MIN_VERIFIED_INTERNAL_LINK_DROP_FLOOR,
+            int(prior_internal * MAX_VERIFIED_INTERNAL_LINK_DROP_RATIO),
+        )
+        effective_verified_drop = (
+            verified_drop_total
+            if (
+                verified_drop_total > 0
+                and report.unresolved_links <= prior_unresolved
+                and len(verified_drops) <= MAX_VERIFIED_INTERNAL_LINK_DROP_DOCS
+                and verified_drop_total <= max_auto_drop
+            )
+            else 0
+        )
         checks = {
             "acts": (report.converted, int(old.get("acts", 0))),
             "articles": (report.articles, int(old.get("articles", 0))),
-            "internal_links": (report.internal_links, int(old.get("internal_links", 0))),
         }
         for metric, (new, prior) in checks.items():
             if new < prior and not _is_allowed(
                 allowed, metric, "*", new
             ):
                 failures.append(f"{metric} regressed from {prior} to {new}")
-        prior_external = int(old.get("external_links", 0))
+        if (
+            report.internal_links < prior_internal - effective_verified_drop
+            and not _is_allowed(allowed, "internal_links", "*", report.internal_links)
+        ):
+            failures.append(
+                f"internal_links regressed from {prior_internal} to {report.internal_links}"
+            )
         external_growth = report.external_links - prior_external
-        internal_growth = report.internal_links - int(old.get("internal_links", 0))
+        internal_growth = report.internal_links - prior_internal
+        adjusted_internal_growth = internal_growth + effective_verified_drop
         if (
             external_growth > 0
-            and internal_growth < external_growth
+            and adjusted_internal_growth < external_growth
             and not _is_allowed(allowed, "external_links", "*", report.external_links)
         ):
             failures.append(
