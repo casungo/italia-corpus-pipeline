@@ -1793,7 +1793,10 @@ def _molise_catalog(config: JurisdictionConfig, page: str, url: str, kind: str) 
         if not number or len(cells) < 3:
             raise ValueError(f"Molise: riga di catalogo non riconosciuta ({link[1]})")
         # Prefer the visible official citation: the Drupal date field displays two-digit years.
-        date = _normalize_iso_date(cells[0])
+        citation = re.sub(r"([A-Za-zÀ-ÖØ-öø-ÿ])(\d)", r"\1 \2", cells[0])
+        date = _normalize_iso_date(citation)
+        if not date and (iso_attr := re.search(r'content="(\d{4}-\d{2}-\d{2})', row)):
+            date = iso_attr[1]
         bur = cells[3] if kind == "legge" and len(cells) > 3 else ""
         bur_number = _DEMETRA_NUM_RE.search(bur)
         yield _regional_entry(
@@ -1814,13 +1817,14 @@ def _burv_catalog(
             continue
         citation = _html_label(link[2])
         number = _DEMETRA_NUM_RE.search(citation)
-        bur = re.search(r"\(bur\s+n\.\s*(\d+)\s+del\s+([^)]*)\)", citation, re.I)
+        bur = re.search(r"\(bur\s+n\.\s*([0-9A-Za-z/-]+)\s+del\s+([^)]*)\)", citation, re.I)
         title = re.split(r"<dd\b[^>]*>", row, maxsplit=1, flags=re.I)
-        if not number or len(title) != 2 or not bur:
+        if not number or len(title) != 2:
             raise ValueError(f"Veneto: riga di catalogo non riconosciuta ({link[1]})")
+        date_text = citation[:bur.start()] if bur else citation
         yield _regional_entry(
-            config, kind, citation[:bur.start()], number[1], _html_label(title[1]), urljoin(url, link[1]),
-            bur_date=bur[2], bur_number=bur[1], status="storico",
+            config, kind, date_text, number[1], _html_label(title[1]), urljoin(url, link[1]),
+            bur_date=bur[2] if bur else None, bur_number=bur[1] if bur else None, status="storico",
         )
 
 
@@ -2206,28 +2210,33 @@ class RegioniClient:
         resp.raise_for_status()
         return resp.content
 
-    def _welex_search(self, params: Mapping[str, str], max_works: int | None) -> Iterator[Mapping[str, Any]]:
+    def _welex_search(
+        self, params: Mapping[str, str | Sequence[str]], max_works: int | None,
+    ) -> Iterator[Mapping[str, Any]]:
         seen: set[str] = set()
+        offset = 0
         total: int | None = None
         while max_works is None or len(seen) < max_works:
-            limit = 10 if max_works is None else min(10, max_works - len(seen))
-            query = urlencode({**params, "limit": limit, "offset": len(seen)})
+            limit = 50 if max_works is None else min(50, max_works - len(seen))
+            query = urlencode({**params, "limit": limit, "offset": offset}, doseq=True)
             result = json.loads(self.get_bytes(f"{_WELEX_API}search?{query}"))
             rows, count = result["value"], result["count"]
             if (
-                not isinstance(rows, list) or not isinstance(count, int) or count < len(seen) + len(rows)
+                not isinstance(rows, list) or not isinstance(count, int) or count < offset + len(rows)
                 or len(rows) > limit or (total is not None and count != total)
-                or (not rows and len(seen) != count)
+                or (not rows and offset < count)
             ):
-                raise ValueError(f"paginazione Welex incoerente (offset {len(seen)}, count {count})")
+                raise ValueError(f"paginazione Welex incoerente (offset {offset}, count {count})")
             total = count
+            offset += len(rows)
             for row in rows:
                 work = row["workFRBRuri"]
                 if work in seen:
-                    raise ValueError(f"paginazione Welex: opera ripetuta ({work})")
+                    logger.warning("Welex search repeated work URI across pages: %s", work)
+                    continue
                 seen.add(work)
                 yield row
-            if len(seen) == total:
+            if offset >= total:
                 return
 
     def _discover_welex(
@@ -2249,10 +2258,10 @@ class RegioniClient:
         ]
         works = []
         for filters in searches:
-            params = {
+            params: dict[str, str | Sequence[str]] = {
                 **filters,
                 "workDate": f"{start:04d}-01-01,{end:04d}-12-31",
-                "orderBy": "workFRBRdate,DESC",
+                "orderBy": ("workFRBRdate,DESC", "workFRBRnumber,DESC"),
             }
             for row in self._welex_search(params, max_items):
                 types = filters.get("documentSubtype", "|".join(subtypes))
@@ -2601,14 +2610,15 @@ class RegioniClient:
             ):
                 query = parse_qs(urlparse(html.unescape(link)).query)
                 path = query["passo"][0]
-                date = _normalize_iso_date(label)
+                normalized_label = re.sub(r"\bZ2\b", "22", label)
+                date = _normalize_iso_date(normalized_label)
                 if date and not date.startswith(str(year)):
                     logger.warning("Skipping inconsistent Abruzzo law for year %s: %s (passo=%s)",
                                    year, _html_label(label), path)
                     continue
                 if not re.fullmatch(rf"\.\./abruzzo_lr/{year}/lr\d+\.htm", path, re.I):
                     continue
-                yield _law(config, label, query["numero"][0], title.split("&nbsp;")[0],
+                yield _law(config, normalized_label, query["numero"][0], title.split("&nbsp;")[0],
                            urljoin(base, path), status="abrogato" if "abrogata" in title.lower() else "vigente")
 
         elif config.adapter == "atticonsiglio_html":
@@ -2842,7 +2852,7 @@ class RegioniClient:
                 page = _decode_text_bytes(self.get_bytes(next_url))
             unique_count = len(entries) - before
             if total and int(total[1]) != unique_count:
-                if not next_url and int(total[1]) == raw_count:
+                if int(total[1]) == raw_count:
                     logger.warning(
                         "%s catalog for %d contains duplicate URNs: declared=%s, rows=%d, unique=%d",
                         config.name, year, total[1], raw_count, unique_count,
