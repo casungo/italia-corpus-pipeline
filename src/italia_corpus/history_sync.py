@@ -52,7 +52,7 @@ from .history_review import (
     overlap_digest,
     wording_sha256,
 )
-from .law_history import ROME, _body, same_wording
+from .law_history import ROME, _body, _plain, same_wording
 from .normattiva import collection_download_params, fetch_predefined_collections
 from .normattiva_pipeline import _collection_fingerprint, _download
 from .snapshot import QualityGateError, sha256_file
@@ -551,6 +551,7 @@ def _resolve_overlap(
     decisions: list[dict] = []
     bodies: dict[int, str] = {}
     renditions: dict[int, str] = {}
+    plains: dict[int, str] = {}
     sources: dict[int, OverlapSource] = {}
     for (a, a_formats, left), (b, b_formats, right) in combinations(candidates, 2):
         x, y = left[3], right[3]
@@ -617,6 +618,18 @@ def _resolve_overlap(
                 if rowid not in renditions:
                     renditions[rowid] = _rendition(bodies[rowid])
             if renditions[x] == renditions[y]:
+                reason = "resa"
+        if (
+            a != b and reason is None and not cached and left[2] == right[2]
+            and (a_archive.endswith("-V") or b_archive.endswith("-V"))
+            and a_archive[-2:] in {"-M", "-V"} and b_archive[-2:] in {"-M", "-V"}
+        ):
+            for rowid in (x, y):
+                if rowid not in plains:
+                    plains[rowid] = _plain(bodies[rowid])
+            if plains[x] == plains[y]:
+                if a_archive[-2:] != b_archive[-2:]:
+                    selection = x if a_archive.endswith("-V") else y
                 reason = "resa"
         if a != b and reason is None and left[2] == right[2]:
             reviewed_rendition = REVIEWED_RENDITIONS.get(f"{left[1]}/{resolved_day}/{left[2]}")

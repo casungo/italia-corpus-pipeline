@@ -303,3 +303,50 @@ def test_same_wording_bridges_rendered_akn_num_prefix_and_rejects_mismatch() -> 
         rendered.replace("riconosce", "garantisce"),
     )
 
+
+def test_same_wording_normalizes_truncated_repeated_article_heading_and_rejects_mismatch() -> None:
+    from italia_corpus.law_history import same_wording
+
+    def doc(body: str) -> str:
+        return f"---\ntitolo: Test\n---\n\n{body}\n"
+
+    truncated = (
+        '<a id="art-1159-bis" data-akn-name="article"></a>\n'
+        "## Art. 1159 bis\n\n"
+        "Art. 1159. \n \n"
+        "Usucapione speciale per la piccola proprieta' rurale.\n"
+    )
+    restored = (
+        '<a id="art-1159-bis" data-akn-name="article"></a>\n'
+        "## Art. 1159 bis\n\n"
+        "Art. 1159-bis. \n \n"
+        "Usucapione speciale per la piccola proprieta' rurale.\n"
+    )
+    assert same_wording(doc(truncated), doc(restored))
+    # Sub-ordinals (e.g. bis.1) also normalize when the repeated line omits the suffix.
+    assert same_wording(
+        doc("## Art. 12 bis.1\n\nArt. 12.\n\nTesto.\n"),
+        doc("## Art. 12 bis.1\n\nArt. 12-bis.1.\n\nTesto.\n"),
+    )
+    # Wrong article number, wrong ordinal, non-standalone line, or body prose still fails closed.
+    assert not same_wording(
+        doc("## Art. 1159 bis\n\nArt. 1160.\n\nTesto.\n"),
+        doc("## Art. 1159 bis\n\nArt. 1159-bis.\n\nTesto.\n"),
+    )
+    assert not same_wording(
+        doc("## Art. 1159 bis\n\nArt. 1159-ter.\n\nTesto.\n"),
+        doc("## Art. 1159 bis\n\nArt. 1159-bis.\n\nTesto.\n"),
+    )
+    assert not same_wording(
+        doc("## Art. 1159 bis\n\nArt. 1159. Testo inline.\n"),
+        doc("## Art. 1159 bis\n\nArt. 1159-bis. Testo inline.\n"),
+    )
+    assert not same_wording(
+        doc("## Art. 1159 bis\n\nArt. 1159-bis.\n\nVedi Art. 1159.\n"),
+        doc("## Art. 1159 bis\n\nArt. 1159-bis.\n\nVedi Art. 1159-bis.\n"),
+    )
+    assert not same_wording(
+        doc(truncated),
+        doc(restored.replace("rurale", "urbana")),
+    )
+

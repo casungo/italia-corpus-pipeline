@@ -2664,3 +2664,97 @@ def test_rebuilds_v3_plan_even_before_its_review_expires(tmp_path):
         assert refreshed["review_expires"] == report["review_expires"] is None
         updated = json.loads(db.execute("SELECT plan FROM plans WHERE name='Codici'").fetchone()[0])
         assert updated["version"] == sync.PLAN_VERSION > 3
+
+
+def test_confirm_latest_and_overlap_reconcile_truncated_repeated_heading_and_prefer_v(tmp_path):
+    """M with truncated repeated 'Art. N.' reconciles with direct/V 'Art. N-bis.' across collections."""
+    archives(tmp_path)
+    files = inputs(tmp_path)
+    attachment_truncated = (
+        '</body><attachments><attachment><doc name="Codice Civile-art. 1159 bis">'
+        "<mainBody><paragraph><content><p> Art. 1159. \n \n Usucapione speciale.</p>"
+        "</content></paragraph></mainBody></doc></attachment></attachments>"
+    ).encode()
+    attachment_restored = attachment_truncated.replace(b"Art. 1159.", b"Art. 1159-bis.")
+
+    # Codici-M has the 2020-02-01 update with the truncated repeated heading; Codici-V is stale.
+    with ZipFile(files["Codici"]["M"]) as archive:
+        m_latest_name = next(n for n in archive.namelist() if "090A0002_VIGENZA_2020-02" in n)
+        m_latest_xml = archive.read(m_latest_name).replace(b"</body>", attachment_truncated)
+    v_refreshed_xml = m_latest_xml.replace(attachment_truncated, attachment_restored)
+
+    rewrite(
+        files["Codici"]["M"],
+        lambda n, xml: m_latest_xml if n == m_latest_name else xml,
+    )
+    rewrite(
+        files["Codici"]["V"],
+        lambda n, xml: xml.replace(b"Ultimo testo", b"Testo precedente") if "090A0002" in n else xml,
+    )
+
+    # Second collection ("Regi decreti") shares M but has refreshed V matching the direct export.
+    rd_key = sync._key("Regi decreti")
+    rd_files = {}
+    for kind in "MOV":
+        dst = tmp_path / f"sources/{rd_key}-{kind}.zip"
+        dst.write_bytes(files["Codici"][kind].read_bytes())
+        rd_files[kind] = dst
+    rewrite(
+        rd_files["V"],
+        lambda n, xml: v_refreshed_xml if "090A0002" in n else xml,
+    )
+    files["Regi decreti"] = rd_files
+
+    # Direct export matches the refreshed V rendition (with Art. 1159-bis.) for both collections.
+    for direct_dir in (tmp_path / "sources", tmp_path / "sources" / rd_key):
+        direct_dir.mkdir(parents=True, exist_ok=True)
+        for day in ("2020-02-01", str(CUTOFF)):
+            (direct_dir / f"090A0002-{day}.xml").write_bytes(v_refreshed_xml)
+
+    result = sync.sync_history(tmp_path, CUTOFF, archives=files)
+    cod_res = result["collections"]["Codici"]["acts"]["090A0002"]["resolution"]
+    rd_res = result["collections"]["Regi decreti"]["acts"]["090A0002"]["resolution"]
+    assert cod_res["selected"] == "M"
+    assert cod_res["difference"] == "wording rendition"
+    assert rd_res["selected"] == "V"
+    assert result["overlap_reconciliations"]["090A0002"]["2020-02-01"] == [
+        {"collections": ["Codici", "Regi decreti"], "class": "resa", "selected": "Regi decreti"}
+    ]
+    committed = git(tmp_path, "show", "HEAD:atti/090A0002.md")
+    assert "Art. 1159-bis." in committed
+    assert "Art. 1159." not in committed
+
+
+def test_overlap_mv_substantive_difference_still_fails_closed(tmp_path):
+    """An (M, V) overlap with a substantive wording difference must still fail closed."""
+    archives(tmp_path)
+    files = inputs(tmp_path)
+    with ZipFile(files["Codici"]["M"]) as archive:
+        m_latest_name = next(n for n in archive.namelist() if "090A0002_VIGENZA_2020-02" in n)
+        m_latest_xml = archive.read(m_latest_name).replace(b"Ultimo testo", b"Testo febbraio")
+    v_divergent_xml = m_latest_xml.replace(b"Testo febbraio", b"Testo sostanzialmente diverso")
+
+    # Make 2020-02-01 distinct from 2020-01-01 so both collections emit an event on 2020-02-01.
+    rewrite(files["Codici"]["M"], lambda n, xml: m_latest_xml if n == m_latest_name else xml)
+    rewrite(files["Codici"]["V"], lambda n, xml: m_latest_xml if "090A0002" in n else xml)
+
+    rd_key = sync._key("Regi decreti")
+    rd_files = {}
+    for kind in "MOV":
+        dst = tmp_path / f"sources/{rd_key}-{kind}.zip"
+        dst.write_bytes(files["Codici"][kind].read_bytes())
+        rd_files[kind] = dst
+    rewrite(
+        rd_files["V"],
+        lambda n, xml: v_divergent_xml if "090A0002" in n else xml,
+    )
+    files["Regi decreti"] = rd_files
+
+    # Regi decreti's direct export confirms its divergent V; Codici already matches its own V (=M).
+    rd_direct_dir = tmp_path / "sources" / rd_key
+    rd_direct_dir.mkdir(parents=True, exist_ok=True)
+    for day in ("2020-02-01", str(CUTOFF)):
+        (rd_direct_dir / f"090A0002-{day}.xml").write_bytes(v_divergent_xml)
+
+    with pytest.raises(QualityGateError, match="Conflicting collections"):
+        sync.sync_history(tmp_path, CUTOFF, archives=files)
