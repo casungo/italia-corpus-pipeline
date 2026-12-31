@@ -5,15 +5,20 @@ from __future__ import annotations
 import argparse
 import json
 import sqlite3
+import time
 import xml.etree.ElementTree as ET
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, urlparse
 
 import pytest
+import requests
 
 from italia_corpus.akn import AKN_NS
 from italia_corpus.regioni_archive import (
     ALL_JURISDICTIONS,
+    DEFAULT_JURISDICTIONS,
     JURISDICTIONS,
     SOURCE_PRIORITY_ORDER,
     CatalogEntry,
@@ -31,6 +36,7 @@ from italia_corpus.regioni_archive import (
     parse_akm_search_results,
     parse_arianna_csv,
     parse_arianna_html,
+    parse_ars_act,
     parse_demetra_html,
     parse_demetra_search_results,
     parse_mfr_leggi_xml,
@@ -494,8 +500,8 @@ class _FakeRegioniClient(RegioniClient):
 
 
 def test_archive_resume_verify_and_iter_records(tmp_path: Path) -> None:
-    expected = len(ALL_JURISDICTIONS)
     client = _FakeRegioniClient()
+    expected = sum(bool(client.discover_catalog(config, max_items=1)) for config in JURISDICTIONS.values())
     summary1 = archive(tmp_path, jurisdictions=ALL_JURISDICTIONS, max_items=1, client=client)
 
     assert summary1["errors"] == []
@@ -960,13 +966,29 @@ def test_umbria_historical_print_view() -> None:
     assert client.fetch_and_parse(law, config).articles == [("1", "1. Testo regionale.")]
 
 
-def test_basilicata_rejects_moved_row() -> None:
+def test_basilicata_rejects_wrong_detail_header() -> None:
     pages = _WAVE_TWO["basilicata"]
     client = _PortalClient([*pages[:-1], pages[-1].replace("n. 1", "n. 2")])
     config = JURISDICTIONS["basilicata"]
     law, = client.discover_catalog(config, since_year=2025, until_year=2025)
     with pytest.raises(ValueError, match="unexpected Basilicata selection"):
         client.fetch_and_parse(law, config)
+
+
+def test_basilicata_selects_matching_row_from_current_grid() -> None:
+    pages = _WAVE_TWO["basilicata"]
+    moved = pages[3].replace("Select$0", "Select$12")
+
+    class GridClient(_PortalClient):
+        def post_bytes(self, url: str, data: Any) -> bytes:
+            if data.get("__EVENTARGUMENT", "").startswith("Select$"):
+                assert data["__EVENTARGUMENT"] == "Select$12"
+            return super().post_bytes(url, data)
+
+    client = GridClient([*pages[:3], moved, pages[4]])
+    config = JURISDICTIONS["basilicata"]
+    law, = client.discover_catalog(config, since_year=2025, until_year=2025)
+    assert client.fetch_and_parse(law, config).articles == [("1", "1. Testo regionale.")]
 
 
 def test_lexview_pagination_retains_nir_and_resets_year() -> None:
@@ -997,13 +1019,23 @@ def test_historical_catalog_punctuation_and_count() -> None:
     page = _WAVE_TWO["abruzzo"][0].replace("17 febbraio 2025", "28 settembre, 2001").replace("/2025/", "/2001/")
     law, = _PortalClient([page]).discover_catalog(JURISDICTIONS["abruzzo"], since_year=2001, until_year=2001)
     assert law.doc_date == "2001-09-28"
-    page = _WAVE_TWO["campania"][1].replace("17 febbraio 2025, n. 1", "1 febbraio 1980, n . 9")
+    page = _WAVE_TWO["campania"][1].replace("17 febbraio 2025, n. 1", "27 febbario 1975, n . 7")
     config = JURISDICTIONS["campania"]
     client = _PortalClient(["Home", "Totale documenti 1" + page])
-    law, = client.discover_catalog(config, since_year=1980, until_year=1980)
-    assert law.doc_number == "9"
+    law, = client.discover_catalog(config, since_year=1975, until_year=1975)
+    assert (law.doc_date, law.doc_number) == ("1975-02-27", "7")
     with pytest.raises(ValueError, match="incomplete Campania"):
-        _PortalClient(["Home", "Totale documenti 2" + page]).discover_catalog(config, since_year=1980, until_year=1980)
+        _PortalClient(["Home", "Totale documenti 2" + page]).discover_catalog(config, since_year=1975, until_year=1975)
+
+
+def test_abruzzo_skips_catalog_entry_with_inconsistent_year(caplog: pytest.LogCaptureFixture) -> None:
+    page = _WAVE_TWO["abruzzo"][0].replace("2025", "1978")
+    mismatch = page.replace("17 febbraio 1978, n. 1", "11 agosto 1977, n. 89").replace("lr25001", "lr78089")
+    law, = _PortalClient([mismatch + page]).discover_catalog(
+        JURISDICTIONS["abruzzo"], since_year=1978, until_year=1978,
+    )
+    assert law.doc_date == "1978-02-17"
+    assert "1978: L.R. 11 agosto 1977, n. 89 (passo=../abruzzo_lr/1978/lr78089.htm)" in caplog.text
 
 
 def test_puglia_inconsistent_year_keeps_other_laws(caplog: pytest.LogCaptureFixture) -> None:
@@ -1013,6 +1045,25 @@ def test_puglia_inconsistent_year_keeps_other_laws(caplog: pytest.LogCaptureFixt
     law, = client.discover_catalog(JURISDICTIONS["puglia"], since_year=2025, until_year=2025)
     assert law.doc_number == "1"
     assert "33/2025" in caplog.text
+
+
+def test_puglia_bounds_act_with_unclosed_inline_span() -> None:
+    pages = _WAVE_TWO["puglia"]
+    detail = """<span id="ContentPlaceHolder1_lblTesto">
+        <center><a class="articolo">Articolo unico</a></center><p>1. <span>Testo regionale.</p>
+        </span></div></td></tr></tbody></table>
+        <a class="articolo">Art. 99</a><p>Navigation</p>"""
+    config = JURISDICTIONS["puglia"]
+    client = _PortalClient([*pages[:2], detail])
+    law, = client.discover_catalog(config, since_year=2025, until_year=2025)
+    assert client.fetch_and_parse(law, config).articles == [("unico", "1. Testo regionale.")]
+
+    only_header = """<span id="ContentPlaceHolder1_lblTesto"><div class='corpo'>
+        <strong><p>Legge Regionale 21 settembre 2021, n. 34</p></strong>
+        <strong><p>Titolo con <em>formattazione</em></p></strong></div><br />
+        </span></div></td></tr></tbody></table>"""
+    with pytest.raises(_MetadataOnly, match="sola data e titolo"):
+        _PortalClient([only_header]).fetch_and_parse(law, config)
 
 
 @pytest.mark.parametrize("slug", ["sardegna", "friuli-venezia-giulia", "basilicata"])
@@ -1067,10 +1118,19 @@ def test_umbria_repeal_follows_earliest_version_only_for_same_law() -> None:
     client = _PortalClient([catalog, notice, text])
     config = JURISDICTIONS["umbria"]
     law, = client.discover_catalog(config, since_year=2025, until_year=2025)
-    act = client.fetch_and_parse(law, config)
+    act = client.fetch_and_parse(replace(law, vigenza_status="abrogato"), config)
     assert client.urls[-1].endswith("&datafine=20250303")
     assert act.vigenza_status == "abrogato"
     assert b"regional_original" in act.akn_xml
+    latest = _PortalClient([notice.removeprefix("Abrogazione "), text])
+    act = latest.fetch_and_parse(law, config)
+    assert latest.urls[-1].endswith("&datafine=20260412")
+    assert act.vigenza_status == "vigente"
+    assert b"regional_consolidated" in act.akn_xml
+    repeal_marker = '<a id="LeggeRegionale1"></a><div><span title="In vigore al 20/11/2025 (abrogato)">[...]</span></div>'
+    explicitly_repealed = _PortalClient([notice + repeal_marker, text])
+    assert explicitly_repealed.fetch_and_parse(law, config).vigenza_status == "abrogato"
+    assert explicitly_repealed.urls[-1].endswith("&datafine=20250303")
     with pytest.raises(ValueError, match="unexpected Umbria"):
         _PortalClient([notice.replace("id=42", "id=43")]).fetch_and_parse(law, config)
 
@@ -1100,8 +1160,11 @@ def test_demetra_editorial_repeal_and_empty_financial_acts() -> None:
     for page in [notice, "Documento Finanziario: Testo Coordinato" + empty]:
         with pytest.raises(_MetadataOnly):
             _PortalClient([page]).fetch_and_parse(entries[0], config)
+    annex = '<div id="doc_tes_annessi"><a href="download.php?pg=a.doc&amp;pg_t=application/msword">Allegato</a></div>'
+    with pytest.raises(_MetadataOnly, match="allegato DOC/PDF"):
+        _PortalClient([empty + annex]).fetch_and_parse(entries[0], config)
     with pytest.raises(ValueError, match="no extractable articles"):
-        _PortalClient([empty]).fetch_and_parse(entries[0], config)
+        _PortalClient([empty + '<a href="privacy.pdf">Privacy</a>']).fetch_and_parse(entries[0], config)
 
 
 def test_liguria_failed_document_load_only() -> None:
@@ -1133,6 +1196,19 @@ def test_lazio_abrogata_dall_article_note() -> None:
     assert client.fetch_and_parse(law, config).vigenza_status == "abrogato"
 
 
+def test_lazio_bracketed_inline_heading_stops_before_notes() -> None:
+    catalog, _ = _WAVE_TWO["lazio"]
+    detail = """<div id="contenuto_legge"><p style="text-align: center">
+        <b>[</b><em><b> Art.</b><b> </b><b>1</b></em></p><p>Testo regionale.]</p>
+        <p>Note:</p><p>Legge abrogata dal numero 16 dell’allegato D.</p></div>"""
+    config = JURISDICTIONS["lazio"]
+    client = _PortalClient([catalog, detail])
+    law, = client.discover_catalog(config, since_year=2025, until_year=2025)
+    act = client.fetch_and_parse(law, config)
+    assert act.articles == [("1", "Testo regionale.]")]
+    assert act.vigenza_status == "abrogato"
+
+
 def test_akm_discovery_restarts_hit_page_for_each_year() -> None:
     config = JURISDICTIONS["toscana"]
 
@@ -1152,9 +1228,89 @@ def test_akm_discovery_restarts_hit_page_for_each_year() -> None:
 
 
 def test_akm_discovery_rejects_truncated_year() -> None:
-    client = _PortalClient(["Home", "La ricerca ha prodotto 2 risultati" + TOSCANA_SEARCH_HTML, ""])
-    with pytest.raises(ValueError, match="incomplete Regione Toscana catalog for 2026"):
+    last = TOSCANA_SEARCH_HTML.replace("hlist=next", "hlist=next#").replace("Successiva", "Menu")
+    client = _PortalClient(["Home", "La ricerca ha prodotto 2 risultati" + last])
+    with pytest.raises(ValueError, match=r"incomplete Regione Toscana catalog for 2026: "
+                       r"declared=2, unique URNs=1, last page=1"):
         client.discover_catalog(JURISDICTIONS["toscana"], since_year=2026, until_year=2026)
+
+
+def test_welex_pagination_and_native_multilingual_archive(tmp_path: Path) -> None:
+    config = JURISDICTIONS["bolzano"]
+    assert {"bolzano", "trentino-alto-adige"}.issubset(DEFAULT_JURISDICTIONS)
+
+    def work(number: int) -> dict[str, Any]:
+        uri = f"/akn/it-bz/act/lp/pab/2025-02-17/{number}"
+        return {"workFRBRuri": uri, "info": [
+            {"workFRBRuri": uri, "workFRBRdate": "2025-02-17", "workFRBRnumber": str(number),
+             "documentSubtype": "lp", "expressionFRBRuri": f"{uri}/{language}@{version}",
+             "expressionFRBRlanguage": language, "expressionFRBRdate": version,
+             "docType": "Legge provinciale", "docTitle": f"Titolo {language}", "publicationDate": "2025-02-18"}
+            for language, version in (("ita", "2025-02-18"), ("deu", "2025-02-18"), ("ita", "2025-02-17"),
+                                      ("lld-badiot", "2025-02-18"))
+        ]}
+
+    class WelexClient(RegioniClient):
+        def get_bytes(self, url: str, **kwargs: Any) -> bytes:
+            parts = urlparse(url)
+            query = parse_qs(parts.query)
+            if parts.path.endswith("/search"):
+                assert query["workAuthor"] == ["pab"]
+                assert query["workDate"] == ["2025-01-01,2025-12-31"]
+                if query["documentSubtype"] == ["reg"]:
+                    return b'{"value": [], "count": 0}'
+                assert query["documentSubtype"] == ["lp"]
+                offset = int(query["offset"][0])
+                return json.dumps({"value": [work(2 - offset)], "count": 2}).encode()
+            assert parts.path.endswith("/document")
+            expression = query["uri"][0]
+            assert expression.endswith("@2025-02-18")
+            uri, variant = expression.rsplit("/", 1)
+            language = variant.split("@", 1)[0]
+            articles = "" if uri.endswith("/1") else (
+                "<article><num>Art. 1</num><paragraph><content><p>Testo.</p></content></paragraph></article>"
+            )
+            return f"""<akomaNtoso xmlns="{AKN_NS}"><act><meta><identification>
+                <FRBRWork><FRBRuri value="{uri}"/></FRBRWork>
+                <FRBRExpression><FRBRuri value="{expression}"/><FRBRlanguage language="{language}"/></FRBRExpression>
+                </identification></meta><body>{articles}</body></act></akomaNtoso>""".encode()
+
+    client = WelexClient()
+    sample = client.discover_catalog(config, since_year=2025, until_year=2025, max_items=1)
+    assert {entry.doc_number for entry in sample} == {"2"}
+    assert [entry.extra["language"] for entry in sample] == ["ita", "deu", "lld-badiot"]
+    with pytest.raises(ValueError, match="identità del documento"):
+        wrong = replace(sample[0], extra={**sample[0].extra, "language": "deu"})
+        client.fetch_and_parse(wrong, config)
+    entries = client.discover_catalog(config, since_year=2025, until_year=2025)
+    urls = {entry.item_id: entry.source_text_url or "" for entry in entries}
+    archive(tmp_path, jurisdictions=["bolzano"], since_year=2025, until_year=2025, client=client)
+    with sqlite3.connect(tmp_path / "archive.sqlite") as db:
+        rows = db.execute(
+            "SELECT doc_number, item_id, source_format, status, text_complete, articles, relative_path "
+            "FROM acts ORDER BY doc_number, item_id"
+        ).fetchall()
+    assert len(rows) == len({row[1] for row in rows}) == len({row[6] for row in rows}) == 6
+    for number, item_id, source_format, status, complete, articles, path in rows:
+        assert source_format == "akn"
+        assert (status, complete, articles) == (("complete", 1, 1) if number == "2" else ("metadata_only", 0, 0))
+        assert (tmp_path / path).read_bytes() == client.get_bytes(urls[item_id])
+
+
+def test_welex_regional_statute_uses_exact_work_uri() -> None:
+    uri = "/akn/it-bz/act/decreto_del_presidente_della_repubblica/stato/1972-08-31/670"
+    response = {"count": 1, "value": [{"workFRBRuri": uri, "info": [{
+        "workFRBRuri": uri, "workFRBRdate": "1972-08-31", "workFRBRnumber": "670",
+        "documentSubtype": "decreto_del_presidente_della_repubblica",
+        "expressionFRBRuri": f"{uri}/{lang}@1972-11-10", "expressionFRBRlanguage": lang,
+        "expressionFRBRdate": "1972-11-10", "docType": "Statuto speciale", "docTitle": "Statuto",
+    } for lang in ("ita", "deu", "lld-badiot", "lld-gherd")]}]}
+    client = _PortalClient(['{"count": 0, "value": []}', json.dumps(response)])
+    entries = client.discover_catalog(JURISDICTIONS["trentino-alto-adige"], since_year=1972, until_year=1972)
+    assert parse_qs(urlparse(client.urls[0]).query)["workAuthor"] == ["taa"]
+    assert parse_qs(urlparse(client.urls[1]).query)["workFRBRuri"] == [uri]
+    assert [entry.extra["language"] for entry in entries] == ["ita", "deu", "lld-badiot", "lld-gherd"]
+    assert {entry.act_type_nir for entry in entries} == {"statuto"}
 
 
 def test_empty_regional_akn_retains_raw_and_retries_legacy_rows(tmp_path: Path) -> None:
@@ -1179,3 +1335,150 @@ def test_empty_regional_akn_retains_raw_and_retries_legacy_rows(tmp_path: Path) 
     assert second["totals"]["acts_complete"] == 1
     assert second["sync_state"][0]["status"] == "partial"
     assert list(iter_records(tmp_path))[0]["articles"] > 0
+
+
+@pytest.mark.parametrize("detail,status", [
+    ('<p>Art.1</p><p>Art. 1</p><p>1. Testo.</p>', "complete"),
+    ('<a href="/files/testo.pdf">Testo PDF</a>', "metadata_only"),
+])
+def test_molise_archive_laws_and_regulations(tmp_path: Path, detail: str, status: str) -> None:
+    law = """<table class="views-table"><tr><td class="views-field-title">
+        <a href="/node/1">Legge regionale 14 dicembre 1971, n. 1</a></td>
+        <td>14/12/71</td><td>Bilancio</td><td>BUR n. 1 del 14 dicembre 1971</td></tr></table>
+        <li class="pager-next"><a href="?field_data_value%5Bvalue%5D%5Byear%5D=1971&amp;page=1">Segue</a></li>"""
+    regulation = """<table class="views-table"><tr><td class="views-field-title">
+        <a href="/node/2">Regolamento regionale 20 dicembre 1971, n. 1</a></td>
+        <td>20/12/71</td><td>Regolamento</td></tr></table>"""
+    client = _PortalClient([
+        law, '<table class="views-table"></table>', regulation,
+        f'<article id="node-1">{detail}</article><p>Footer</p>',
+        '<article id="node-2"><p>Articolo unico</p><p>1. Disciplina.</p></article>',
+    ])
+    archive(tmp_path, jurisdictions=["molise"], since_year=1971, until_year=1971, client=client)
+    with sqlite3.connect(tmp_path / "archive.sqlite") as db:
+        assert db.execute(
+            "SELECT urn, status, text_complete, bur_number FROM acts ORDER BY urn"
+        ).fetchall() == [
+            ("urn:nir:regione.molise:legge:1971-12-14;1", status, int(status == "complete"), "1"),
+            ("urn:nir:regione.molise:regolamento:1971-12-20;1", "complete", 1, None),
+        ]
+    assert "page=1" in client.urls[1]
+    assert all(".pdf" not in url for url in client.urls)
+
+
+def test_veneto_normative_filters_pagination_and_original_text() -> None:
+    def results(index: int, total: int, document: str, number: int) -> str:
+        return f'''<input name="navigazione1$ctl04" value="{index}" />
+        <span class="allPageNum">di {total}</span><dl><dt>
+        <a href="{document}.aspx?id={number}" title="Atto regionale n. {number} del 15/01/2025
+        (bur n. 10 del 18/01/2025)">Atto</a></dt><dd>Misure regionali</dd></dl>'''
+
+    config = JURISDICTIONS["veneto"]
+    client = _PortalClient([
+        results(1, 2, "DettaglioLegge", 1), results(2, 2, "DettaglioLegge", 2),
+        results(1, 1, "DettaglioRegolamento", 1), "Nessun atto trovato in base ai criteri",
+        """<h2 class='cust-dettaglio-tipo-atto'>Legge regionale</h2>
+        <p class='cust-dettaglio-articoli'><p>Art. 1<br>Rubrica</p><p>1. Testo.</p></p>
+        <p class='cust-dettaglio-indice'><p>Art. 2 - Indice</p></p></form>""",
+    ])
+    entries = client.discover_catalog(config, since_year=2025, until_year=2025)
+    assert [entry.urn for entry in entries] == [
+        "urn:nir:regione.veneto:legge:2025-01-15;1", "urn:nir:regione.veneto:legge:2025-01-15;2",
+        "urn:nir:regione.veneto:regolamento:2025-01-15;1",
+    ]
+    assert [("tipo=11" in url, "index=2" in url) for url in client.urls[:2]] == [(True, False), (True, True)]
+    assert "tipo=14" in client.urls[2] and "tipo=16" in client.urls[3]
+    assert config.source_priority == "regional_original"
+    act = client.fetch_and_parse(entries[0], config)
+    assert act.articles == [("1", "Rubrica\n1. Testo.")]
+    assert (act.bur_number, act.bur_date) == ("10", "2025-01-18")
+
+
+def test_sicilia_public_act_and_blocked_catalog() -> None:
+    url = "https://w3.ars.sicilia.it/lex/L_1947_001.htm"
+    raw = """<body><p>Legge Regionale n. 1 del 01 07 1947</p><p>-°-</p>
+        <p>Titolo.</p><p>(Gazzetta Ufficiale Regione Siciliana 01 07 1947 n. 3)</p>
+        <p>Art. 1.</p><p>1. La disposizione citata recita:</p>
+        <p>Art. 2.</p><p>Testo della norma citata.</p>
+        <p><center>Art. 2.</center></p><p>Termine.</p></body>""".encode("cp1252")
+    act = parse_ars_act(raw, url)
+    assert act.entry.urn == "urn:nir:regione.sicilia:legge:1947-07-01;1"
+    assert act.entry.title == "Titolo."
+    assert act.bur_number == "3"
+    assert act.articles == [("1", "1. La disposizione citata recita:\nArt. 2.\nTesto della norma citata."), ("2", "Termine.")]
+    client = _PortalClient([])
+    with pytest.raises(ValueError, match=r"/icaro/.*robots.txt"):
+        client.discover_catalog(JURISDICTIONS["sicilia"], since_year=1947, until_year=1947)
+    assert client.urls == []
+
+
+def test_open_regional_catalogs_keep_metadata_for_s3(tmp_path: Path) -> None:
+    client = _PortalClient([
+        '{"licenseId":"CC0_10"}',
+        '''[{"ids":"lr01","tipo_doc":"legger","data_legge":"2025-06-03T00:00:00.000",
+        "numero_legge":"1","titolo":"Bilancio","data_burl":"2025-06-04","numero_burl":"24, suppl.",
+        "link_testo_html":{"url":"https://normelombardia.consiglio.regione.lombardia.it/atto"}}]''',
+        '''<LEGGIRM><LEGGE><TIPO>regolamento</TIPO><TESTO>abrogato</TESTO><NUMERO>2</NUMERO>
+        <DATA_LEGGE>2025-01-02</DATA_LEGGE><TITOLO>Commercio</TITOLO><DATA_BUR>2025-01-10</DATA_BUR>
+        <NUMERO_BUR>3</NUMERO_BUR><URL_TESTO>https://www.consiglio.marche.it/atto</URL_TESTO></LEGGE></LEGGIRM>''',
+    ])
+    reg = tmp_path / "regioni"
+    gaz = tmp_path / "gazzetta"
+    gaz.mkdir()
+    report = archive(reg, jurisdictions=["lombardia", "marche"], since_year=2025, until_year=2025, client=client)
+    assert report["totals"]["acts_complete"] == 0
+    assert len(client.urls) == 3 and client.urls[-1].endswith("/download/catalogorm.xml")
+    assert "data_legge" in client.urls[1] and "2025-01-01" in client.urls[1]
+    with sqlite3.connect(reg / "archive.sqlite") as db:
+        assert db.execute("SELECT urn,status,text_complete,license,bur_date,bur_number,error FROM acts ORDER BY urn").fetchall() == [
+            ("urn:nir:regione.lombardia:legge:2025-06-03;1", "metadata_only", 0, "CC0 1.0", "2025-06-04", "24",
+             "NormeLombardia WAF Request Rejected; solo metadati catalogo CC0"),
+            ("urn:nir:regione.marche:regolamento:2025-01-02;2", "metadata_only", 0, "CC BY 4.0", "2025-01-10", "3",
+             "NormeMarche/Consiglio TLS rotto e BUR CAPTCHA; solo metadati catalogo CC BY 4.0"),
+        ]
+    with sqlite3.connect(gaz / "archive.sqlite") as db:
+        db.execute("CREATE TABLE acts (url TEXT PRIMARY KEY, status TEXT, series TEXT, urn TEXT, record TEXT)")
+        (gaz / "atto.xml").write_text(
+            "<body>(Pubblicata nel Bollettino Ufficiale della Regione Lombardia n. 24 del 4 giugno 2025)</body>",
+            encoding="utf-8",
+        )
+        record = {"type": "LEGGE REGIONALE", "date": "2025-06-03", "number": "1", "title": "Bilancio", "path": "atto.xml"}
+        db.execute("INSERT INTO acts VALUES ('atto','complete','s3','s3-test',?)", (json.dumps(record),))
+    assert reconcile_with_s3(reg, gaz)["by_jurisdiction"] == {"lombardia": 1}
+    with sqlite3.connect(reg / "archive.sqlite") as db:
+        assert db.execute("SELECT status,s3_urn FROM acts WHERE jurisdiction='lombardia'").fetchone() == (
+            "metadata_only", "s3-test",
+        )
+
+
+def test_new_source_respects_robots_and_crawl_delay(monkeypatch: pytest.MonkeyPatch) -> None:
+    session = requests.Session()
+    client = RegioniClient(session=session, request_interval=0)
+    calls: list[tuple[str, float]] = []
+    current = 100.0
+
+    def sleep(seconds: float) -> None:
+        nonlocal current
+        current += seconds
+
+    def get(url: str, *, timeout: Any, verify: bool, allow_redirects: bool) -> requests.Response:
+        assert verify is True and allow_redirects is False
+        calls.append((url, current))
+        response = requests.Response()
+        response.status_code = 200
+        response._content = (b"User-agent: *\nDisallow: /api/\nCrawl-delay: 10\n"
+                             if url.endswith("/robots.txt") else b"catalog")
+        return response
+
+    monkeypatch.setattr(time, "monotonic", lambda: current)
+    monkeypatch.setattr(time, "sleep", sleep)
+    monkeypatch.setattr(session, "get", get)
+    base = "https://dati.regione.marche.it"
+    with pytest.raises(ValueError, match="robots.txt"):
+        client.get_bytes(f"{base}/api/3/action/package_show")
+    assert client.get_bytes(f"{base}/dataset/leggiregionali") == b"catalog"
+    assert client.get_bytes(f"{base}/dataset/leggiregionali/resource/123") == b"catalog"
+    assert calls == [
+        (f"{base}/robots.txt", 100), (f"{base}/dataset/leggiregionali", 110),
+        (f"{base}/dataset/leggiregionali/resource/123", 120),
+    ]

@@ -9,6 +9,9 @@ Supported jurisdictions (verified structured sources, no PDF/OCR):
 - Annual regional law catalogs: Umbria, Friuli-Venezia Giulia, Lazio, Sardegna,
   Puglia, Campania, Abruzzo and Basilicata (structured HTML or rendered AKN).
 - Piemonte (``piemonte``): Arianna CSV catalog + structured NIR HTML / REST ``text/plain`` (CC BY 4.0)
+- Molise, Sicilia and Veneto: regional HTML sources.
+- Lombardia and Marche: open-data catalogs with metadata only.
+- Bolzano and Trentino-Alto Adige: multilingual native Akoma Ntoso 3.0 from WelexBrowser.
 """
 
 from __future__ import annotations
@@ -32,7 +35,8 @@ from html.parser import HTMLParser
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any
-from urllib.parse import parse_qs, urljoin, urlparse
+from urllib.parse import parse_qs, urlencode, urljoin, urlparse
+from urllib.robotparser import RobotFileParser
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -186,6 +190,32 @@ class JurisdictionConfig:
     demetra_html: DemetraHtmlConfig | None = None
     min_year: int | None = None
 
+_LOMBARDIA_ROWS = "https://dati.lombardia.it/resource/abjw-hhay.json"
+_MARCHE_XML = (
+    "https://dati.regione.marche.it/dataset/378c4aa5-fd3d-4f23-a414-6a09ad9bcd45"
+    "/resource/adde8069-f595-4fb4-b181-5f859207697f/download/catalogorm.xml"
+)
+_WELEX_PORTAL = "https://welex.provinz.bz.it/"
+_WELEX_API = _WELEX_PORTAL + "dbe/core/v2/"
+_WELEX_STATUTE = "/akn/it-bz/act/decreto_del_presidente_della_repubblica/stato/1972-08-31/670"
+_WELEX_TYPES = {
+    "lp": "legge",
+    "lr": "legge",
+    "legge": "legge",
+    "reg": "regolamento",
+    "statuto": "statuto",
+    "decreto_del_presidente_della_repubblica": "statuto",
+}
+_WELEX_LANGUAGES = {"ita": "it/documento", "deu": "de/dokument",
+                    "lld-badiot": "la/document", "lld-gherd": "la/document"}
+_WELEX_LICENSE_NOTES = (
+    "WelexBrowser pubblica testi a fini informativi (art. 29, comma 1, L.P. 17/1993). "
+    "Attribuire la fonte. Licenza di metadati e note redazionali non dichiarata."
+)
+_CATALOG_ONLY_ERRORS = {
+    "lombardia": "NormeLombardia WAF Request Rejected; solo metadati catalogo CC0",
+    "marche": "NormeMarche/Consiglio TLS rotto e BUR CAPTCHA; solo metadati catalogo CC BY 4.0",
+}
 
 JURISDICTIONS: dict[str, JurisdictionConfig] = {
     "trento": JurisdictionConfig(
@@ -382,10 +412,71 @@ JURISDICTIONS: dict[str, JurisdictionConfig] = {
         license_notes="Attribuire la fonte regionale. Verificare il riuso delle note redazionali.",
         portal_url="https://atticonsiglio.consiglio.basilicata.it/AD_Elenco_Leggi",
     ),
+    "molise": JurisdictionConfig(
+        slug="molise", name="Regione Molise", ente_tipo="regione",
+        ente_slug="molise", nir_authority="regione.molise",
+        adapter="molise_html", min_year=1970,
+        license_name="Atti normativi ufficiali (art. 5 L. 633/1941)",
+        license_notes="Attribuire il Consiglio regionale del Molise.",
+        portal_url="https://consiglio.regione.molise.it/leggi_consiglio",
+    ),
+    "sicilia": JurisdictionConfig(
+        slug="sicilia", name="Regione Siciliana", ente_tipo="regione",
+        ente_slug="sicilia", nir_authority="regione.sicilia",
+        adapter="ars_html", min_year=1947, source_priority="regional_original",
+        license_name="Atti normativi ufficiali (art. 5 L. 633/1941)",
+        license_notes="Attribuire l'Assemblea regionale siciliana per i testi storici.",
+        portal_url="https://dati.ars.sicilia.it/home/cerca/201.jsp",
+    ),
+    "veneto": JurisdictionConfig(
+        slug="veneto", name="Regione del Veneto", ente_tipo="regione",
+        ente_slug="veneto", nir_authority="regione.veneto",
+        adapter="burv_html", min_year=2004, source_priority="regional_original",
+        license_name="Atti normativi ufficiali (art. 5 L. 633/1941)",
+        license_notes="Attribuire il Bollettino ufficiale della Regione del Veneto.",
+        portal_url="https://bur.regione.veneto.it/BurvServices/pubblica/HomeConsultazione.aspx",
+    ),
+    "lombardia": JurisdictionConfig(
+        slug="lombardia", name="Regione Lombardia", ente_tipo="regione",
+        ente_slug="lombardia", nir_authority="regione.lombardia",
+        adapter="lombardia_socrata",
+        license_name="CC0 1.0", license_notes="Solo metadati del catalogo open data abjw-hhay.",
+        portal_url="https://dati.lombardia.it/api/views/abjw-hhay.json",
+    ),
+    "marche": JurisdictionConfig(
+        slug="marche", name="Regione Marche", ente_tipo="regione",
+        ente_slug="marche", nir_authority="regione.marche",
+        adapter="marche_xml",
+        license_name="CC BY 4.0",
+        license_notes="Solo metadati del catalogo Leggi e regolamenti del Consiglio regionale delle Marche.",
+        portal_url="https://dati.regione.marche.it/dataset/leggiregionali",
+    ),
+    "bolzano": JurisdictionConfig(
+        slug="bolzano", name="Provincia autonoma di Bolzano", ente_tipo="provincia_autonoma",
+        ente_slug="bolzano", nir_authority="provincia.autonoma.bolzano",
+        adapter="welex_akn", min_year=1951,
+        license_name="Atti normativi ufficiali (art. 5 L. 633/1941)",
+        license_notes=_WELEX_LICENSE_NOTES, portal_url=_WELEX_PORTAL,
+    ),
+    "trentino-alto-adige": JurisdictionConfig(
+        slug="trentino-alto-adige", name="Regione autonoma Trentino-Alto Adige/Südtirol", ente_tipo="regione",
+        ente_slug="trentino.alto.adige", nir_authority="regione.trentino.alto.adige",
+        adapter="welex_akn", min_year=1972,
+        license_name="Atti normativi ufficiali (art. 5 L. 633/1941)",
+        license_notes=_WELEX_LICENSE_NOTES, portal_url=_WELEX_PORTAL,
+    ),
+}
+
+_NEW_HTML_ADAPTERS = {"molise_html", "ars_html", "burv_html"}
+_NEW_SOURCE_HOSTS = {
+    "consiglio.regione.molise.it", "dati.ars.sicilia.it", "w3.ars.sicilia.it",
+    "bur.regione.veneto.it", "dati.lombardia.it", "dati.regione.marche.it",
+    "welex.provinz.bz.it",
 }
 
 ALL_JURISDICTIONS: tuple[str, ...] = tuple(JURISDICTIONS.keys())
-DEFAULT_JURISDICTIONS: tuple[str, ...] = ALL_JURISDICTIONS
+# ARS publishes individual texts, but its catalog results currently disallow crawlers.
+DEFAULT_JURISDICTIONS: tuple[str, ...] = tuple(slug for slug in ALL_JURISDICTIONS if slug != "sicilia")
 
 
 @dataclass(frozen=True)
@@ -661,6 +752,78 @@ def _local_tag(tag: str) -> str:
     return tag.rsplit("}", 1)[-1]
 
 
+def _welex_entries(row: Mapping[str, Any], config: JurisdictionConfig) -> list[CatalogEntry]:
+    work = row["workFRBRuri"]
+    versions: dict[str, tuple[str, CatalogEntry]] = {}
+    for info in row["info"]:
+        language = info["expressionFRBRlanguage"]
+        if language not in _WELEX_LANGUAGES:
+            continue
+        date = _normalize_iso_date(info["workFRBRdate"])
+        number = _clean_doc_number(info["workFRBRnumber"])
+        subtype = info["documentSubtype"]
+        expression = info["expressionFRBRuri"]
+        version = _normalize_iso_date(info["expressionFRBRdate"])
+        if (
+            info["workFRBRuri"] != work or not date or not number or subtype not in _WELEX_TYPES
+            or not version or expression != f"{work}/{language}@{version}"
+        ):
+            raise ValueError(f"{config.name}: metadati FRBR Welex incoerenti ({work})")
+        kind = _WELEX_TYPES[subtype]
+        urn = _build_nir_urn(config.nir_authority, kind, date, number, work)
+        if language not in versions or version > versions[language][0]:
+            versions[language] = (version, CatalogEntry(
+                jurisdiction=config.slug, item_id=f"{config.slug}:{urn}:{language}", urn=urn,
+                act_type=_clean_whitespace(info["docType"]) or kind.upper(), act_type_nir=kind,
+                doc_date=date, doc_number=number, title=_clean_whitespace(info["docTitle"]) or urn,
+                vigenza_status="sconosciuto", pub_date=_normalize_iso_date(info.get("publicationDate")),
+                source_page_url=f"{_WELEX_PORTAL}{_WELEX_LANGUAGES[language]}{expression}",
+                source_text_url=_WELEX_API + "document?" + urlencode({"uri": expression}),
+                source_format="akn",
+                extra={"language": language, "work_uri": work, "expression_uri": expression,
+                       "expression_date": version},
+            ))
+    if not versions:
+        raise ValueError(f"{config.name}: nessuna espressione Welex riconosciuta ({work})")
+    return [versions[language][1] for language in _WELEX_LANGUAGES if language in versions]
+
+
+def _parse_welex_akn(raw: bytes, entry: CatalogEntry) -> ParsedAct:
+    ns = {"akn": AKN_NS}
+    root = ET.fromstring(raw)
+    if root.tag != f"{{{AKN_NS}}}akomaNtoso":
+        raise ValueError(f"documento Welex non Akoma Ntoso 3.0: {entry.item_id}")
+    work = root.find("./akn:act/akn:meta/akn:identification/akn:FRBRWork/akn:FRBRuri", ns)
+    identity = "./akn:act/akn:meta/akn:identification/akn:FRBRExpression"
+    expression = root.find(f"{identity}/akn:FRBRuri", ns)
+    language = root.find(f"{identity}/akn:FRBRlanguage", ns)
+    if (
+        work is None or work.get("value") != entry.extra["work_uri"] or expression is None
+        or expression.get("value") != entry.extra["expression_uri"] or language is None
+        or language.get("language") != entry.extra["language"]
+    ):
+        raise ValueError(f"identità del documento Welex inattesa: {entry.item_id}")
+    articles = []
+    for article in root.findall("./akn:act/akn:body//akn:article", ns):
+        label = _clean_whitespace(article.findtext("akn:num", namespaces=ns))
+        text = "\n".join(
+            _clean_whitespace("".join(child.itertext())) for child in article if _local_tag(child.tag) != "num"
+        ).strip()
+        if text:
+            number = _ARTICLE_LINE_RE.match(label)
+            articles.append((number[1] if number else label or article.get("eId", ""), text))
+    publication = root.find("./akn:act/akn:meta/akn:publication", ns)
+    bur_date = _normalize_iso_date(publication.get("date")) if publication is not None else None
+    bur_number = _clean_doc_number(publication.get("number")) if publication is not None else None
+    if publication is not None and re.search(
+        r"\babrogat[oa]\s+da|\baufgehoben durch\b", publication.get("showAs", ""), re.I,
+    ):
+        entry = replace(entry, vigenza_status="abrogato")
+    # Keep native XML with its language, annotations and annexes.
+    return ParsedAct(entry=entry, articles=articles, akn_xml=raw, text_complete=bool(articles),
+                     bur_date=bur_date, bur_number=bur_number, vigenza_status=entry.vigenza_status)
+
+
 def parse_akm_search_results(
     html_text: str,
     base_url: str,
@@ -717,7 +880,10 @@ def parse_akm_search_results(
         def handle_endtag(self, tag: str) -> None:
             if tag == "a":
                 label = _clean_whitespace("".join(self._a_text)).casefold()
-                if self._a_href and ("hlist=next" in self._a_href or "successiva" in label):
+                # The menu links copy the current search URL and append "#".
+                if self._a_href and not self._a_href.endswith("#") and (
+                    "hlist=next" in self._a_href or "successiva" in label
+                ):
                     self.next_href = self._a_href
                 self._a_href = None
                 self._a_text = []
@@ -1594,12 +1760,108 @@ def _table_rows(page: str) -> Iterator[tuple[str, list[str]]]:
         yield row, [_html_label(cell) for cell in re.findall(r"<td\b[^>]*>(.*?)</td>", row, re.I | re.S)]
 
 
+def _regional_entry(
+    config: JurisdictionConfig, kind: str, date: str | None, number: str | None,
+    title: str | None, page_url: str, *, source_format: str = "html",
+    bur_date: str | None = None, bur_number: str | None = None, status: str = "vigente",
+) -> CatalogEntry:
+    iso = _normalize_iso_date(date)
+    number = _clean_doc_number(number)
+    title = _clean_whitespace(title)
+    if not iso or not number or not title:
+        raise ValueError(f"{config.name}: estremi o titolo mancanti ({page_url})")
+    label, nir_type = _map_mfr_type(kind, config)
+    urn = _build_nir_urn(config.nir_authority, nir_type, iso, number, "")
+    publication = _normalize_iso_date(bur_date)
+    return CatalogEntry(
+        jurisdiction=config.slug, item_id=f"{config.slug}:{urn}", urn=urn,
+        act_type=label, act_type_nir=nir_type, doc_date=iso, doc_number=number,
+        title=title, vigenza_status=status, pub_date=publication, source_page_url=page_url,
+        source_text_url=page_url if source_format == "html" else None, source_format=source_format,
+        extra={"bur_date": publication, "bur_number": _clean_doc_number(bur_number)},
+    )
+
+
+def _molise_catalog(config: JurisdictionConfig, page: str, url: str, kind: str) -> Iterator[CatalogEntry]:
+    if 'class="views-table' not in page and 'views-exposed-form-' not in page:
+        raise ValueError("Molise: pagina di catalogo non riconosciuta")
+    for row, cells in _table_rows(page):
+        link = re.match(r'\s*<td\b[^>]*>\s*<a href="(/node/\d+)"', row)
+        if not link or "views-field-title" not in row:
+            continue
+        number = _DEMETRA_NUM_RE.search(cells[0])
+        if not number or len(cells) < 3:
+            raise ValueError(f"Molise: riga di catalogo non riconosciuta ({link[1]})")
+        # Prefer the visible official citation: the Drupal date field displays two-digit years.
+        date = _normalize_iso_date(cells[0])
+        bur = cells[3] if kind == "legge" and len(cells) > 3 else ""
+        bur_number = _DEMETRA_NUM_RE.search(bur)
+        yield _regional_entry(
+            config, kind, date, number[1], cells[2], urljoin(url, link[1]),
+            bur_date=bur, bur_number=bur_number[1] if bur_number else None,
+        )
+
+
+def _burv_catalog(
+    config: JurisdictionConfig, page: str, url: str, kind: str,
+) -> Iterator[CatalogEntry]:
+    for row in re.findall(r"<dt>(.*?)</dd>", page, re.S | re.I):
+        link = re.search(
+            r'<a href="(Dettaglio(?:Legge(?:Statutaria)?|Regolamento)\.aspx\?id=\d+)"[^>]*\btitle="([^"]+)"',
+            row, re.I,
+        )
+        if not link:
+            continue
+        citation = _html_label(link[2])
+        number = _DEMETRA_NUM_RE.search(citation)
+        bur = re.search(r"\(bur\s+n\.\s*(\d+)\s+del\s+([^)]*)\)", citation, re.I)
+        title = re.split(r"<dd\b[^>]*>", row, maxsplit=1, flags=re.I)
+        if not number or len(title) != 2 or not bur:
+            raise ValueError(f"Veneto: riga di catalogo non riconosciuta ({link[1]})")
+        yield _regional_entry(
+            config, kind, citation[:bur.start()], number[1], _html_label(title[1]), urljoin(url, link[1]),
+            bur_date=bur[2], bur_number=bur[1], status="storico",
+        )
+
+
+def _marche_catalog(raw: bytes, config: JurisdictionConfig) -> Iterator[CatalogEntry]:
+    root = ET.fromstring(raw)
+    if root.tag != "LEGGIRM":
+        raise ValueError("Marche: catalogo XML non riconosciuto")
+    for row in root.findall("LEGGE"):
+        yield _regional_entry(
+            config, row.findtext("TIPO", default="").replace("legge statutaria", "statuto"),
+            row.findtext("DATA_LEGGE"), row.findtext("NUMERO"), row.findtext("TITOLO"),
+            row.findtext("URL_TESTO") or config.portal_url, source_format="xml",
+            bur_date=row.findtext("DATA_BUR"), bur_number=row.findtext("NUMERO_BUR"),
+            status=_normalize_vigenza(row.findtext("TESTO")),
+        )
+
+
+def _lombardia_entry(row: Mapping[str, Any], config: JurisdictionConfig) -> CatalogEntry:
+    link = row.get("link_testo_html") or {}
+    bur_number = re.match(r"\d+", row.get("numero_burl") or "")
+    entry = _regional_entry(
+        config, row["tipo_doc"], (row.get("data_legge") or "")[:10], row.get("numero_legge"),
+        row.get("titolo"), link.get("url") or config.portal_url, source_format="json",
+        bur_date=(row.get("data_burl") or "")[:10], bur_number=bur_number[0] if bur_number else None,
+        status=_normalize_vigenza(row.get("stato_legge")),
+    )
+    return replace(entry, extra={
+        **entry.extra, "ids": row["ids"], "numero_burl": row.get("numero_burl"),
+        "link_testo_xml": (row.get("link_testo_xml") or {}).get("url"),
+        "link_testo_nonformattato": (row.get("link_testo_nonformattato") or {}).get("url"),
+    })
+
+
 class _LawBody(HTMLParser):
     """Read only the act container, keeping block boundaries but joining inline markup."""
 
-    def __init__(self, slug: str) -> None:
+    def __init__(self, slug: str, *, root_tag: str = "", root_id: str | None = None) -> None:
         super().__init__()
         self.slug = slug
+        self.root_tag = root_tag
+        self.root_id = root_id
         self.container = ""
         self.depth = 0
         self.parts: list[str] = []
@@ -1612,7 +1874,8 @@ class _LawBody(HTMLParser):
         classes = (attr.get("class") or "").lower().split()
         if not self.depth:
             if (
-                (self.slug in {"umbria", "friuli-venezia-giulia"} and tag == "div" and "articolo" in classes)
+                (tag == self.root_tag and (self.root_id is None or ident == self.root_id))
+                or (self.slug in {"umbria", "friuli-venezia-giulia"} and tag == "div" and "articolo" in classes)
                 or (self.slug == "sardegna" and tag == "article")
                 or (self.slug == "lazio" and ident == "contenuto_legge")
                 or (self.slug == "campania" and ident == "document")
@@ -1630,6 +1893,8 @@ class _LawBody(HTMLParser):
                 self.skip = tag
         if self.skip:
             return
+        if self.root_tag and tag in {"h2", "h3", "h4", "pre"}:
+            self.parts.append("\n")
         if tag in {"br", "p", "div", "li", "tr", "heading", "aknp", "paragraph", "center"}:
             self.parts.append("\n")
         if tag == "td":
@@ -1657,6 +1922,22 @@ class _LawBody(HTMLParser):
 
 def _law_articles(slug: str, page: str) -> list[tuple[str, str]]:
     parser = _LawBody(slug)
+    if slug == "puglia":
+        match = re.search(
+            r"""<span\b[^>]*\bid=["']ContentPlaceHolder1_lblTesto["'][^>]*>(.*?)"""
+            r"</span>\s*</div>\s*</td>\s*</tr>\s*</tbody>\s*</table>", page, re.I | re.S,
+        )
+        if match:
+            # Word exports can leave inline spans open. The enclosing table bounds the text.
+            body = match[1]
+            if re.fullmatch(
+                r"""\s*<div\b[^>]*\bclass=["']corpo["'][^>]*>\s*"""
+                r"(?:<strong>\s*<p\b[^>]*>(?:(?!</?p\b).)*</p>\s*</strong>\s*){2}"
+                r"</div>(?:\s|<br\s*/?>)*", body, re.I | re.S,
+            ):
+                raise _MetadataOnly("Puglia: scheda con sola data e titolo")
+            parser = _LawBody(slug, root_tag="act-container")
+            page = f"<act-container>{body}</act-container>"
     parser.feed(page)
     parser.close()
     if parser.depth:
@@ -1667,13 +1948,21 @@ def _law_articles(slug: str, page: str) -> list[tuple[str, str]]:
         if slug in {"abruzzo", "puglia"}:
             # Only marked headings count. The legacy Word export also has a linked contents list.
             for section in "\n".join(lines).split("\x00")[1:]:
-                if match := _ARTICLE_LINE_RE.match(section.lstrip(" [").split("\n")[0]):
-                    body = section.lstrip(" [")[match.start(2):].strip()
-                    if body:
-                        articles.append((match[1], body))
+                section = section.lstrip(" [")
+                heading = section.split("\n", 1)[0]
+                if match := _ARTICLE_LINE_RE.match(heading):
+                    number, body = match[1], section[match.start(2):].strip()
+                elif re.fullmatch(r"Art(?:icolo|\.)\s+unico\.?", heading, re.I):
+                    number, body = "unico", section[len(heading):].strip()
+                else:
+                    continue
+                if body:
+                    articles.append((number, body))
             continue
-        if slug == "basilicata":
-            # The coordinated text encloses repealed provisions in square brackets.
+        if slug == "lazio":
+            notes = next((i for i, line in enumerate(lines) if re.match(r"^Note\s*:", line, re.I)), len(lines))
+            lines = lines[:notes]
+        if slug in {"basilicata", "lazio"}:
             lines = [re.sub(r"^\[\s*(?=Art(?:icolo|\.)\s)", "", line, flags=re.I) for line in lines]
         # Only an explicit heading can establish a single unnumbered article.
         structured = slug in {"umbria", "friuli-venezia-giulia", "sardegna"}
@@ -1721,6 +2010,110 @@ def _html_act(config: JurisdictionConfig, entry: CatalogEntry, raw: bytes,
                      vigenza_status=entry.vigenza_status)
 
 
+def _new_regional_articles(config: JurisdictionConfig, entry: CatalogEntry, page: str) -> list[tuple[str, str]]:
+    if config.adapter == "burv_html":
+        if "cust-dettaglio-tipo-atto" not in page:
+            raise ValueError("Veneto: scheda del BURV non riconosciuta")
+        # The portal inserts block tags inside a paragraph. Use its section markers
+        # to keep the authentic text and exclude the separately published index.
+        section = re.search(
+            r"""<p\b[^>]*class=['"]cust-dettaglio-articoli['"][^>]*>(.*?)(?="""
+            r"""<p\b[^>]*class=['"]cust-dettaglio-(?:formula-finale|luogo-data|firma|indice|prefisso-annessi)['"]"""
+            r"""|</form>)""",
+            page, re.S | re.I,
+        )
+        if not section:
+            raise _MetadataOnly("Veneto: scheda senza articolato HTML")
+        page = f"<body>{section[1]}</body>"
+    if config.adapter == "molise_html":
+        node = urlparse(entry.source_page_url or "").path.rsplit("/", 1)[-1]
+        parser = _LawBody(config.slug, root_tag="article", root_id=f"node-{node}")
+    else:
+        parser = _LawBody(config.slug, root_tag="body")
+    if config.adapter == "ars_html":
+        page = re.sub(r"<center\b[^>]*>", lambda match: match[0] + "\x00", page, flags=re.I)
+    parser.feed(page)
+    parser.close()
+    if parser.depth or not parser.blocks:
+        raise ValueError(f"{config.name}: contenitore dell'atto non riconosciuto")
+
+    headings = re.compile(
+        r"^Art(?:icolo\s+|\.\s*)(unico|[0-9]+(?:[- ](?:bis|ter|quater|quinquies|sexies|"
+        r"septies|octies|novies|decies))?)\b\.?\s*(.*)$",
+        re.I,
+    )
+    lines = [line.strip() for line in "\n".join(parser.blocks).splitlines() if line.strip()]
+    centered_headings = {
+        heading[1].lower().replace(" ", "-") for line in lines
+        if line.startswith("\x00") and (heading := headings.match(line[1:].lstrip()))
+    }
+    articles: dict[str, list[str]] = {}
+    number: str | None = None
+    for line in lines:
+        centered = line.startswith("\x00")
+        line = line.removeprefix("\x00").lstrip()
+        heading = headings.match(line.lstrip("["))
+        candidate = heading[1].lower().replace(" ", "-") if heading else None
+        if heading and candidate and (centered or candidate not in centered_headings):
+            previous = articles.get(candidate)
+            # Historic Molise pages may start with a list of bare headings.
+            # Keep the first heading with actual provisions if a number recurs.
+            if not previous or all(re.fullmatch(r"[\s_]+", item) for item in previous):
+                number = candidate
+                articles[number] = [heading[2]] if heading[2] else []
+            elif number is not None:
+                articles[number].append(line)
+        elif number is not None and line and not re.fullmatch(r"_{4,}", line):
+            articles[number].append(line)
+    return [(number, "\n".join(body)) for number, body in articles.items() if body]
+
+
+def parse_ars_act(raw: bytes, source_url: str) -> ParsedAct:
+    """Parse an identified original ARS law from its public HTML document."""
+    config = JURISDICTIONS["sicilia"]
+    page = _decode_text_bytes(raw)
+    header = _html_label(page[:5000])
+    citation = re.search(
+        r"Legge(?: regionale)?\s+n\.\s*(?P<number>\d+)\s+del\s+"
+        r"(?P<day>\d{1,2})\s+(?P<month>\d{1,2})\s+(?P<year>\d{4})",
+        header, re.I,
+    )
+    if not citation:
+        raise ValueError("Sicilia: estremi della legge ARS non riconosciuti")
+    date = f"{citation['year']}-{int(citation['month']):02d}-{int(citation['day']):02d}"
+    gazette = re.search(
+        r"\(\s*Gazzetta Ufficiale Regione Siciliana\s+(\d{1,2})\s+(\d{1,2})\s+(\d{4})\s+n\.\s*(\d+)",
+        header[citation.end():], re.I,
+    )
+    title = header[citation.end():]
+    if gazette:
+        title = title[:gazette.start()]
+    else:
+        title = re.split(r"(?:L['’]Assemblea|Il Presidente|Art(?:icolo|\.)\s*1)", title, maxsplit=1, flags=re.I)[0]
+    entry = _regional_entry(
+        config, "legge", date, citation["number"], title.lstrip(" .-–—°").rstrip(), source_url, status="storico",
+        bur_date=f"{gazette[1]}/{gazette[2]}/{gazette[3]}" if gazette else None,
+        bur_number=gazette[4] if gazette else None,
+    )
+    return _new_html_act(config, entry, raw)
+
+
+def _new_html_act(config: JurisdictionConfig, entry: CatalogEntry, raw: bytes) -> ParsedAct:
+    if raw.lstrip().startswith(b"%PDF-") or not raw.strip():
+        raise _MetadataOnly(f"{config.name}: testo disponibile solo in PDF o vuoto")
+    articles = _new_regional_articles(config, entry, _decode_text_bytes(raw))
+    if not articles:
+        raise _MetadataOnly(f"{config.name}: scheda senza articolato HTML")
+    digest = hashlib.sha256(raw).hexdigest()
+    bur_date = entry.extra.get("bur_date")
+    bur_number = entry.extra.get("bur_number")
+    xml = build_akn3_xml(entry, articles, config=config, raw_sha256=digest, bur_date=bur_date, bur_number=bur_number)
+    return ParsedAct(
+        entry, articles, xml, raw_payload=raw, raw_ext="html", raw_sha256=digest,
+        bur_date=bur_date, bur_number=bur_number, vigenza_status=entry.vigenza_status,
+    )
+
+
 def _build_session() -> requests.Session:
     session = requests.Session()
     retry = Retry(
@@ -1733,6 +2126,8 @@ def _build_session() -> requests.Session:
     adapter = HTTPAdapter(max_retries=retry, pool_connections=8, pool_maxsize=8)
     session.mount("https://", adapter)
     session.mount("http://", adapter)
+    for host in _NEW_SOURCE_HOSTS:
+        session.mount(f"https://{host}/", HTTPAdapter(max_retries=0))
     session.headers.update({"User-Agent": "italia-corpus-regioni/1.0"})
     return session
 
@@ -1751,6 +2146,8 @@ class RegioniClient:
         self.request_interval = max(0.0, request_interval)
         self.timeout = timeout
         self._last_request = 0.0
+        self._robots: dict[str, RobotFileParser] = {}
+        self._last_host_request: dict[str, float] = {}
         self._lazio_history: dict[int, dict[str, CatalogEntry]] = {}
         self._basilicata_results: tuple[tuple[str, int, int], str] | None = None
 
@@ -1762,7 +2159,42 @@ class RegioniClient:
             time.sleep(self.request_interval - elapsed)
         self._last_request = time.monotonic()
 
+    def _paced_source_get(
+        self, host: str, url: str, timeout: tuple[float, float], interval: float = 1.0,
+    ) -> requests.Response:
+        delay = max(self.request_interval, interval) - (time.monotonic() - self._last_host_request.get(host, 0))
+        if delay > 0:
+            time.sleep(delay)
+        self._last_host_request[host] = time.monotonic()
+        return self.session.get(url, timeout=timeout, allow_redirects=False, verify=True)
+
+    def _get_regional_source(self, host: str, url: str, timeout: tuple[float, float]) -> bytes:
+        if urlparse(url).scheme != "https":
+            raise ValueError(f"HTTPS richiesto per {host}")
+        if host not in self._robots:
+            response = self._paced_source_get(host, f"https://{host}/robots.txt", timeout)
+            if response.status_code not in {200, 404, 410}:
+                raise ValueError(f"{host}: robots.txt HTTP {response.status_code}")
+            robot = RobotFileParser()
+            robot.parse(response.text.splitlines() if response.status_code == 200 else [])
+            self._robots[host] = robot
+        robot = self._robots[host]
+        raw_agent = self.session.headers.get("User-Agent", "italia-corpus-regioni/1.0")
+        agent = raw_agent.decode("ascii") if isinstance(raw_agent, bytes) else raw_agent
+        if not robot.can_fetch(agent, url):
+            raise ValueError(f"{host}: percorso vietato da robots.txt ({urlparse(url).path})")
+        # The CKAN portal declares its crawl delay in a second wildcard group.
+        interval = max(10 if host == "dati.regione.marche.it" else 1, int(robot.crawl_delay(agent) or 1))
+        response = self._paced_source_get(host, url, timeout, interval)
+        response.raise_for_status()
+        if response.status_code != 200:
+            raise ValueError(f"{host}: HTTP {response.status_code} per {urlparse(url).path}")
+        return response.content
+
     def get_bytes(self, url: str, *, timeout: tuple[float, float] | None = None) -> bytes:
+        host = urlparse(url).hostname
+        if host is not None and host in _NEW_SOURCE_HOSTS:
+            return self._get_regional_source(host, url, self.timeout if timeout is None else timeout)
         self._pace()
         resp = self.session.get(url, timeout=self.timeout if timeout is None else timeout)
         resp.raise_for_status()
@@ -1774,6 +2206,189 @@ class RegioniClient:
         resp.raise_for_status()
         return resp.content
 
+    def _welex_search(self, params: Mapping[str, str], max_works: int | None) -> Iterator[Mapping[str, Any]]:
+        seen: set[str] = set()
+        total: int | None = None
+        while max_works is None or len(seen) < max_works:
+            limit = 10 if max_works is None else min(10, max_works - len(seen))
+            query = urlencode({**params, "limit": limit, "offset": len(seen)})
+            result = json.loads(self.get_bytes(f"{_WELEX_API}search?{query}"))
+            rows, count = result["value"], result["count"]
+            if (
+                not isinstance(rows, list) or not isinstance(count, int) or count < len(seen) + len(rows)
+                or len(rows) > limit or (total is not None and count != total)
+                or (not rows and len(seen) != count)
+            ):
+                raise ValueError(f"paginazione Welex incoerente (offset {len(seen)}, count {count})")
+            total = count
+            for row in rows:
+                work = row["workFRBRuri"]
+                if work in seen:
+                    raise ValueError(f"paginazione Welex: opera ripetuta ({work})")
+                seen.add(work)
+                yield row
+            if len(seen) == total:
+                return
+
+    def _discover_welex(
+        self, config: JurisdictionConfig, since_year: int | None, until_year: int | None, max_items: int | None,
+    ) -> list[CatalogEntry]:
+        assert config.min_year is not None
+        start = max(config.min_year, since_year or config.min_year)
+        current = datetime.now(timezone.utc).year
+        end = min(current, until_year or current)
+        if start > end or (max_items is not None and max_items <= 0):
+            return []
+        is_province = config.slug == "bolzano"
+        author = "pab" if is_province else "taa"
+        country = "it-bz" if is_province else "it-32"
+        subtypes = ("lp", "reg") if is_province else ("lr", "legge", "reg", "statuto")
+        # Search separately for the provincial subtypes. The regional author has a short catalog.
+        searches = [{"workAuthor": author, "documentSubtype": subtype} for subtype in subtypes] if is_province else [
+            {"workAuthor": author},
+        ]
+        works = []
+        for filters in searches:
+            params = {
+                **filters,
+                "workDate": f"{start:04d}-01-01,{end:04d}-12-31",
+                "orderBy": "workFRBRdate,DESC",
+            }
+            for row in self._welex_search(params, max_items):
+                types = filters.get("documentSubtype", "|".join(subtypes))
+                if not re.fullmatch(rf"/akn/{country}/act/(?:{types})/{author}/\d{{4}}-\d{{2}}-\d{{2}}/[\w.-]+",
+                                    row["workFRBRuri"]):
+                    raise ValueError(f"opera Welex fuori dal catalogo {config.slug}: {row['workFRBRuri']}")
+                entries = _welex_entries(row, config)
+                if any(not entry.doc_date or not start <= int(entry.doc_date[:4]) <= end for entry in entries):
+                    raise ValueError(f"opera Welex fuori intervallo: {row['workFRBRuri']}")
+                works.append(entries)
+        if not is_province and start <= 1972 <= end:
+            # The special statute is a state decree, indexed separately from the regional author.
+            rows = list(self._welex_search({"workUri": _WELEX_STATUTE, "workFRBRuri": _WELEX_STATUTE}, None))
+            if len(rows) != 1 or rows[0]["workFRBRuri"] != _WELEX_STATUTE:
+                raise ValueError("Statuto speciale Trentino-Alto Adige non trovato in Welex")
+            works.append(_welex_entries(rows[0], config))
+        works.sort(key=lambda entries: (entries[0].doc_date or "", entries[0].urn), reverse=True)
+        # A sample of N acts still includes every available language for those acts.
+        entries = [entry for work_entries in works[:max_items] for entry in work_entries]
+        if len({entry.item_id for entry in entries}) != len(entries):
+            raise ValueError(f"{config.name}: identificatori Welex duplicati")
+        return entries
+
+    def _discover_lombardia(
+        self, config: JurisdictionConfig, since_year: int | None, until_year: int | None, max_items: int | None,
+    ) -> Iterator[CatalogEntry]:
+        metadata = json.loads(self.get_bytes(config.portal_url))
+        if metadata.get("licenseId") != "CC0_10":
+            raise ValueError("Lombardia: licenza CC0 1.0 non confermata")
+        filters = []
+        if since_year is not None:
+            filters.append(f"data_legge >= '{since_year:04d}-01-01T00:00:00'")
+        if until_year is not None:
+            filters.append(f"data_legge <= '{until_year:04d}-12-31T23:59:59'")
+        params = {"$order": "data_legge DESC, ids ASC, :id ASC", "$where": " AND ".join(filters)}
+        if not filters:
+            del params["$where"]
+        offset = 0
+        while True:
+            limit = 1000 if max_items is None else min(1000, max_items - offset)
+            if limit <= 0:
+                return
+            query = urlencode({**params, "$limit": limit, "$offset": offset})
+            rows = json.loads(self.get_bytes(f"{_LOMBARDIA_ROWS}?{query}"))
+            if not isinstance(rows, list) or len(rows) > limit:
+                raise ValueError("Lombardia: pagina Socrata non riconosciuta")
+            for row in rows:
+                yield _lombardia_entry(row, config)
+            if len(rows) < limit:
+                return
+            offset += len(rows)
+
+    def _molise_pages(
+        self, config: JurisdictionConfig, first_url: str, kind: str,
+    ) -> Iterator[CatalogEntry]:
+        url = first_url
+        visited: set[str] = set()
+        while url not in visited:
+            visited.add(url)
+            page = _decode_text_bytes(self.get_bytes(url))
+            yield from _molise_catalog(config, page, url, kind)
+            next_link = re.search(r'<li class="pager-next[^"]*">\s*<a\b[^>]*href="([^"]+)"', page)
+            if not next_link:
+                return
+            url = urljoin(url, html.unescape(next_link[1]))
+            if urlparse(url)._replace(query="", fragment="") != urlparse(first_url)._replace(query="", fragment=""):
+                raise ValueError("Molise: pagina successiva fuori dal catalogo")
+        raise ValueError("Molise: paginazione ripetuta")
+
+    def _burv_annual(self, config: JurisdictionConfig, year: int) -> Iterator[CatalogEntry]:
+        base = urljoin(config.portal_url, "SommarioRicerca.aspx")
+        for code, kind in (("11", "legge"), ("14", "regolamento"), ("16", "statuto")):
+            params = {
+                "storico": "false", "tipo": code, "daData": f"01/01/{year}", "aData": f"31/12/{year}",
+                "oggetto": "", "testo": "", "ente": "", "materia": "", "struttura": "", "numAtto": "",
+                "scaduti": "False",
+            }
+            index = 1
+            while True:
+                url = f"{base}?{urlencode({**params, 'index': index})}"
+                page = _decode_text_bytes(self.get_bytes(url))
+                if index == 1 and "Nessun atto trovato in base ai criteri" in page:
+                    break
+                current = re.search(r'name="navigazione1\$ctl04"[^>]*value="(\d+)"', page)
+                total = re.search(r'class="allPageNum">\s*di\s+(\d+)', page)
+                entries = list(_burv_catalog(config, page, url, kind))
+                if not current or int(current[1]) != index or not total or not entries or index > int(total[1]):
+                    raise ValueError(f"Veneto: paginazione del BURV incoerente ({year}, tipo {code})")
+                yield from entries
+                if index == int(total[1]):
+                    break
+                index += 1
+
+    def _discover_new_regional_catalog(
+        self, config: JurisdictionConfig, since_year: int | None, until_year: int | None, max_items: int | None,
+    ) -> list[CatalogEntry]:
+        if max_items is not None and max_items <= 0:
+            return []
+        start = max(config.min_year or 0, since_year or 0)
+        current_year = datetime.now(timezone.utc).year
+        end = min(current_year, until_year or current_year)
+        if start > end:
+            return []
+
+        if config.adapter == "ars_html":
+            raise ValueError(
+                "Sicilia: il catalogo ARS usa /icaro/ per i risultati, percorso vietato da robots.txt"
+            )
+        if config.adapter == "lombardia_socrata":
+            entries: Iterator[CatalogEntry] = self._discover_lombardia(config, since_year, until_year, max_items)
+        elif config.adapter == "marche_xml":
+            entries = _marche_catalog(self.get_bytes(_MARCHE_XML), config)
+        else:
+            def annual_entries() -> Iterator[CatalogEntry]:
+                for year in range(end, start - 1, -1):
+                    if config.adapter == "burv_html":
+                        yield from self._burv_annual(config, year)
+                    else:
+                        for path, year_field, kind in (
+                            ("leggi_consiglio", "field_data_value", "legge"),
+                            ("regolamenti", "field_date_value", "regolamento"),
+                        ):
+                            query = urlencode({f"{year_field}[value][year]": year})
+                            url = urljoin(config.portal_url, f"{path}?{query}")
+                            yield from self._molise_pages(config, url, kind)
+
+            entries = annual_entries()
+
+        records: dict[str, CatalogEntry] = {}
+        for entry in entries:
+            if entry.doc_date and start <= int(entry.doc_date[:4]) <= end:
+                records.setdefault(entry.item_id, entry)
+                if max_items is not None and len(records) >= max_items:
+                    break
+        return list(records.values())
+
     def discover_catalog(
         self,
         config: JurisdictionConfig,
@@ -1782,6 +2397,11 @@ class RegioniClient:
         until_year: int | None = None,
         max_items: int | None = None,
     ) -> list[CatalogEntry]:
+        if config.adapter == "welex_akn":
+            return self._discover_welex(config, since_year, until_year, max_items)
+        if config.adapter in _NEW_HTML_ADAPTERS or config.slug in _CATALOG_ONLY_ERRORS:
+            return self._discover_new_regional_catalog(config, since_year, until_year, max_items)
+
         if config.adapter == "mfr_xml":
             assert config.mfr_xml is not None
             entries: list[CatalogEntry] = []
@@ -1959,7 +2579,8 @@ class RegioniClient:
                         continue
                     if match := _DEMETRA_NUM_RE.search(label):
                         count += 1
-                        yield _law(config, label, match[1], title.split("<a ")[0], html.unescape(link),
+                        date = re.sub(r"\bfebbario\b", "febbraio", label, flags=re.I)
+                        yield _law(config, date, match[1], title.split("<a ")[0], html.unescape(link),
                                    status="abrogato" if "abrogat" in label.lower() else "vigente")
                 next_page = re.search(r'href="([^"]+)"[^>]+title="Vai alla pagina successiva"', page)
                 if not next_page:
@@ -1980,6 +2601,11 @@ class RegioniClient:
             ):
                 query = parse_qs(urlparse(html.unescape(link)).query)
                 path = query["passo"][0]
+                date = _normalize_iso_date(label)
+                if date and not date.startswith(str(year)):
+                    logger.warning("Skipping inconsistent Abruzzo law for year %s: %s (passo=%s)",
+                                   year, _html_label(label), path)
+                    continue
                 if not re.fullmatch(rf"\.\./abruzzo_lr/{year}/lr\d+\.htm", path, re.I):
                     continue
                 yield _law(config, label, query["numero"][0], title.split("&nbsp;")[0],
@@ -1992,7 +2618,7 @@ class RegioniClient:
                     select = re.search(r"Select\$(\d+)", row)
                     if select and len(cells) == 6 and cells[3] == "Legger":
                         yield _law(config, cells[2], cells[1], cells[5], base,
-                                   status=_normalize_vigenza(cells[4]), results_page=number, row=int(select[1]))
+                                   status=_normalize_vigenza(cells[4]), results_page=number)
                 page_target = "Page$" + str(number + 1)
                 if page_target + "&#39;" not in page:
                     break
@@ -2026,15 +2652,24 @@ class RegioniClient:
                     page = _decode_text_bytes(self._basilicata_post(url, page, year, "Page$" + str(number)))
                 self._basilicata_results = (key, page)
             page = self._basilicata_results[1]
-            raw = self._basilicata_post(url, page, year, "Select$" + str(entry.extra["row"]))
-            # A new row on the portal can change the selection between discovery and fetch.
+            selections = [
+                select[0] for row, cells in _table_rows(page)
+                if len(cells) == 6 and cells[3] == "Legger" and cells[1] == entry.doc_number
+                and _normalize_iso_date(cells[2]) == doc_date and (select := re.search(r"Select\$\d+", row))
+            ]
+            if len(selections) != 1:
+                raise ValueError(f"unexpected Basilicata grid for {entry.item_id}: {len(selections)} matching rows")
+            raw = self._basilicata_post(url, page, year, selections[0])
             detail = _decode_text_bytes(raw).split('id="MainContent_LblLegge"')[-1]
             header = _html_label(detail.split("<body")[-1])[:250]
             match = _DEMETRA_NUM_RE.search(header.replace("n.,", "n. "))
             # The title may cite an older law with a numeric date.
             date = _normalize_iso_date(header[:match.start()]) if match else None
             if not match or match[1] != entry.doc_number or date != entry.doc_date:
-                raise ValueError(f"unexpected Basilicata selection for {entry.item_id}")
+                raise ValueError(
+                    f"unexpected Basilicata selection for {entry.item_id}: "
+                    f"detail date={date}, number={match[1] if match else None}"
+                )
         elif config.adapter == "sardegna_akn" and entry.extra["file_type"] != "AKN":
             raise _MetadataOnly("Sardegna: rendering AKN non disponibile")
         else:
@@ -2049,6 +2684,10 @@ class RegioniClient:
                 raw = self.get_bytes(detail)
                 page = _decode_text_bytes(raw)
                 entry = replace(entry, source_text_url=detail)
+        if config.slug == "lazio" and re.search(
+            r"\blegge abrogata\b|\babrogata dall?['’]art\.", _html_label(page), re.I,
+        ):
+            entry = replace(entry, vigenza_status="abrogato")
         try:
             articles = _law_articles(config.slug, page)
         except (_NoArticles, _MetadataOnly) as exc:
@@ -2063,25 +2702,38 @@ class RegioniClient:
                     raise
                 original = law.source_text_url
                 notice = _html_label(page).lower()
-                status = "abrogato" if "legge abrogata" in notice or "abrogata da" in notice else "storico"
-            elif config.slug == "umbria" and "abrogazione" in page.lower():
-                # Both the print and interactive views link to the earliest version.
-                links = re.findall(r'href="(\?[^"]*datafine=\d{8})"', html.unescape(page))
+                status = "abrogato" if entry.vigenza_status == "abrogato" or "abrogata da" in notice else "storico"
+            elif config.slug == "umbria":
                 params = parse_qs(urlparse(url).query)
-                if not links or not (params.keys() & {"id", "file"}):
+                if not (params.keys() & {"id", "file"}):
                     raise
-                original = urljoin(url, min(links, key=lambda link: link[-8:]))
-                query = parse_qs(urlparse(original).query)
-                query.pop("datafine", None)
-                if query != params:
-                    raise ValueError("unexpected Umbria historical link") from exc
-                status = "abrogato"
+                versions: dict[str, str] = {}
+                for link in re.findall(r"""href=["'](\?[^"']+)["']""", html.unescape(page), re.I):
+                    query = parse_qs(urlparse(link).query)
+                    cutoff = query.pop("datafine", [])
+                    if not cutoff:
+                        continue
+                    if query != params or len(cutoff) != 1 or not re.fullmatch(r"\d{8}", cutoff[0]):
+                        raise ValueError("unexpected Umbria historical link") from exc
+                    versions[cutoff[0]] = urljoin(url, link)
+                if not versions:
+                    raise
+                status = entry.vigenza_status
+                # The interactive view marks a wholly repealed act immediately after its anchor.
+                if re.search(
+                    r"""id=["']LeggeRegionale\d+["']>\s*</a>\s*<div[^>]*>\s*"""
+                    r"""<span\b[^>]*\btitle=["'][^"']*\(abrogato\)""", page, re.I,
+                ):
+                    status = "abrogato"
+                original = versions[min(versions) if status == "abrogato" else max(versions)]
             else:
                 raise
             raw = self.get_bytes(original)
             articles = _law_articles(config.slug, _decode_text_bytes(raw))
-            entry = replace(entry, source_text_url=original, vigenza_status=status,
-                            extra={**entry.extra, "version": "originale"})
+            extra = entry.extra
+            if config.slug == "lazio" or status == "abrogato":
+                extra = {**extra, "version": "originale"}
+            entry = replace(entry, source_text_url=original, vigenza_status=status, extra=extra)
         if config.slug == "friuli-venezia-giulia" and len(articles) == 1 and articles[0][0] == "unico":
             if re.match(r"\(\s*ABROGATO\s*\)", articles[0][1], re.I):
                 target = re.search(r"""title="TESTO STORICO" href="javascript:__doPostBack\('([^']+)'""",
@@ -2171,10 +2823,12 @@ class RegioniClient:
             page = _decode_text_bytes(self.post_bytes(search_url, payload))
             total = re.search(r"La ricerca ha prodotto\s+(\d+)", page)
             before = len(entries)
-            for _ in range(200):
+            raw_count = 0
+            for page_number in range(1, 201):
                 page_entries, next_url = parse_akm_search_results(page, portal.base_url, config)
                 added = False
                 for item in page_entries:
+                    raw_count += 1
                     if item.doc_date and int(item.doc_date[:4]) != year:
                         raise ValueError(f"unexpected {config.name} catalog entry for {year}: {item.urn}")
                     if item.urn not in seen_urns:
@@ -2186,14 +2840,37 @@ class RegioniClient:
                 if not next_url or not added:
                     break
                 page = _decode_text_bytes(self.get_bytes(next_url))
-            if total and int(total[1]) != len(entries) - before:
-                raise ValueError(f"incomplete {config.name} catalog for {year}")
+            unique_count = len(entries) - before
+            if total and int(total[1]) != unique_count:
+                if not next_url and int(total[1]) == raw_count:
+                    logger.warning(
+                        "%s catalog for %d contains duplicate URNs: declared=%s, rows=%d, unique=%d",
+                        config.name, year, total[1], raw_count, unique_count,
+                    )
+                else:
+                    raise ValueError(
+                        f"incomplete {config.name} catalog for {year}: declared={total[1]}, "
+                        f"unique URNs={unique_count}, last page={page_number}"
+                    )
             if not total and (next_url or len(entries) == before):
                 if not re.search(r"Nessun[oa]? (?:risultat[oi]|document[oi])", _html_label(page), re.I):
                     raise ValueError(f"unverified {config.name} catalog for {year}")
         return entries
 
     def fetch_and_parse(self, entry: CatalogEntry, config: JurisdictionConfig) -> ParsedAct:
+        if config.adapter == "welex_akn":
+            xml_url = _WELEX_API + "document?" + urlencode({"uri": entry.extra["expression_uri"]})
+            if entry.source_text_url != xml_url:
+                raise ValueError(f"URL del testo Welex non riconosciuto: {entry.item_id}")
+            return _parse_welex_akn(self.get_bytes(xml_url), entry)
+        if config.slug in _CATALOG_ONLY_ERRORS:
+            raise _MetadataOnly(_CATALOG_ONLY_ERRORS[config.slug])
+        if config.adapter in _NEW_HTML_ADAPTERS:
+            url = entry.source_text_url
+            expected_host = "w3.ars.sicilia.it" if config.adapter == "ars_html" else urlparse(config.portal_url).hostname
+            if not url or urlparse(url).hostname != expected_host:
+                raise ValueError(f"URL del testo non riconosciuto per {entry.item_id}")
+            return _new_html_act(config, entry, self.get_bytes(url))
         if config.min_year is not None:
             return self._fetch_law(config, entry)
 
@@ -2253,6 +2930,16 @@ class RegioniClient:
             if parsed.articles:
                 return parsed
             page = _decode_text_bytes(html_bytes)
+            empty_body = re.search(r'id="doc_tes_contenuto">\s*</div>', page)
+            attachment_only = False
+            if empty_body and 'id="doc_tes_annessi"' in page:
+                annexes = page.split('id="doc_tes_annessi"', 1)[1].split('id="doc_piede"', 1)[0]
+                for href in re.findall(r"""href=["']([^"']+)["']""", annexes, re.I):
+                    link_parts = urlparse(html.unescape(href))
+                    paths = [link_parts.path, *parse_qs(link_parts.query).get("pg", [])]
+                    if any(path.lower().endswith((".doc", ".docx", ".pdf")) for path in paths):
+                        attachment_only = True
+                        break
             # Some repeals are recorded only in the editorial note under a "vigente" banner.
             repealed = parsed.vigenza_status == "abrogato" or bool(
                 re.search(r'class="ndr_mod"[^>]*>\s*\(Legge abrogata da', page, re.I)
@@ -2279,9 +2966,11 @@ class RegioniClient:
                                              bur_date=historic.bur_date, bur_number=historic.bur_number,
                                              raw_sha256=historic.raw_sha256)
                         return replace(historic, entry=resolved, akn_xml=xml, vigenza_status="abrogato")
-                elif re.search(r'id="doc_tes_contenuto">\s*</div>', page):
+                elif empty_body and not attachment_only:
                     raise _MetadataOnly("Demetra: testo abrogato senza originale")
-            if "Documento Finanziario:" in page and re.search(r'id="doc_tes_contenuto">\s*</div>', page):
+            if attachment_only:
+                raise _MetadataOnly("Demetra: testo disponibile solo come allegato DOC/PDF")
+            if empty_body and "Documento Finanziario:" in page:
                 raise _MetadataOnly("Demetra: documento finanziario senza articolato")
             raise ValueError(f"no extractable articles for {entry.item_id}")
 
@@ -2640,6 +3329,12 @@ def archive(
                     acquired_this_run[slug] += int(text_complete)
                     db.commit()
                 except _MetadataOnly as exc:
+                    if config.slug in _CATALOG_ONLY_ERRORS or config.adapter in _NEW_HTML_ADAPTERS:
+                        db.execute(
+                            "UPDATE acts SET bur_date=?, bur_number=?, metadata_json=? WHERE item_id=?",
+                            (entry.extra.get("bur_date"), entry.extra.get("bur_number"),
+                             json.dumps(entry.extra, ensure_ascii=False), entry.item_id),
+                        )
                     db.execute(
                         "UPDATE acts SET status='metadata_only', text_complete=0, error=?, updated_at=? WHERE item_id=?",
                         (str(exc), _utc_now(), entry.item_id),
@@ -2836,7 +3531,7 @@ def reconcile_with_s3(
         reg_rows = reg_db.execute(
             "SELECT item_id, jurisdiction, ente_slug, urn, doc_date, doc_number, "
             "title, act_type, bur_date, bur_number, raw_relative_path "
-            "FROM acts WHERE status='complete'"
+            "FROM acts WHERE status='complete' OR (status='metadata_only' AND jurisdiction IN ('lombardia','marche'))"
         ).fetchall()
 
         by_urn: dict[str, list[sqlite3.Row]] = {}
