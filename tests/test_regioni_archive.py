@@ -20,6 +20,7 @@ from italia_corpus.regioni_archive import (
     JurisdictionConfig,
     ParsedAct,
     RegioniClient,
+    _MetadataOnly,
     archive,
     build_akn3_xml,
     clean_arianna_rest_text,
@@ -986,3 +987,143 @@ def test_basilicata_word_index_without_summary_heading() -> None:
     config = JURISDICTIONS["basilicata"]
     law, = client.discover_catalog(config, since_year=2025, until_year=2025)
     assert client.fetch_and_parse(law, config).articles == [("1", "1. Testo regionale."), ("2", "Altro.")]
+
+
+def test_historical_catalog_punctuation_and_count() -> None:
+    page = _WAVE_TWO["abruzzo"][0].replace("17 febbraio 2025", "28 settembre, 2001").replace("/2025/", "/2001/")
+    law, = _PortalClient([page]).discover_catalog(JURISDICTIONS["abruzzo"], since_year=2001, until_year=2001)
+    assert law.doc_date == "2001-09-28"
+    page = _WAVE_TWO["campania"][1].replace("17 febbraio 2025, n. 1", "1 febbraio 1980, n . 9")
+    config = JURISDICTIONS["campania"]
+    client = _PortalClient(["Home", "Totale documenti 1" + page])
+    law, = client.discover_catalog(config, since_year=1980, until_year=1980)
+    assert law.doc_number == "9"
+    with pytest.raises(ValueError, match="incomplete Campania"):
+        _PortalClient(["Home", "Totale documenti 2" + page]).discover_catalog(config, since_year=1980, until_year=1980)
+
+
+def test_puglia_inconsistent_year_keeps_other_laws(caplog: pytest.LogCaptureFixture) -> None:
+    page = _WAVE_TWO["puglia"][1]
+    mismatch = page.replace("17/02/2025", "01/01/2026").replace("<td>1</td>", "<td>33</td>")
+    client = _PortalClient([_VIEWSTATE, mismatch + page])
+    law, = client.discover_catalog(JURISDICTIONS["puglia"], since_year=2025, until_year=2025)
+    assert law.doc_number == "1"
+    assert "33/2025" in caplog.text
+
+
+@pytest.mark.parametrize("slug", ["sardegna", "friuli-venezia-giulia", "basilicata"])
+def test_explicit_single_article(slug: str) -> None:
+    pages = _WAVE_TWO[slug]
+    detail = pages[-1].replace("Art. 1", "Articolo unico").replace("Articolo 1", "Articolo Unico")
+    if slug == "basilicata":
+        detail = detail.replace("n. 1</p>", "n. 1</p><p>Modifiche alla L.R. 7-8-1986, n. 14</p>")
+    client = _PortalClient([*pages[:-1], detail])
+    config = JURISDICTIONS[slug]
+    law, = client.discover_catalog(config, since_year=2025, until_year=2025)
+    act = client.fetch_and_parse(law, config)
+    assert act.articles[0][0] == "unico"
+    assert "Testo regionale." in act.articles[0][1]
+
+
+@pytest.mark.parametrize(("slug", "detail"), [
+    ("basilicata", '<span id="MainContent_LblLegge"><body><p>Legge regionale 17 febbraio 2025, n. 1</p>'
+                   '<p>Il testo della legge è allegato in formato PDF.</p></body></span>'),
+    ("campania", '<div id="document">La presente legge è stata abrogata</div><li class="pdf">Testo PDF</li>'),
+])
+def test_pdf_without_articles(slug: str, detail: str) -> None:
+    client = _PortalClient([*_WAVE_TWO[slug][:-1], detail])
+    config = JURISDICTIONS[slug]
+    law, = client.discover_catalog(config, since_year=2025, until_year=2025)
+    with pytest.raises(_MetadataOnly, match="PDF"):
+        client.fetch_and_parse(law, config)
+
+
+def test_lazio_history_matches_urn_and_uses_historical_id() -> None:
+    catalog, text = _WAVE_TWO["lazio"]
+    historical = catalog.replace("vigente", "storico").replace("id=5", "id=39")
+    notice = "<div id='contenuto_legge'>Note: Legge abrogata</div>"
+    config = JURISDICTIONS["lazio"]
+    client = _PortalClient([catalog, notice, historical, text, notice, text])
+    law, = client.discover_catalog(config, since_year=2025, until_year=2025)
+    for _ in range(2):
+        act = client.fetch_and_parse(law, config)
+        assert act.entry.source_page_url == law.source_page_url
+        assert client.urls[-1].endswith("id=39&sv=storico")
+        assert act.vigenza_status == "abrogato"
+        assert b"regional_original" in act.akn_xml
+    assert len(client.urls) == 6
+    with pytest.raises(_MetadataOnly):
+        _PortalClient([notice, historical.replace("17 febbraio", "18 febbraio")]).fetch_and_parse(law, config)
+
+
+def test_umbria_repeal_follows_earliest_version_only_for_same_law() -> None:
+    catalog, text = _WAVE_TWO["umbria"]
+    notice = """Abrogazione <a href="?id=42&amp;v=FI&amp;m=5&amp;datafine=20260412"></a>
+        <a href="?id=42&amp;v=FI&amp;m=5&amp;datafine=20250303"></a>"""
+    client = _PortalClient([catalog, notice, text])
+    config = JURISDICTIONS["umbria"]
+    law, = client.discover_catalog(config, since_year=2025, until_year=2025)
+    act = client.fetch_and_parse(law, config)
+    assert client.urls[-1].endswith("&datafine=20250303")
+    assert act.vigenza_status == "abrogato"
+    assert b"regional_original" in act.akn_xml
+    with pytest.raises(ValueError, match="unexpected Umbria"):
+        _PortalClient([notice.replace("id=42", "id=43")]).fetch_and_parse(law, config)
+
+
+def test_lexview_repealed_single_article_uses_historical_postback() -> None:
+    catalog, text = _WAVE_TWO["friuli-venezia-giulia"]
+    notice = _VIEWSTATE + """<div class="articolo">Articolo unico<p>( ABROGATO )</p></div>
+        <a title="TESTO STORICO" href="javascript:__doPostBack('history','')"></a>"""
+    client = _PortalClient([catalog, notice, text.replace("Art. 1", "Articolo unico")])
+    config = JURISDICTIONS["friuli-venezia-giulia"]
+    law, = client.discover_catalog(config, since_year=2025, until_year=2025)
+    act = client.fetch_and_parse(law, config)
+    assert act.articles == [("unico", "1. Testo regionale.")]
+    assert act.vigenza_status == "abrogato"
+    with pytest.raises(ValueError, match="did not return"):
+        _PortalClient([notice, notice]).fetch_and_parse(law, config)
+
+
+def test_demetra_editorial_repeal_and_empty_financial_acts() -> None:
+    config = JURISDICTIONS["emilia-romagna"]
+    entries, _ = parse_demetra_search_results(DEMETRA_SEARCH_HTML, config.portal_url, config)
+    empty = '<div id="doc_tes_contenuto">  </div>'
+    notice = '<div id="NIR_tes_tipo">Documento vigente</div><p class="ndr_mod">(Legge abrogata da ...)</p>' + empty
+    link = '<a href="articolo?urn=er:assemblealegislativa:legge:2025;12&amp;dl=LR/12.xml">Testo orig.</a>'
+    client = _PortalClient([notice + link, DEMETRA_ARTICLE_HTML.decode()])
+    assert client.fetch_and_parse(entries[0], config).vigenza_status == "abrogato"
+    for page in [notice, "Documento Finanziario: Testo Coordinato" + empty]:
+        with pytest.raises(_MetadataOnly):
+            _PortalClient([page]).fetch_and_parse(entries[0], config)
+    with pytest.raises(ValueError, match="no extractable articles"):
+        _PortalClient([empty]).fetch_and_parse(entries[0], config)
+
+
+def test_liguria_failed_document_load_only() -> None:
+    config = JURISDICTIONS["liguria"]
+    assert config.akm_portal
+    entries, _ = parse_akm_search_results(LIGURIA_SEARCH_HTML, config.akm_portal.base_url, config)
+    with pytest.raises(_MetadataOnly):
+        _PortalClient(["1 caricamento del documento fallito: verificare il percorso"]).fetch_and_parse(entries[0], config)
+    with pytest.raises(ValueError, match="no .akm download"):
+        _PortalClient(["<html>Unexpected</html>"]).fetch_and_parse(entries[0], config)
+
+
+def test_basilicata_header_punctuation_and_bracketed_repeal() -> None:
+    pages = _WAVE_TWO["basilicata"]
+    detail = pages[-1].replace("n. 1", "n., 1").replace("Articolo 1", "[Articolo 1")
+    client = _PortalClient([*pages[:-1], detail])
+    config = JURISDICTIONS["basilicata"]
+    law, = client.discover_catalog(config, since_year=2025, until_year=2025)
+    assert client.fetch_and_parse(law, config).articles == [("1", "1. Testo regionale.")]
+
+
+def test_lazio_abrogata_dall_article_note() -> None:
+    catalog, text = _WAVE_TWO["lazio"]
+    historical = catalog.replace("vigente", "storico").replace("id=5", "id=39")
+    notice = "<div id='contenuto_legge'>Pubblicata sul BUR e abrogata dall'art. 30</div>"
+    client = _PortalClient([catalog, notice, historical, text])
+    config = JURISDICTIONS["lazio"]
+    law, = client.discover_catalog(config, since_year=2025, until_year=2025)
+    assert client.fetch_and_parse(law, config).vigenza_status == "abrogato"

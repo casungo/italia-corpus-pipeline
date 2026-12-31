@@ -134,6 +134,12 @@ Legenda colonne:
 
 ---
 
+### Verifica degli atti storici
+
+- Per le leggi abrogate, ALUmbria collega le versioni per data. Il Lazio assegna ID diversi al testo coordinato e a quello storico, da abbinare per data e numero. LexView consente di richiamare il testo storico dell’articolo unico abrogato. Demetra può segnalare l’abrogazione nella nota redazionale anche quando indica «Documento vigente».
+- Restano solo i metadati quando manca un articolato consultabile. Tra i casi verificati figurano la L.R. Basilicata 34/1987 e la L.R. Campania 16/2024 (testo solo in PDF), oltre a documenti finanziari di Demetra con corpo vuoto. Le schede prive di testo restano riprovabili.
+- Bussola elenca le leggi pugliesi 32 e 33 del 2022 con data 01/01/2023. Il testo riporta invece 1 gennaio 2022. Il parser segnala e salta le date incompatibili con l’anno della ricerca per evitare di assegnare un URN incerto.
+
 ## 5. Rischi, limiti e gap non copribili automaticamente
 
 1. **WAF e blocchi anti-bot (non aggirabili)**:

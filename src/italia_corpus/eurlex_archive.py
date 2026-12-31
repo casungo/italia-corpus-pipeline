@@ -73,6 +73,7 @@ _ACTS_MIGRATIONS = (
     ("sector", "TEXT"),
     ("base_celex", "TEXT"),
     ("ecli", "TEXT"),
+    ("retry_at", "TEXT"),
 )
 TREATY_YEAR = 2016
 TREATY_CELEXES = (
@@ -1700,6 +1701,7 @@ def eurlex_act_results(
     pacer: EurlexRequestPacer,
     *,
     deadline_monotonic: float | None = None,
+    failure_streak: list[str] | None = None,
 ) -> Iterator[tuple[dict, dict | None, Exception | None, bool]]:
     sessions = threading.local()
     created_clients: list[EurlexClient] = []
@@ -1727,12 +1729,13 @@ def eurlex_act_results(
         with ThreadPoolExecutor(max_workers=workers) as pool:
             pending: dict[Future[tuple[dict | None, Exception | None]], dict] = {}
             position = 0
-            failures = 0
+            if failure_streak is None:
+                failure_streak = []
             deadline_reached = False
             disk_low = False
             while position < len(entries) or pending:
                 while (
-                    failures < 3
+                    len(failure_streak) < 3
                     and not deadline_reached
                     and not disk_low
                     and position < len(entries)
@@ -1763,10 +1766,13 @@ def eurlex_act_results(
                     if isinstance(error, _DeadlineReached):
                         deadline_reached = True
                         continue
+                    # Once tripped, drain in-flight results without resetting the breaker.
                     if error is not None and not isinstance(error, NonTextualEurlexAct):
-                        failures += 1
+                        failure_streak.append(entry["celex"])
+                    elif len(failure_streak) < 3:
+                        failure_streak.clear()
                     drained = not pending and (
-                        position == len(entries) or failures >= 3 or deadline_reached or disk_low
+                        position == len(entries) or len(failure_streak) >= 3 or deadline_reached or disk_low
                     )
                     yield entry, record, error, drained
     finally:
@@ -1868,7 +1874,7 @@ def _load_existing_acts(db: sqlite3.Connection, celexes: list[str]) -> dict[str,
         batch = celexes[start : start + 500]
         placeholders = ",".join("?" for _ in batch)
         for row in db.execute(
-            f"SELECT celex, status, target_celex, record FROM acts WHERE celex IN ({placeholders})",
+            f"SELECT celex, status, target_celex, record, retry_at FROM acts WHERE celex IN ({placeholders})",
             batch,
         ):
             existing[row["celex"]] = row
@@ -1948,7 +1954,7 @@ def archive(
         pacer = EurlexRequestPacer(deadline_monotonic=deadline_monotonic)
         db = _database(destination)
         stopped = False
-        discovery_failed = False
+        incomplete_windows = False
         stopped_by_deadline = False
         final_phase = "interrupted"
         window: dict[str, str | int] = {}
@@ -1976,10 +1982,20 @@ def archive(
                     "SELECT doc_type, year, status, checked_at, include_repealed FROM windows"
                 )
             }
+            failure_streak: list[str] = []
+            retry_cutoff = datetime.now(timezone.utc).isoformat()
+            retry_windows = {
+                (row["doc_type"], row["year"])
+                for row in db.execute(
+                    "SELECT DISTINCT doc_type, year FROM acts WHERE status='failed' "
+                    "AND (retry_at IS NULL OR retry_at <= ? OR ?)",
+                    (retry_cutoff, verify),
+                )
+            }
             stale_windows = [
                 (doc_type, year)
                 for doc_type, year in tasks
-                if not _window_is_fresh(
+                if (doc_type, year) in retry_windows or not _window_is_fresh(
                     prior_windows.get((doc_type, year)),
                     year,
                     current_year,
@@ -2071,7 +2087,7 @@ def archive(
                         try:
                             entries = grouped_entries[year]
                             if isinstance(entries, str):
-                                discovery_failed = True
+                                incomplete_windows = True
                                 db.execute(
                                     "INSERT OR REPLACE INTO windows "
                                     "(doc_type, year, status, checked_at, error, include_repealed) "
@@ -2138,6 +2154,13 @@ def archive(
                                 existing = existing_map.get(entry["celex"])
                                 if existing is not None:
                                     if (
+                                        existing["status"] == "failed"
+                                        and existing["target_celex"] == entry["target_celex"]
+                                        and not verify
+                                        and (existing["retry_at"] or "") > retry_cutoff
+                                    ):
+                                        continue
+                                    if (
                                         existing["status"] == "non_textual"
                                         and existing["target_celex"] == entry["target_celex"]
                                     ):
@@ -2169,7 +2192,7 @@ def archive(
                                 else time.monotonic()
                             )
                             progress_items = 0
-                            failures = 0
+                            blocking_error = False
                             first_error: str | None = None
                             uncommitted = 0
                             processed = 0
@@ -2179,6 +2202,7 @@ def archive(
                                 pending_entries,
                                 workers,
                                 pacer,
+                                failure_streak=failure_streak,
                                 deadline_monotonic=deadline_monotonic,
                             ):
                                 processed += 1
@@ -2219,23 +2243,38 @@ def archive(
                                     )
                                     uncommitted += 1
                                 except Exception as exc:
-                                    if not failures:
+                                    isolated_500 = (
+                                        isinstance(exc, requests.HTTPError)
+                                        and exc.response is not None and exc.response.status_code == 500
+                                    )
+                                    if not isolated_500:
+                                        blocking_error = True
+                                    if first_error is None:
                                         first_error = str(exc)
-                                    failures += 1
+                                    retry_at = (
+                                        (datetime.now(timezone.utc) + timedelta(days=1)).isoformat()
+                                        if isolated_500 else None
+                                    )
                                     db.execute(
                                         """INSERT OR REPLACE INTO acts
                                            (celex, doc_type, year, target_celex, consolidated_date,
                                             status, record, error, in_force, end_of_validity,
-                                            sector, base_celex, ecli)
-                                           VALUES (?,?,?,?,?,'failed',NULL,?,?,?,?,?,?)""",
+                                            sector, base_celex, ecli, retry_at)
+                                           VALUES (?,?,?,?,?,'failed',NULL,?,?,?,?,?,?,?)""",
                                         (
                                             entry["celex"], doc_type, year, entry["target_celex"],
                                             entry.get("consolidated_date"), str(exc),
                                             entry.get("in_force"), entry.get("end_of_validity"),
                                             entry.get("sector") or TYPE_SECTORS[doc_type],
-                                            entry.get("base_celex"), entry.get("ecli"),
+                                            entry.get("base_celex"), entry.get("ecli"), retry_at,
                                         ),
                                     )
+                                    if len(failure_streak) >= 3:
+                                        # Persist the outage with the failure, before draining workers.
+                                        db.executemany(
+                                            "UPDATE acts SET retry_at=NULL WHERE celex=?",
+                                            [(celex,) for celex in failure_streak],
+                                        )
                                     db.commit()
                                     uncommitted = 0
                                     logger.error("EUR-Lex act %s failed: %s", entry["celex"], exc)
@@ -2246,16 +2285,17 @@ def archive(
                                 if progress_items >= 25 or time.monotonic() - progress_at >= 5:
                                     progress_at = progress("acquiring", **window)
                                     progress_items = 0
-                                if failures >= 3 and drained:
+                                if len(failure_streak) >= 3 and drained:
                                     break
                             if uncommitted:
                                 db.commit()
-                            deadline_stopped = processed < len(pending_entries) and failures < 3
+                            outage = len(failure_streak) >= 3
+                            deadline_stopped = processed < len(pending_entries) and not outage
                             if deadline_stopped:
                                 stopped_by_deadline = True
-                            stopped = limited or deadline_stopped
-                            if (not limited and not deadline_stopped) or first_error:
-                                status = "partial" if (failures or deadline_stopped) else "complete"
+                            stopped = limited or deadline_stopped or outage
+                            if not stopped or first_error is not None:
+                                status = "partial" if blocking_error or stopped else "complete"
                                 db.execute(
                                     "UPDATE windows SET status=?, checked_at=?, error=?, "
                                     "include_repealed=CASE WHEN ? THEN 1 ELSE include_repealed END "
@@ -2266,8 +2306,8 @@ def archive(
                                     ),
                                 )
                                 db.commit()
-                            if failures:
-                                stopped = True
+                            if blocking_error:
+                                incomplete_windows = True
                         except Exception as exc:
                             db.execute(
                                 "INSERT OR REPLACE INTO windows "
@@ -2291,7 +2331,7 @@ def archive(
                         fut.cancel()
                     prefetch_pool.shutdown(wait=True, cancel_futures=True)
 
-            stopped = stopped or discovery_failed
+            stopped = stopped or incomplete_windows
             summary = {
                 "checked_at": datetime.now(timezone.utc).isoformat(),
                 "pid": os.getpid(),

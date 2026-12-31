@@ -20,6 +20,8 @@ import logging
 import os
 import re
 import sqlite3
+import subprocess
+import tempfile
 import time
 import xml.etree.ElementTree as ET
 from collections.abc import Iterator
@@ -40,12 +42,7 @@ logger = logging.getLogger(__name__)
 SENATO_SPARQL_URL = "https://dati.senato.it/sparql"
 CAMERA_ELIDL_SPARQL_URL = "https://dati.camera.it/eli-dl-lab/parl-consolidato/query"
 CAMERA_LEGACY_SPARQL_URL = "https://dati.camera.it/sparql"
-SENATO_AKN_GITHUB_API = (
-    "https://api.github.com/repos/SenatoDellaRepubblica/AkomaNtosoBulkData/contents"
-)
-SENATO_AKN_TREES_API = (
-    "https://api.github.com/repos/SenatoDellaRepubblica/AkomaNtosoBulkData/git/trees"
-)
+SENATO_AKN_REPO = "https://github.com/SenatoDellaRepubblica/AkomaNtosoBulkData.git"
 SENATO_AKN_RAW_BASE = (
     "https://raw.githubusercontent.com/SenatoDellaRepubblica/AkomaNtosoBulkData/master"
 )
@@ -372,6 +369,7 @@ class ParlamentoClient:
         self.timeout = timeout
         self.request_interval = request_interval
         self._last_request = 0.0
+        self._akn_paths: dict[str, list[str]] | None = None
 
     def _pace(self) -> None:
         if self.request_interval <= 0:
@@ -800,54 +798,31 @@ class ParlamentoClient:
             last_vot_uri = page_max_vot
         return out
 
-    def _list_git_tree_akn(
-        self,
-        *,
-        tree_sha: str,
-        atto_dir: str,
-        legislature: int,
-        id_fase: str,
-        doc_type: str,
-        prefix: str = "",
-    ) -> list[dict[str, str]]:
-        self._pace()
-        resp = self.session.get(f"{SENATO_AKN_TREES_API}/{tree_sha}", timeout=self.timeout)
-        if resp.status_code == 404:
-            return []
-        resp.raise_for_status()
-        payload = resp.json()
-        if payload.get("truncated"):
-            raise RuntimeError(
-                f"Git Trees API returned truncated=True for {atto_dir}/{doc_type} "
-                f"(tree_sha={tree_sha}, prefix={prefix!r})"
+    def _index_akn_paths(self) -> dict[str, list[str]]:
+        # GitHub truncates the recursive repository tree before the latest legislatures.
+        paths: dict[str, list[str]] = {}
+        with tempfile.TemporaryDirectory() as repo:
+            subprocess.run(
+                ["git", "clone", "--quiet", "--bare", "--depth=1", "--filter=blob:none",
+                 "--branch=master", SENATO_AKN_REPO, repo],
+                check=True, timeout=300,
             )
-        found: list[dict[str, str]] = []
-        for item in payload.get("tree", []):
-            item_path = str(item.get("path", ""))
-            item_type = item.get("type")
-            rel_item = f"{prefix}/{item_path}" if prefix else item_path
-            if item_type == "blob" and item_path.endswith(".akn.xml"):
-                found.append(
-                    {
-                        "legislature": str(legislature),
-                        "id_fase": str(id_fase),
-                        "doc_type": doc_type,
-                        "filename": rel_item,
-                        "download_url": f"{SENATO_AKN_RAW_BASE}/{atto_dir}/{doc_type}/{rel_item}",
-                    }
-                )
-            elif item_type == "tree" and item.get("sha"):
-                found.extend(
-                    self._list_git_tree_akn(
-                        tree_sha=str(item["sha"]),
-                        atto_dir=atto_dir,
-                        legislature=legislature,
-                        id_fase=id_fase,
-                        doc_type=doc_type,
-                        prefix=rel_item,
-                    )
-                )
-        return found
+            # Stream the million-path inventory and keep only relative AKN paths.
+            with subprocess.Popen(
+                ["git", "ls-tree", "-r", "--name-only", "HEAD"], cwd=repo,
+                stdout=subprocess.PIPE, text=True, encoding="utf-8",
+            ) as tree:
+                assert tree.stdout is not None
+                for line in tree.stdout:
+                    path = line.rstrip("\n")
+                    if path.endswith(".akn.xml"):
+                        leg, act, relative = path.split("/", 2)
+                        paths.setdefault(f"{leg}/{act}", []).append(relative)
+                if tree.wait():
+                    raise RuntimeError("Incomplete Senato Git tree")
+        if not paths:
+            raise RuntimeError("Empty Senato AKN inventory")
+        return paths
 
     def list_senato_akn_files(
         self,
@@ -856,39 +831,21 @@ class ParlamentoClient:
         *,
         doc_types: tuple[str, ...] = DEFAULT_AKN_DOC_TYPES,
     ) -> list[dict[str, str]]:
-        """List available .akn.xml files in SenatoDellaRepubblica/AkomaNtosoBulkData for an act.
-
-        Uses the Git Trees API (up to 100,000 entries per tree, explicit ``truncated`` check)
-        instead of the Contents API (which silently caps directory listings at 1,000 files).
-        """
+        """Index the repository once, then look up each act by its existing cursor."""
+        if self._akn_paths is None:
+            self._akn_paths = self._index_akn_paths()
         atto_dir = f"Leg{legislature}/Atto{int(id_fase):08d}"
-        self._pace()
-        resp = self.session.get(f"{SENATO_AKN_GITHUB_API}/{atto_dir}", timeout=self.timeout)
-        if resp.status_code == 404:
-            return []
-        resp.raise_for_status()
-        entries = resp.json()
-        if not isinstance(entries, list):
-            return []
-        found: list[dict[str, str]] = []
-        for entry in entries:
-            if entry.get("type") != "dir":
-                continue
-            doc_type = str(entry.get("name", ""))
-            if doc_type not in doc_types:
-                continue
-            tree_sha = str(entry.get("sha") or "").strip()
-            if not tree_sha:
-                raise RuntimeError(f"Missing tree SHA for {atto_dir}/{doc_type}")
-            found.extend(
-                self._list_git_tree_akn(
-                    tree_sha=tree_sha,
-                    atto_dir=atto_dir,
-                    legislature=legislature,
-                    id_fase=id_fase,
-                    doc_type=doc_type,
-                )
-            )
+        found = []
+        for relative in self._akn_paths.get(atto_dir, ()):
+            doc_type, _, filename = relative.partition("/")
+            if doc_type in doc_types and filename:
+                found.append({
+                    "legislature": str(legislature),
+                    "id_fase": str(id_fase),
+                    "doc_type": doc_type,
+                    "filename": filename,
+                    "download_url": f"{SENATO_AKN_RAW_BASE}/{atto_dir}/{relative}",
+                })
         return found
 
     def download_bytes(self, url: str) -> bytes:

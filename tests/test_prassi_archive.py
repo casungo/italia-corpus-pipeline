@@ -417,29 +417,42 @@ def test_guidance_indexes(
         assert item["metadata"]["version"] == "bozza"
 
 
-def test_technical_files_cache_and_truncation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_technical_files_cache_and_failed_refresh(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import requests
+
     source = "italia-regole-tecniche"
     url = prassi._START[source][0]
     monkeypatch.setitem(prassi._START, source, [url])
     raw = "https://raw.githubusercontent.com/italia/cad-docs/rev/_rst/art1.rst"
-    tree = {
-        "sha": "rev",
-        "truncated": False,
-        "tree": [
-            {"path": "_rst/art1.rst", "type": "blob", "sha": "first"},
-            {"path": "_rst/a.pdf", "type": "blob", "sha": "ignore"},
-        ],
-    }
-    client = _FakePrassiClient({url: json.dumps(tree), raw: "Articolo 1"})
+    client = _FakePrassiClient({raw: "Articolo 1"})
+    blobs = [("_rst/art1.rst", "first"), ("_rst/a.pdf", "ignore")]
+    monkeypatch.setattr(client, "technical_tree", lambda repo: ("rev", blobs))
     assert not archive(tmp_path, sources=(source,), client=client)["errors"]
     client.failing = {raw}
     assert not archive(tmp_path, sources=(source,), client=client)["errors"]
     (item,) = iter_records(tmp_path)
     assert item["text_complete"] and item["text"] == "Articolo 1"
-    client.payloads[url] = json.dumps({**tree, "truncated": True})
+
+    def forbidden(url):
+        raise requests.HTTPError("403 rate limit exceeded")
+
+    blobs[0] = ("_rst/art1.rst", "changed")
+    monkeypatch.setattr(client, "fetch_text", forbidden)
     assert archive(tmp_path, sources=(source,), client=client)["errors"]
+    assert list(iter_records(tmp_path)) == [item]
+
+
+def test_technical_tree_uses_git_for_saved_api_cursor(monkeypatch):
+    commands = []
+    client = PrassiClient()
+    monkeypatch.setattr(prassi.subprocess, "run", lambda args, **kw: commands.append(args))
+    outputs = iter([b"rev\n", b"100644 blob abc\t_rst/art1.rst\0"])
+    monkeypatch.setattr(prassi.subprocess, "check_output", lambda *a, **kw: next(outputs))
+    url = "https://api.github.com/repos/italia/cad-docs/git/trees/HEAD?recursive=1"
+    (record,) = prassi._technical_files(client, url)
+    assert "https://github.com/italia/cad-docs.git" in commands[0]
+    assert record["metadata"]["blob"] == "abc"
+    assert record["download_urls"] == ["https://raw.githubusercontent.com/italia/cad-docs/rev/_rst/art1.rst"]
 
 
 @pytest.mark.parametrize(

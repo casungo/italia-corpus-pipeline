@@ -536,7 +536,7 @@ def fetch_opendata_missing(
         existing_rows = {
             (row[0], row[1]): row
             for row in db.execute(
-                "SELECT code, publication_date, status, checked_at, xml_path, xml_sha256 FROM acts"
+                "SELECT code, publication_date, status, checked_at, xml_path, xml_sha256, error FROM acts"
             ).fetchall()
         }
         for key, (entry, is_abrogati_only) in targets.items():
@@ -545,7 +545,7 @@ def fetch_opendata_missing(
             target_xml = vigente / xml_name
             row = existing_rows.get(key)
             if row is not None:
-                _, _, status, checked_at_raw, _, xml_sha256 = row
+                _, _, status, checked_at_raw, _, xml_sha256, error = row
                 checked_at = _parse_checked_at(checked_at_raw)
                 age_days = (now - checked_at).total_seconds() / 86_400 if checked_at else float("inf")
                 if status == "complete":
@@ -558,7 +558,9 @@ def fetch_opendata_missing(
                     ):
                         complete_xml_names.add(xml_name)
                         continue
-                elif status in {"non_akn", "repealed_only"} and age_days < refresh_days:
+                elif age_days < refresh_days and (
+                    status == "repealed_only" or (status == "non_akn" and "html_fallback=" in (error or ""))
+                ):
                     continue
             pending.append((entry, is_abrogati_only))
 

@@ -73,14 +73,14 @@ _ITALIAN_MONTHS: dict[str, int] = {
     "dicembre": 12,
 }
 _ITALIAN_DATE_RE = re.compile(
-    rf"\b(\d{{1,2}})[°º]?\s+({'|'.join(_ITALIAN_MONTHS)})\s+(\d{{4}})\b",
+    rf"\b(\d{{1,2}})[°º]?\s+({'|'.join(_ITALIAN_MONTHS)}),?\s+(\d{{4}})\b",
     re.IGNORECASE,
 )
 _DEMETRA_URN_RE = re.compile(
     r"er:assemblealegislativa:([a-z0-9._-]+):(\d{4});([0-9A-Za-z-]+)$",
     re.IGNORECASE,
 )
-_DEMETRA_NUM_RE = re.compile(r"\bn\.?\s*([0-9][0-9A-Za-z/-]*)\b", re.IGNORECASE)
+_DEMETRA_NUM_RE = re.compile(r"\bn\s*\.?\s*([0-9][0-9A-Za-z/-]*)\b", re.IGNORECASE)
 _ARTICLE_LINE_RE = re.compile(
     r"^\s*Art(?:icolo|\.)\s+([0-9]+(?:\s*(?:[-/]\s*[A-Za-z0-9]+|\s+(?:bis|ter|quater|quinquies|sexies|septies|octies|novies|decies)))?)\b\.?\s*(.*)$",
     re.IGNORECASE,
@@ -1549,6 +1549,10 @@ def build_akn3_xml(
 
 
 
+class _NoArticles(ValueError):
+    """The act container has no recognizable article headings."""
+
+
 class _MetadataOnly(ValueError):
     """The portal explicitly has no machine-readable text for this catalog record."""
 
@@ -1668,7 +1672,18 @@ def _law_articles(slug: str, page: str) -> list[tuple[str, str]]:
                     if body:
                         articles.append((match[1], body))
             continue
-        if slug in {"umbria", "friuli-venezia-giulia", "sardegna"}:
+        if slug == "basilicata":
+            # The coordinated text encloses repealed provisions in square brackets.
+            lines = [re.sub(r"^\[\s*(?=Art(?:icolo|\.)\s)", "", line, flags=re.I) for line in lines]
+        # Only an explicit heading can establish a single unnumbered article.
+        structured = slug in {"umbria", "friuli-venezia-giulia", "sardegna"}
+        single = next((i for i, line in enumerate(lines[:1] if structured else lines)
+                       if re.fullmatch(r"Art(?:icolo|\.)\s+unico\.?", line, re.I)), None)
+        if single is not None and not any(_ARTICLE_LINE_RE.match(line) for line in lines[:single]):
+            if lines[single + 1:]:
+                articles.append(("unico", "\n".join(lines[single + 1:])))
+            continue
+        if structured:
             # A quoted amendment inside an article may itself start with "Art.".
             if lines and (match := _ARTICLE_LINE_RE.match(lines[0])):
                 body = "\n".join([match[2], *lines[1:]]).strip()
@@ -1684,9 +1699,17 @@ def _law_articles(slug: str, page: str) -> list[tuple[str, str]]:
                 first = next((i for i in starts[1:] if re.fullmatch(
                     r"Art(?:icolo|\.)\s+1\.?", lines[i], re.I
                 )), first)
-            articles.extend(parse_plain_text_articles("\n".join(lines[first:])))
-    if not articles or any(num == "unico" for num, _ in articles):
-        raise ValueError(f"no structured articles for {slug}")
+            articles.extend((num, body) for num, body in parse_plain_text_articles("\n".join(lines[first:]))
+                            if num != "unico")
+    if not articles:
+        content = _clean_whitespace(" ".join(parser.blocks)).casefold()
+        if slug == "basilicata" and "il testo della legge è allegato in formato pdf" in content:
+            raise _MetadataOnly("Basilicata: testo allegato solo in PDF")
+        if slug == "lazio" and ("omissis" in content or "abrogata da" in content or "legge abrogata" in content):
+            raise _MetadataOnly("Lazio: testo omesso o abrogato")
+        if slug == "campania" and "è stata abrogata" in content and 'class="pdf"' in page:
+            raise _MetadataOnly("Campania: avviso di abrogazione e allegato PDF")
+        raise _NoArticles(f"no structured articles for {slug}")
     return articles
 
 
@@ -1728,6 +1751,7 @@ class RegioniClient:
         self.request_interval = max(0.0, request_interval)
         self.timeout = timeout
         self._last_request = 0.0
+        self._lazio_history: dict[int, dict[str, CatalogEntry]] = {}
         self._basilicata_results: tuple[tuple[str, int, int], str] | None = None
 
     def _pace(self) -> None:
@@ -1859,13 +1883,14 @@ class RegioniClient:
                 raise ValueError(f"incomplete LexView catalog for {year}")
 
         elif config.adapter == "lazio_html":
+            version = parse_qs(urlparse(base).query)["sv"][0]
             url = base + f"&annoLegge={year}"
             for number in range(1, 101):
                 suffix = "&invia=+Cerca+" if number == 1 else f"&pg={number}"
                 page = _decode_text_bytes(self.get_bytes(url + suffix))
                 for num, date, link, title in re.findall(
                     r"Legge n(?:&deg;|°)\s*(\d+) del ([^<]+)<br\s*/?>\s*"
-                    r"<a href='(\?vw=leggiregionalidettaglio&amp;id=\d+&amp;sv=vigente)'[^>]*>(.*?)</a>",
+                    rf"<a href='(\?vw=leggiregionalidettaglio&amp;id=\d+&amp;sv={version})'[^>]*>(.*?)</a>",
                     page, re.S | re.I,
                 ):
                     yield _law(config, date, num, title, urljoin(base, html.unescape(link)))
@@ -1901,6 +1926,12 @@ class RegioniClient:
                 for row, cells in _table_rows(page):
                     link = re.search(r'href="(LeggeNavscroll.aspx\?id=\d+)">(.*?)</a>', row, re.S)
                     if link and len(cells) >= 6 and cells[3] == "Legge":
+                        date = _normalize_iso_date(cells[1])
+                        if date and not date.startswith(str(year)):
+                            # Bussola lists LR 32 and 33/2022 with a date of 01/01/2023.
+                            logger.warning("Skipping inconsistent Puglia law %s/%s dated %s (%s)",
+                                           cells[0], year, date, link[1])
+                            continue
                         yield _law(config, cells[1], cells[0], link[2], urljoin(base, link[1]),
                                    status="abrogato" if cells[5] else "vigente")
                 link_target = f"Link{number + 1}"
@@ -1998,8 +2029,10 @@ class RegioniClient:
             # A new row on the portal can change the selection between discovery and fetch.
             detail = _decode_text_bytes(raw).split('id="MainContent_LblLegge"')[-1]
             header = _html_label(detail.split("<body")[-1])[:250]
-            match = _DEMETRA_NUM_RE.search(header)
-            if not match or match[1] != entry.doc_number or _normalize_iso_date(header) != entry.doc_date:
+            match = _DEMETRA_NUM_RE.search(header.replace("n.,", "n. "))
+            # The title may cite an older law with a numeric date.
+            date = _normalize_iso_date(header[:match.start()]) if match else None
+            if not match or match[1] != entry.doc_number or date != entry.doc_date:
                 raise ValueError(f"unexpected Basilicata selection for {entry.item_id}")
         elif config.adapter == "sardegna_akn" and entry.extra["file_type"] != "AKN":
             raise _MetadataOnly("Sardegna: rendering AKN non disponibile")
@@ -2015,7 +2048,51 @@ class RegioniClient:
                 raw = self.get_bytes(detail)
                 page = _decode_text_bytes(raw)
                 entry = replace(entry, source_text_url=detail)
-        return _html_act(config, entry, raw, _law_articles(config.slug, page))
+        try:
+            articles = _law_articles(config.slug, page)
+        except (_NoArticles, _MetadataOnly) as exc:
+            if config.slug == "lazio" and "contenuto_legge" in page:
+                # The historical search assigns different IDs to the same laws.
+                year = int(entry.doc_date[:4])
+                if year not in self._lazio_history:
+                    historical = replace(config, portal_url=config.portal_url.replace("sv=vigente", "sv=storico"))
+                    self._lazio_history[year] = {law.urn: law for law in self._annual_laws(historical, year)}
+                law = self._lazio_history[year].get(entry.urn)
+                if not law or not law.source_text_url:
+                    raise
+                original = law.source_text_url
+                notice = _html_label(page).lower()
+                status = "abrogato" if "legge abrogata" in notice or "abrogata da" in notice else "storico"
+            elif config.slug == "umbria" and "abrogazione" in page.lower():
+                # Both the print and interactive views link to the earliest version.
+                links = re.findall(r'href="(\?[^"]*datafine=\d{8})"', html.unescape(page))
+                params = parse_qs(urlparse(url).query)
+                if not links or not (params.keys() & {"id", "file"}):
+                    raise
+                original = urljoin(url, min(links, key=lambda link: link[-8:]))
+                query = parse_qs(urlparse(original).query)
+                query.pop("datafine", None)
+                if query != params:
+                    raise ValueError("unexpected Umbria historical link") from exc
+                status = "abrogato"
+            else:
+                raise
+            raw = self.get_bytes(original)
+            articles = _law_articles(config.slug, _decode_text_bytes(raw))
+            entry = replace(entry, source_text_url=original, vigenza_status=status,
+                            extra={**entry.extra, "version": "originale"})
+        if config.slug == "friuli-venezia-giulia" and len(articles) == 1 and articles[0][0] == "unico":
+            if re.match(r"\(\s*ABROGATO\s*\)", articles[0][1], re.I):
+                target = re.search(r"""title="TESTO STORICO" href="javascript:__doPostBack\('([^']+)'""",
+                                   html.unescape(page))
+                if not target:
+                    raise _MetadataOnly("LexView: articolo unico abrogato senza testo storico")
+                raw = self.post_bytes(url, _form_state(page, target[1]))
+                articles = _law_articles(config.slug, _decode_text_bytes(raw))
+                if re.match(r"\(\s*ABROGATO\s*\)", articles[0][1], re.I):
+                    raise ValueError("LexView did not return the historical text")
+                entry = replace(entry, vigenza_status="abrogato", extra={**entry.extra, "version": "originale"})
+        return _html_act(config, entry, raw, articles)
 
     def _discover_demetra_html(
         self,
@@ -2155,11 +2232,11 @@ class RegioniClient:
                 config.akm_portal.base_url,
                 download_prefix=config.akm_portal.download_path_prefix,
             )
-            if not akm_url and config.slug == "toscana":
+            if not akm_url and config.slug in {"toscana", "liguria"}:
                 if "caricamento del documento fallito" in article_html or (
                     entry.urn.startswith("urn:rt:regione.toscana:altrefonti:") and 'id="NIR"' in article_html
                 ):
-                    raise _MetadataOnly("Toscana: scheda senza testo strutturato")
+                    raise _MetadataOnly(f"{config.name}: scheda senza testo strutturato")
             if not akm_url:
                 raise ValueError(f"no .akm download link found on {page_url}")
             akm_bytes = self.get_bytes(akm_url)
@@ -2171,8 +2248,15 @@ class RegioniClient:
                 raise ValueError(f"missing Demetra article URL for {entry.item_id}")
             html_bytes = self.get_bytes(demetra_url)
             parsed = parse_demetra_html(html_bytes, config=config, entry=entry, source_url=demetra_url)
-            if not parsed.articles and parsed.vigenza_status == "abrogato":
-                link = re.search(r'href="(articolo\?[^"]+)"[^>]*>\s*Testo orig\.', _decode_text_bytes(html_bytes))
+            if parsed.articles:
+                return parsed
+            page = _decode_text_bytes(html_bytes)
+            # Some repeals are recorded only in the editorial note under a "vigente" banner.
+            repealed = parsed.vigenza_status == "abrogato" or bool(
+                re.search(r'class="ndr_mod"[^>]*>\s*\(Legge abrogata da', page, re.I)
+            )
+            if repealed:
+                link = re.search(r'href="(articolo\?[^"]+)"[^>]*>\s*Testo orig\.', page)
                 if link:
                     original = urljoin(demetra_url, html.unescape(link[1]))
                     params = parse_qs(urlparse(original).query)
@@ -2193,9 +2277,11 @@ class RegioniClient:
                                              bur_date=historic.bur_date, bur_number=historic.bur_number,
                                              raw_sha256=historic.raw_sha256)
                         return replace(historic, entry=resolved, akn_xml=xml, vigenza_status="abrogato")
-            if not parsed.articles:
-                raise ValueError(f"no extractable articles for {entry.item_id}")
-            return parsed
+                elif re.search(r'id="doc_tes_contenuto">\s*</div>', page):
+                    raise _MetadataOnly("Demetra: testo abrogato senza originale")
+            if "Documento Finanziario:" in page and re.search(r'id="doc_tes_contenuto">\s*</div>', page):
+                raise _MetadataOnly("Demetra: documento finanziario senza articolato")
+            raise ValueError(f"no extractable articles for {entry.item_id}")
 
         if config.adapter == "arianna_csv":
             arianna_articles: list[tuple[str, str]] = []

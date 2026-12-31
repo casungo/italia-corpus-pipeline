@@ -242,60 +242,37 @@ def test_cli_parlamento_parser():
     assert args.verify is True
 
 
-def test_list_senato_akn_files_uses_git_trees_over_1000():
-    import requests
+def test_list_senato_akn_files_uses_git_trees_over_1000(monkeypatch, tmp_path):
+    import subprocess
 
-    class _GitTreeSession:
-        def __init__(self, *, truncated: bool = False) -> None:
-            self.truncated = truncated
-            self.urls: list[str] = []
+    import pytest
 
-        def get(self, url: str, timeout=None):
-            self.urls.append(url)
-            resp = requests.Response()
-            resp.url = url
-            resp.status_code = 200
-            if "/contents/Leg19/Atto00055205" in url:
-                payload = [
-                    {"type": "dir", "name": "emendc", "sha": "sha-emendc"},
-                    {"type": "file", "name": "README.MD", "sha": "sha-readme"},
-                ]
-            elif "/git/trees/sha-emendc" in url:
-                tree = [
-                    {"type": "blob", "path": f"{i:08d}-em.akn.xml", "sha": f"b{i}"}
-                    for i in range(1326)
-                ]
-                tree.append({"type": "tree", "path": "nested", "sha": "sha-nested"})
-                payload = {"truncated": self.truncated, "tree": tree}
-            elif "/git/trees/sha-nested" in url:
-                payload = {
-                    "truncated": False,
-                    "tree": [{"type": "blob", "path": "sub-em.akn.xml", "sha": "bsub"}],
-                }
-            else:
-                resp.status_code = 404
-                payload = {}
-            resp._content = json.dumps(payload).encode("utf-8")
-            return resp
-
-    session = _GitTreeSession()
-    client = pa.ParlamentoClient(session=session, request_interval=0.0)  # type: ignore[arg-type]
+    repo = tmp_path / "senato"
+    subprocess.run(["git", "init", "-q", "-b", "master", str(repo)], check=True)
+    directory = repo / "Leg19/Atto00055205/emendc"
+    (directory / "nested").mkdir(parents=True)
+    for i in range(1326):
+        (directory / f"{i:08d}-em.akn.xml").touch()
+    (directory / "nested/sub-em.akn.xml").touch()
+    second = repo / "Leg19/Atto00055206/ddlpres"
+    second.mkdir(parents=True)
+    (second / "ddl.akn.xml").touch()
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(
+        ["git", "-c", "user.name=test", "-c", "user.email=test@example.org",
+         "commit", "-qm", "inventory"], cwd=repo, check=True,
+    )
+    monkeypatch.setattr(pa, "SENATO_AKN_REPO", str(repo))
+    client = pa.ParlamentoClient(request_interval=0.0)
     files = client.list_senato_akn_files(19, "55205", doc_types=("emendc",))
     assert len(files) == 1327
     assert any(f["filename"] == "nested/sub-em.akn.xml" for f in files)
-    assert any("/git/trees/sha-emendc" in u for u in session.urls)
-    assert all("/contents/Leg19/Atto00055205/emendc" not in u for u in session.urls)
-
-    # truncated=True must fail loudly rather than silently dropping files.
-    trunc_client = pa.ParlamentoClient(
-        session=_GitTreeSession(truncated=True),  # type: ignore[arg-type]
-        request_interval=0.0,
-    )
-    try:
-        trunc_client.list_senato_akn_files(19, "55205", doc_types=("emendc",))
-        raise AssertionError("expected RuntimeError on truncated tree")
-    except RuntimeError as exc:
-        assert "truncated=True" in str(exc)
+    monkeypatch.setattr(pa, "SENATO_AKN_REPO", str(tmp_path / "missing"))
+    assert not client.list_senato_akn_files(19, "55206", doc_types=("emendc",))
+    (item,) = client.list_senato_akn_files(19, "55206", doc_types=("ddlpres",))
+    assert item["download_url"] == f"{pa.SENATO_AKN_RAW_BASE}/Leg19/Atto00055206/ddlpres/ddl.akn.xml"
+    with pytest.raises(subprocess.CalledProcessError):
+        pa.ParlamentoClient().list_senato_akn_files(19, "55205")
 
 
 def test_parlamento_akn_cursor_resume_and_sparql_pagination(tmp_path: Path):

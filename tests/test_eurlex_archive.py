@@ -1381,3 +1381,55 @@ def test_oj_ti_art_and_doc_ti_separate_treaty_articles_from_correspondence_table
     ]
     assert "Dichiarazione sulla Carta." in annexes[1][1]
     assert "Articolo 2" in annexes[2][1]
+
+
+def test_isolated_500_progress_cooldown_and_recheck(tmp_path, monkeypatch):
+    attempted = []
+
+    def discover(self, dt, year):
+        return [_make_entry(dt, year, n) for n in range(1, 6 if year == 2019 else 2)]
+
+    def fetch(self, celex):
+        attempted.append(celex)
+        if celex.startswith("32019") and int(celex[-1]) % 2:
+            response = requests.Response()
+            response.status_code = 500
+            response.raise_for_status()
+        return ELI_XHTML.encode()
+
+    monkeypatch.setattr(el.EurlexClient, "discover_year", discover)
+    monkeypatch.setattr(el.EurlexClient, "fetch_xhtml", fetch)
+    options = dict(since_year=2018, until_year=2019, doc_types=("R",), workers=1)
+    summary = el.archive(tmp_path, **options)
+    assert not summary["bounded_or_interrupted"]
+    assert "32018R0001" in attempted
+    with sqlite3.connect(tmp_path / "archive.sqlite") as db:
+        assert db.execute("SELECT COUNT(*) FROM acts WHERE status='failed'").fetchone()[0] == 3
+        assert db.execute("SELECT DISTINCT status FROM windows").fetchall() == [("complete",)]
+        db.execute("UPDATE windows SET status='partial' WHERE year=2019")
+    attempted.clear()
+    assert not el.archive(tmp_path, **options)["bounded_or_interrupted"]
+    assert not attempted
+    with sqlite3.connect(tmp_path / "archive.sqlite") as db:
+        db.execute("UPDATE acts SET retry_at='2000-01-01' WHERE celex='32019R0001'")
+    el.archive(tmp_path, **options)
+    assert attempted == ["32019R0001"]
+    attempted.clear()
+    el.archive(tmp_path, verify=True, **options)
+    assert len(attempted) == 3
+
+
+def test_500_outage_across_years_retries_without_cooldown(tmp_path, monkeypatch):
+    def fetch(self, celex):
+        response = requests.Response()
+        response.status_code = 500
+        response.raise_for_status()
+
+    monkeypatch.setattr(el.EurlexClient, "discover_year", lambda self, dt, y: [_make_entry(dt, y, 1)])
+    monkeypatch.setattr(el.EurlexClient, "fetch_xhtml", fetch)
+    for _ in range(2):
+        result = el.archive(tmp_path, since_year=2016, until_year=2019, doc_types=("R",), workers=1)
+        assert result["bounded_or_interrupted"]
+        with sqlite3.connect(tmp_path / "archive.sqlite") as db:
+            assert db.execute("SELECT COUNT(*) FROM acts WHERE retry_at IS NULL").fetchone()[0] == 3
+            assert db.execute("SELECT status FROM windows WHERE year=2016").fetchone()[0] == "queued"

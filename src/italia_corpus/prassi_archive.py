@@ -10,6 +10,8 @@ import json
 import logging
 import re
 import sqlite3
+import subprocess
+import tempfile
 import time
 import xml.etree.ElementTree as ET
 from collections.abc import Iterator
@@ -293,6 +295,26 @@ class PrassiClient:
             ):
                 raise ValueError(f"Unexpected response for {url}")
             return response.content
+
+    def technical_tree(self, repo: str) -> tuple[str, list[tuple[str, str]]]:
+        if repo not in _REPOSITORIES:
+            raise ValueError(f"Unknown technical repository: {repo}")
+        with tempfile.TemporaryDirectory() as directory:
+            subprocess.run(
+                ["git", "clone", "--quiet", "--bare", "--depth=1", "--filter=blob:none",
+                 f"https://github.com/italia/{repo}.git", directory],
+                check=True, timeout=120,
+            )
+            revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=directory).decode().strip()
+            listing = subprocess.check_output(["git", "ls-tree", "-rz", "HEAD"], cwd=directory)
+        blobs = []
+        for entry in listing.decode().split("\0"):
+            if entry:
+                info, path = entry.split("\t", 1)
+                _, kind, sha = info.split()
+                if kind == "blob":
+                    blobs.append((path, sha))
+        return revision, blobs
 
     def fetch_bytes(self, url: str) -> bytes:
         return self._fetch(url)
@@ -901,10 +923,7 @@ _START = {
     "agid-linee-guida": [AGID_URL],
     "docs-italia-agid": [DOCS_URL],
     "developers-italia-guide": [DEVELOPERS_URL],
-    "italia-regole-tecniche": [
-        f"https://api.github.com/repos/italia/{repo}/git/trees/HEAD?recursive=1"
-        for repo in _REPOSITORIES
-    ],
+    "italia-regole-tecniche": [f"https://github.com/italia/{repo}" for repo in _REPOSITORIES],
 }
 _ANCHORS = re.compile(r"""<a\b[^>]*?\bhref=["']([^"']+)["'][^>]*>(.*?)</a>""", re.I | re.S)
 
@@ -965,22 +984,19 @@ def _guides(source: str, url: str, html: str) -> list[dict[str, Any]]:
     return list(records.values())
 
 
-def _technical_files(url: str, payload: bytes) -> list[dict[str, Any]]:
-    tree = json.loads(payload)
-    if tree["truncated"]:
-        raise ValueError(f"Incomplete Git tree: {url}")
-    repo = urlsplit(url).path.split("/")[3]
+def _technical_files(client: PrassiClient, url: str) -> list[dict[str, Any]]:
+    # Saved cursors may still contain the former api.github.com tree URLs.
+    repo = urlsplit(url).path.split("/italia/", 1)[1].split("/", 1)[0]
+    commit, blobs = client.technical_tree(repo)
     records = []
-    for item in tree["tree"]:
-        path = item["path"]
+    for path, sha in blobs:
         if (
-            item["type"] != "blob"
-            or not path.endswith((".rst", ".md"))
+            not path.endswith((".rst", ".md"))
             or not path.startswith(("_rst/", "rst/", "docs/it/", "docs/common/"))
         ):
             continue
         identifier = f"{repo}/{path}"
-        revision = f"italia/{repo}/{tree['sha']}/{quote(path)}"
+        revision = f"italia/{repo}/{commit}/{quote(path)}"
         records.append(
             {
                 "source": "italia-regole-tecniche",
@@ -989,15 +1005,15 @@ def _technical_files(url: str, payload: bytes) -> list[dict[str, Any]]:
                 "authority": "italia",
                 "record_type": "documentazione-tecnica",
                 "title": path,
-                "official_url": f"https://github.com/italia/{repo}/blob/{tree['sha']}/{quote(path)}",
+                "official_url": f"https://github.com/italia/{repo}/blob/{commit}/{quote(path)}",
                 "download_urls": [f"https://raw.githubusercontent.com/{revision}"],
                 "license": "https://creativecommons.org/publicdomain/zero/1.0/",
                 "format": "rst" if path.endswith(".rst") else "markdown",
                 "metadata": {
                     "repository": repo,
                     "path": path,
-                    "blob": item["sha"],
-                    "revision": tree["sha"],
+                    "blob": sha,
+                    "revision": commit,
                 },
             }
         )
@@ -1021,7 +1037,7 @@ def _page(client: PrassiClient, source: str, url: str) -> tuple[list[dict[str, A
     if source == "agcm-rss":
         return parse_agcm_rss(client.fetch_bytes(url)), []
     if source == "italia-regole-tecniche":
-        return _technical_files(url, client.fetch_bytes(url)), []
+        return _technical_files(client, url), []
     if source in ("agcm-opendata", "bancaditalia-bds"):
         xml = client.fetch_bytes(url)
         records = parse_dcat_catalog(

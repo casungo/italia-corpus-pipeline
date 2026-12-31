@@ -278,6 +278,15 @@ def test_fetch_opendata_missing_acquires_upgrades_skips_repealed_and_caches(
     assert sources_cached == sources
     assert fetched == []
 
+    # Legacy parse failures predate the HTML fallback and must bypass the cooldown once.
+    with sqlite3.connect(dest / "opendata.sqlite") as db:
+        db.execute("UPDATE acts SET error='mismatched tag: line 54, column 3' WHERE status='non_akn'")
+    for _ in range(2):
+        supplemental.fetch_opendata_missing(
+            covered_v, covered_all, dest, "2026-12-30", since_year=2020, workers=1,
+        )
+    assert fetched == ["2026-03-01_26G00223_V.xml"]
+
     # Deadline reached writes status.json complete=False and raises SnapshotDeadlineReached.
     dest_deadline = tmp_path / "opendata-deadline"
     with pytest.raises(SnapshotDeadlineReached, match="opendata"):
