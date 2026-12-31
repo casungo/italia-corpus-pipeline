@@ -391,3 +391,42 @@ def test_parlamento_akn_cursor_resume_and_sparql_pagination(tmp_path: Path):
     assert len(sp.fetch_camera_elidl_processes(19, limit=None, page_size=2)) == 3
     assert len(sp.fetch_camera_elidl_decisions(19, limit=None, page_size=2)) == 3
     assert len(sp.queries) == 8
+
+
+def test_normattiva_identities_refresh_existing_bills(tmp_path: Path):
+    import sqlite3
+
+    dest = tmp_path / "parlamento"
+    client = FakeParlamentoClient()
+    pa.archive(dest, legislatures=(19,), sources=("camera-elidl",), client=client)
+    urn = "urn:nir:stato:legge:2024-07-24;105"
+    reference = tmp_path / "normattiva-identities.json"
+    reference.write_text(json.dumps([["24G00105", "2024-07-24", urn]]))
+    assert pa.load_normattiva_urns(reference) == {urn}
+    for ref, expected in [(reference.parent, 1), (None, 1), (reference, 1)]:
+        pa.archive(dest, sources=(), normattiva_reference=ref, client=client)
+        with sqlite3.connect(dest / "archive.sqlite") as db:
+            assert db.execute("SELECT normattiva_in_corpus FROM bills").fetchone() == (expected,)
+    reference.write_text(json.dumps([["24G00106", "2024-07-24", urn.replace(";105", ";106")]]))
+    pa.archive(dest, sources=(), normattiva_reference=reference, client=client)
+    with sqlite3.connect(dest / "archive.sqlite") as db:
+        assert db.execute("SELECT normattiva_in_corpus FROM bills").fetchone() == (0,)
+
+
+def test_camera_empty_legislature_and_first_reading_date(tmp_path: Path):
+    class ElidlClient(pa.ParlamentoClient):
+        def sparql_query(self, endpoint, query):
+            if "legislatura/18>" in query or "eli-dl:Decision" in query:
+                return []
+            assert "eli-dl:activity_start_date ?presentationDate" in query
+            assert "FILTER (?readingOrder = 1)" in query
+            return [{"proc": "example/1", "procId": "C.1", "presentationDate": "2023-10-19"}]
+
+    summary = pa.archive(
+        tmp_path, legislatures=(18, 19), sources=("camera-elidl",), client=ElidlClient(),
+    )
+    status = {row["legislature"]: row for row in summary["sync_state"]}
+    assert status[18]["status"] == "partial"
+    assert "no legislative processes" in status[18]["error"]
+    assert status[19]["status"] == "complete"
+    assert next(pa.iter_records(tmp_path))["presentation_date"] == "2023-10-19"

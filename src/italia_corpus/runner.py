@@ -971,15 +971,16 @@ def _archive_hf_watermark(
             placeholders = ",".join("?" for _ in EURLEX_TYPES)
             rows = db.execute(
                 f"""
-                SELECT celex, target_celex, json_extract(record, '$.xml_sha256')
+                SELECT celex, target_celex, json_extract(record, '$.xml_sha256'),
+                       json_extract(record, '$.in_force'), json_extract(record, '$.end_of_validity')
                 FROM acts
                 WHERE status='complete' AND doc_type IN ({placeholders})
                 ORDER BY celex
                 """,
                 EURLEX_TYPES,
             )
-            for celex, target_celex, sha in rows:
-                digest.update(f"{celex}\0{target_celex}\0{sha}\n".encode("utf-8"))
+            for row in rows:
+                digest.update(("\0".join("" if v is None else str(v) for v in row) + "\n").encode("utf-8"))
                 count += 1
         elif config_name == "parlamento":
             for module in ("parlamento_archive.py", "hf_publish.py"):
@@ -987,7 +988,7 @@ def _archive_hf_watermark(
             for row in db.execute(
                 """
                 SELECT bill_id, status, approved_law_number, approved_law_date,
-                       normattiva_urn, normattiva_in_corpus, title
+                       normattiva_urn, normattiva_in_corpus, title, presentation_date
                 FROM bills
                 ORDER BY bill_id
                 """
@@ -1044,7 +1045,8 @@ def _archive_hf_watermark(
                 digest.update(Path(__file__).with_name(module).read_bytes())
             for row in db.execute(
                 """
-                SELECT contract_id, codice_ccnl, title, scadenza_date, official_url
+                SELECT contract_id, codice_ccnl, title, stipula_date, decorrenza_date,
+                       scadenza_date, pubblicazione_date, official_url
                 FROM contracts
                 ORDER BY contract_id
                 """
@@ -1765,7 +1767,7 @@ def run_archive_loop(
 
         _touch_heartbeat(heartbeat)
         acquired = _sum_acquired(result.get("acquired_this_run"))
-        errors = list(result.get("errors") or [])
+        errors = list(result.get("errors_this_run", result.get("errors")) or [])
         paused = list(result.get("paused") or [])
         has_partial = any(
             isinstance(row, Mapping) and row.get("status") in {"partial", "in_progress"}
@@ -2055,6 +2057,7 @@ def run_regioni_archive_loop(
             result["reconcile_s3"] = regioni_archive.reconcile_with_s3(
                 destination, eff_s3, apply=True
             )
+            result["totals"]["acts_reconciled_s3"] = result["reconcile_s3"]["reconciled_total"]
             write_json(destination / "archive-status.json", result)
         return result
 

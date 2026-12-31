@@ -556,3 +556,40 @@ def test_corte_cost_ordinanza_fallback_and_openga_pagination(tmp_path: Path):
     )
     assert any("2026.json" in u for u in client.downloaded)
     assert not any("2020.json" in u for u in client.downloaded)
+
+
+def test_normattiva_identities_refresh_existing_links(tmp_path: Path):
+    client = FakeGiurisprudenzaClient()
+    ga.archive(tmp_path, sources=("corte-costituzionale",), max_items=5, client=client)
+    urn = "urn:nir:stato:legge:2022-12-29;197"
+    assert all(not row["normattiva_in_corpus"] for row in ga.query_constitutional_impacts(tmp_path, urn=urn))
+    reference = tmp_path / "normattiva-identities.json"
+    reference.write_text(json.dumps([["22G00211", "2022-12-29", urn]]))
+    ga.archive(tmp_path, sources=(), normattiva_reference=reference, client=client)
+    links = ga.query_constitutional_impacts(tmp_path, urn=urn)
+    assert len(links) == 2 and all(row["normattiva_in_corpus"] for row in links)
+
+
+def test_hudoc_missing_page_and_retained_text(tmp_path: Path):
+    class HudocClient(FakeGiurisprudenzaClient):
+        text = "Corpo della decisione"
+        broken = False
+
+        def hudoc_search(self, *, start=0, **kwargs):
+            if self.broken:
+                return 2, []
+            return 1, [{"itemid": "001-123456"}]
+
+        def hudoc_fetch_html_text(self, itemid):
+            return self.text
+
+    client = HudocClient()
+    ga.archive(tmp_path, sources=("hudoc",), client=client)
+    client.text = ""
+    summary = ga.archive(tmp_path, sources=("hudoc",), client=client)
+    assert summary["sync_state"][0]["status"] == "complete"
+    assert next(ga.iter_records(tmp_path))["text"] == "Corpo della decisione"
+    client.broken = True
+    summary = ga.archive(tmp_path, sources=("hudoc",), client=client)
+    assert summary["sync_state"][0]["status"] == "failed"
+    assert "offset 0 of 2" in summary["errors"][0]["error"]

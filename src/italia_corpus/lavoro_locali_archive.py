@@ -170,11 +170,17 @@ def _normalize_date(value: str | None) -> str | None:
         return None
     raw = str(value).strip()
     if match := _ISO_DATE_RE.search(raw):
-        return match.group(1)
-    if match := _DD_MM_YYYY_RE.search(raw):
+        iso = match.group(1)
+    elif match := _DD_MM_YYYY_RE.search(raw):
         day, month, year = match.groups()
-        return f"{year}-{month}-{day}"
-    return None
+        iso = f"{year}-{month}-{day}"
+    else:
+        return None
+    try:
+        parsed = datetime.fromisoformat(iso).date()
+    except ValueError:
+        return None
+    return parsed.isoformat() if parsed.year >= 1900 else None
 
 
 def _build_session() -> requests.Session:
@@ -219,42 +225,35 @@ def _upsert_sync_state(
     )
 
 
-def _load_dait_statuti_start_page(db: sqlite3.Connection) -> int:
+def _load_dait_statuti_cursor(db: sqlite3.Connection) -> tuple[int, int]:
     row = db.execute(
         "SELECT status, cursor FROM sync_state WHERE source='dait-statuti' AND partition='pages'"
     ).fetchone()
-    if row:
-        status = str(row["status"] or "")
-        raw_cursor = row["cursor"]
-        if status == "complete" and raw_cursor:
-            try:
-                parsed = json.loads(str(raw_cursor))
-                if isinstance(parsed, dict) and parsed.get("exhausted") is True:
-                    return 0
-            except (TypeError, ValueError, json.JSONDecodeError):
-                pass
-        if raw_cursor:
-            try:
-                parsed = json.loads(str(raw_cursor))
-                if isinstance(parsed, dict) and parsed.get("next_page") is not None:
-                    return max(0, int(parsed["next_page"]))
-                if isinstance(parsed, int):
-                    return max(0, parsed)
-            except (TypeError, ValueError, json.JSONDecodeError):
-                try:
-                    return max(0, int(str(raw_cursor).strip()))
-                except ValueError:
-                    pass
-    # Backward compatibility with legacy partition names like "pages-0..49".
-    best_next = 0
+    if row and row["cursor"]:
+        try:
+            cursor = json.loads(row["cursor"])
+            if isinstance(cursor, dict):
+                if row["status"] == "complete" and cursor.get("exhausted") is True:
+                    return 0, 0
+                return max(0, int(cursor["next_page"])), max(0, int(cursor.get("next_item", 0)))
+            if isinstance(cursor, (int, str)):
+                return max(0, int(cursor)), 0
+        except (KeyError, TypeError, ValueError):
+            pass
+
+    # Legacy ranges only cover a prefix if there is no gap between them.
+    ranges = []
     for legacy in db.execute(
-        "SELECT partition, status FROM sync_state WHERE source='dait-statuti' AND status='complete'"
+        "SELECT partition FROM sync_state WHERE source='dait-statuti' AND status='complete'"
     ):
-        match = _DAIT_STATUTI_PARTITION_RANGE_RE.match(str(legacy["partition"] or ""))
-        if match:
-            end_page = int(match.group(2))
-            best_next = max(best_next, end_page + 1)
-    return best_next
+        if match := _DAIT_STATUTI_PARTITION_RANGE_RE.fullmatch(legacy["partition"]):
+            ranges.append((int(match[1]), int(match[2])))
+    next_page = 0
+    for start, end in sorted(ranges):
+        if start > next_page:
+            break
+        next_page = max(next_page, end + 1)
+    return next_page, 0
 
 
 def _init_db(db_path: Path) -> sqlite3.Connection:
@@ -337,6 +336,17 @@ def _init_db(db_path: Path) -> sqlite3.Connection:
         """
     )
     _ensure_sync_state_cursor_column(db)
+    for column in ("stipula_date", "decorrenza_date", "scadenza_date", "pubblicazione_date"):
+        db.execute(
+            f"UPDATE contracts SET {column}=NULL, updated_at=? WHERE {column} IS NOT NULL "
+            f"AND ({column} < '1900-01-01' OR date({column}, '+0 days') IS NOT {column})",
+            (_utc_now(),),
+        )
+    db.execute(
+        "UPDATE statutes SET delibera_year=NULL, updated_at=? "
+        "WHERE delibera_year NOT BETWEEN 1900 AND ?",
+        (_utc_now(), datetime.now(timezone.utc).year),
+    )
     db.commit()
     return db
 
@@ -532,8 +542,9 @@ def parse_cnel_payload(
                 "scadenza_date": _normalize_date(
                     row.get("dataScadenzaContrattuale") or row.get("dataScadenzaEconomica")
                 ),
-                "pubblicazione_date": _normalize_date(
-                    row.get("dataPubblicazione") or row.get("dataInserimento")
+                "pubblicazione_date": (
+                    _normalize_date(row.get("dataPubblicazione"))
+                    or _normalize_date(row.get("dataInserimento"))
                 ),
                 "license": "IODL v2.0",
                 "format": "pdf" if is_pdf else "metadata",
@@ -567,7 +578,7 @@ def _sync_cnel(
             _upsert_sync_state(db, source, dtype, "failed", 0, error=str(exc))
             db.commit()
             if errors is not None:
-                errors.append({"source": f"{source}:{dtype}", "error": str(exc)})
+                errors.append({"source": source, "partition": dtype, "error": str(exc)})
             continue
         selected = records[:remaining] if remaining is not None else records
         now = _utc_now()
@@ -603,6 +614,15 @@ def _sync_cnel(
         _upsert_sync_state(db, source, dtype, "complete", len(selected))
         db.commit()
         total_saved += len(selected)
+    if max_items is None and dataset_types == (
+        CNEL_ARAN_PA_TYPES if source == "cnel-aran-pa" else CNEL_PRIVATE_TYPES
+    ):
+        partitions = db.execute(
+            "SELECT partition FROM sync_state WHERE source=? AND status='complete'", (source,)
+        )
+        if set(dataset_types) <= {row[0] for row in partitions}:
+            db.execute("DELETE FROM sync_state WHERE source=? AND partition='all'", (source,))
+            db.commit()
     return total_saved
 
 
@@ -790,8 +810,9 @@ def parse_dait_statuto_detail_html(
     entity_type = tipo_m.group(1).strip() if tipo_m else None
     province = tipo_m.group(2).strip() if tipo_m and tipo_m.group(2) else None
 
-    year_m = re.search(r"Anno\s+delibera\s+(\d{4})", text, re.IGNORECASE)
-    delibera_year = int(year_m.group(1)) if year_m else None
+    year_m = re.search(r"Anno\s+delibera\s*:?\s*(\d{4})\b", text, re.IGNORECASE)
+    year = int(year_m[1]) if year_m else 0
+    delibera_year = year if 1900 <= year <= datetime.now(timezone.utc).year else None
 
     pdf_m = re.search(r'href="([^"]+\.pdf(?:\?[^"]*)?)"', body, re.IGNORECASE)
     pdf_url = urljoin(detail_url, unescape(pdf_m.group(1)).strip()) if pdf_m else None
@@ -820,7 +841,7 @@ def _sync_dait_statuti(
     max_pages: int | None = 5,
     reset_cursor: bool = False,
 ) -> int:
-    start_page = 0 if reset_cursor else _load_dait_statuti_start_page(db)
+    start_page, next_item = (0, 0) if reset_cursor else _load_dait_statuti_cursor(db)
     if reset_cursor:
         _upsert_sync_state(
             db,
@@ -833,7 +854,7 @@ def _sync_dait_statuti(
         db.commit()
 
     saved = 0
-    seen_urls: set[str] = set()
+    previous_page: list[tuple[str, str]] | None = None
     exhausted = False
     last_completed_page: int | None = start_page - 1 if start_page > 0 else None
     next_page = start_page
@@ -850,16 +871,13 @@ def _sync_dait_statuti(
             exhausted = True
             next_page = page
             break
-        new_in_page = 0
-        stopped_mid_page = False
-        for name, detail_url in entries:
+        if previous_page == entries:
+            raise ValueError(f"DAIT repeated the preceding listing at page {page}")
+        previous_page = entries
+        for index, (name, detail_url) in enumerate(entries[next_item:], start=next_item):
             if max_items is not None and saved >= max_items:
-                stopped_mid_page = True
+                next_item = index
                 break
-            if detail_url in seen_urls:
-                continue
-            seen_urls.add(detail_url)
-            new_in_page += 1
             detail_html = client.fetch_text(detail_url)
             rec = parse_dait_statuto_detail_html(
                 detail_html, detail_url=detail_url, fallback_name=name
@@ -888,33 +906,10 @@ def _sync_dait_statuti(
             )
             saved += 1
 
-        if stopped_mid_page:
-            next_page = page
-            total_statutes = int(db.execute("SELECT COUNT(*) FROM statutes").fetchone()[0])
-            _upsert_sync_state(
-                db,
-                "dait-statuti",
-                "pages",
-                "in_progress",
-                total_statutes,
-                cursor=json.dumps(
-                    {
-                        "next_page": next_page,
-                        "last_page": last_completed_page,
-                        "exhausted": False,
-                    }
-                ),
-            )
-            db.commit()
-            break
-
-        if new_in_page == 0:
-            exhausted = True
-            next_page = page
-            break
-
-        last_completed_page = page
-        next_page = page + 1
+        else:
+            last_completed_page = page
+            next_page = page + 1
+            next_item = 0
         total_statutes = int(db.execute("SELECT COUNT(*) FROM statutes").fetchone()[0])
         _upsert_sync_state(
             db,
@@ -925,12 +920,15 @@ def _sync_dait_statuti(
             cursor=json.dumps(
                 {
                     "next_page": next_page,
+                    "next_item": next_item,
                     "last_page": last_completed_page,
                     "exhausted": False,
                 }
             ),
         )
         db.commit()
+        if max_items is not None and saved >= max_items:
+            break
 
     total_statutes = int(db.execute("SELECT COUNT(*) FROM statutes").fetchone()[0])
     final_status = "complete" if exhausted else "partial"
@@ -943,11 +941,14 @@ def _sync_dait_statuti(
         cursor=json.dumps(
             {
                 "next_page": next_page,
+                "next_item": next_item,
                 "last_page": last_completed_page,
                 "exhausted": exhausted,
             }
         ),
     )
+    if exhausted:
+        db.execute("DELETE FROM sync_state WHERE source='dait-statuti' AND partition='all'")
     db.commit()
     return saved
 
@@ -1059,7 +1060,8 @@ def archive(
                 )
             except Exception as exc:
                 logger.error("DAIT statuti sync failed: %s", exc)
-                errors.append({"source": "dait-statuti", "error": str(exc)})
+                db.rollback()
+                errors.append({"source": "dait-statuti", "partition": "pages", "error": str(exc)})
                 row = db.execute(
                     "SELECT items_count, cursor FROM sync_state WHERE source='dait-statuti' AND partition='pages'"
                 ).fetchone()
@@ -1074,6 +1076,19 @@ def archive(
                 )
                 db.commit()
 
+        sync_state = [
+            dict(row)
+            for row in db.execute(
+                "SELECT source, partition, status, items_count, error, cursor FROM sync_state "
+                "ORDER BY source, partition"
+            )
+        ]
+        reported = {(row["source"], row.get("partition", "all")) for row in errors}
+        persistent_errors = [
+            {"source": row["source"], "partition": row["partition"], "error": row["error"]}
+            for row in sync_state
+            if row["status"] == "failed" and (row["source"], row["partition"]) not in reported
+        ]
         verification = verify_archive(destination) if verify else None
         summary: dict[str, Any] = {
             "checked_at": _utc_now(),
@@ -1087,14 +1102,9 @@ def archive(
             },
             "acquired_this_run": acquired,
             "verification": verification,
-            "errors": errors,
-            "sync_state": [
-                dict(row)
-                for row in db.execute(
-                    "SELECT source, partition, status, items_count, error, cursor FROM sync_state "
-                    "ORDER BY source, partition"
-                )
-            ],
+            "errors": errors + persistent_errors,
+            "errors_this_run": errors,
+            "sync_state": sync_state,
             "totals": {
                 "contracts": db.execute("SELECT COUNT(*) FROM contracts").fetchone()[0],
                 "local_entities": db.execute("SELECT COUNT(*) FROM local_entities").fetchone()[0],

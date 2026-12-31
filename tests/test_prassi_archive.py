@@ -513,3 +513,14 @@ def test_dcat_incomplete_pagination_is_an_error(tmp_path: Path) -> None:
     result = archive(tmp_path, sources=("agcm-opendata",), client=client)
     assert "Missing DCAT" in result["errors"][0]["error"]
     assert result["sync_state"][0]["status"] == "failed"
+
+
+def test_dcat_text_completeness_requires_dataset_description():
+    described = parse_dcat_catalog(AGCM_RDF_FIXTURE, source="agcm-opendata", authority="AGCM")[0]
+    assert described["text_complete"] and described["text"] == described["description"]
+
+    import re
+    xml = re.sub(rb"<dct:description[^>]*>.*?</dct:description>", b"", AGCM_RDF_FIXTURE, flags=re.S)
+    undescribed = parse_dcat_catalog(xml, source="agcm-opendata", authority="AGCM")[0]
+    assert not undescribed["text_complete"]
+    assert undescribed["text"] is None

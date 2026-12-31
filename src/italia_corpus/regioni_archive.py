@@ -2014,10 +2014,11 @@ class RegioniClient:
 
     def _fetch_law(self, config: JurisdictionConfig, entry: CatalogEntry) -> ParsedAct:
         url = entry.source_text_url
-        if not url or not entry.doc_date:
+        doc_date = entry.doc_date
+        if not url or not doc_date:
             raise ValueError(f"incomplete law metadata: {entry.item_id}")
         if config.adapter == "atticonsiglio_html":
-            year = int(entry.doc_date[:4])
+            year = int(doc_date[:4])
             key = (url, year, entry.extra["results_page"])
             if self._basilicata_results is None or self._basilicata_results[0] != key:
                 page = self._basilicata_year(url, year)
@@ -2053,7 +2054,7 @@ class RegioniClient:
         except (_NoArticles, _MetadataOnly) as exc:
             if config.slug == "lazio" and "contenuto_legge" in page:
                 # The historical search assigns different IDs to the same laws.
-                year = int(entry.doc_date[:4])
+                year = int(doc_date[:4])
                 if year not in self._lazio_history:
                     historical = replace(config, portal_url=config.portal_url.replace("sv=vigente", "sv=storico"))
                     self._lazio_history[year] = {law.urn: law for law in self._annual_laws(historical, year)}
@@ -2157,38 +2158,39 @@ class RegioniClient:
         start_year = max(portal.min_year, since_year or portal.min_year)
         end_year = min(current_year, until_year or current_year)
 
-        # Warm session cookie on portal home.
-        self.get_bytes(portal.base_url)
-
         entries: list[CatalogEntry] = []
         seen_urns: set[str] = set()
         search_url = urljoin(portal.base_url, portal.search_path)
 
         for year in range(end_year, start_year - 1, -1):
+            # The portal retains the hit-page offset across searches in the same session.
+            self.session.cookies.clear()
+            self.get_bytes(portal.base_url)
             payload = dict(portal.search_extra_params)
             payload[portal.search_year_param] = str(year)
-            html_bytes = self.post_bytes(search_url, payload)
-            page_entries, next_url = parse_akm_search_results(
-                _decode_text_bytes(html_bytes), portal.base_url, config
-            )
-            page_num = 1
-            max_pages = 200
-            while True:
-                added_this_page = 0
+            page = _decode_text_bytes(self.post_bytes(search_url, payload))
+            total = re.search(r"La ricerca ha prodotto\s+(\d+)", page)
+            before = len(entries)
+            for _ in range(200):
+                page_entries, next_url = parse_akm_search_results(page, portal.base_url, config)
+                added = False
                 for item in page_entries:
+                    if item.doc_date and int(item.doc_date[:4]) != year:
+                        raise ValueError(f"unexpected {config.name} catalog entry for {year}: {item.urn}")
                     if item.urn not in seen_urns:
                         seen_urns.add(item.urn)
                         entries.append(item)
-                        added_this_page += 1
+                        added = True
                         if max_items is not None and len(entries) >= max_items:
                             return entries
-                if not next_url or added_this_page == 0 or page_num >= max_pages:
+                if not next_url or not added:
                     break
-                page_num += 1
-                next_bytes = self.get_bytes(next_url)
-                page_entries, next_url = parse_akm_search_results(
-                    _decode_text_bytes(next_bytes), portal.base_url, config
-                )
+                page = _decode_text_bytes(self.get_bytes(next_url))
+            if total and int(total[1]) != len(entries) - before:
+                raise ValueError(f"incomplete {config.name} catalog for {year}")
+            if not total and (next_url or len(entries) == before):
+                if not re.search(r"Nessun[oa]? (?:risultat[oi]|document[oi])", _html_label(page), re.I):
+                    raise ValueError(f"unverified {config.name} catalog for {year}")
         return entries
 
     def fetch_and_parse(self, entry: CatalogEntry, config: JurisdictionConfig) -> ParsedAct:
@@ -2492,6 +2494,20 @@ def archive(
     errors: list[dict[str, Any]] = []
 
     try:
+        reclassified = db.execute(
+            "UPDATE acts SET status='metadata_only', text_complete=0, error='No article text', updated_at=? "
+            "WHERE status='complete' AND (COALESCE(articles,0)=0 OR text_complete=0) "
+            "RETURNING jurisdiction",
+            (_utc_now(),),
+        ).fetchall()
+        for slug in {row["jurisdiction"] for row in reclassified}:
+            db.execute(
+                "UPDATE sync_state SET status=CASE WHEN status='complete' THEN 'partial' ELSE status END, "
+                "complete_count=(SELECT COUNT(*) FROM acts WHERE jurisdiction=? AND status='complete') "
+                "WHERE jurisdiction=?",
+                (slug, slug),
+            )
+        db.commit()
         for slug in jurisdictions:
             config = JURISDICTIONS[slug]
             try:
@@ -2506,7 +2522,13 @@ def archive(
                 errors.append({"jurisdiction": slug, "stage": "discovery", "error": str(exc)})
                 db.execute(
                     "INSERT OR REPLACE INTO sync_state VALUES (?,?,?,?,?,?)",
-                    (slug, "failed", _utc_now(), 0, 0, str(exc)),
+                    (
+                        slug, "failed", _utc_now(), 0,
+                        db.execute(
+                            "SELECT COUNT(*) FROM acts WHERE jurisdiction=? AND status='complete'", (slug,)
+                        ).fetchone()[0],
+                        str(exc),
+                    ),
                 )
                 db.commit()
                 continue
@@ -2543,8 +2565,6 @@ def archive(
                 )
             db.commit()
 
-            jur_failures = 0
-            metadata_only = 0
             for entry in entries:
                 existing = db.execute(
                     "SELECT status, relative_path, size_bytes, raw_relative_path FROM acts WHERE item_id=?",
@@ -2577,15 +2597,16 @@ def archive(
                         _write_bytes_atomic(destination / rel_raw, parsed.raw_payload)
                         raw_sha = raw_sha or hashlib.sha256(parsed.raw_payload).hexdigest()
 
+                    text_complete = bool(parsed.articles) and parsed.text_complete
                     db.execute(
                         """
                         UPDATE acts SET
                             urn=?, act_type=?, doc_date=?, doc_number=?, pub_date=?,
                             bur_date=?, bur_number=?, title=?, vigenza_status=?,
-                            source_text_url=?, source_format=?, source_priority=?, status='complete',
+                            source_text_url=?, source_format=?, source_priority=?, status=?,
                             relative_path=?, sha256=?, size_bytes=?,
                             raw_relative_path=?, raw_sha256=?, articles=?,
-                            text_complete=?, metadata_json=?, error=NULL,
+                            text_complete=?, metadata_json=?, error=?,
                             updated_at=?
                         WHERE item_id=?
                         """,
@@ -2602,29 +2623,29 @@ def archive(
                             parsed.entry.source_text_url,
                             parsed.entry.source_format,
                             _source_priority(config, parsed.entry),
+                            "complete" if text_complete else "metadata_only",
                             rel_xml,
                             xml_sha,
                             len(parsed.akn_xml),
                             rel_raw,
                             raw_sha,
                             len(parsed.articles),
-                            1 if parsed.text_complete else 0,
+                            int(text_complete),
                             json.dumps(parsed.entry.extra, ensure_ascii=False),
+                            None if text_complete else "No article text",
                             _utc_now(),
                             entry.item_id,
                         ),
                     )
-                    acquired_this_run[slug] += 1
+                    acquired_this_run[slug] += int(text_complete)
                     db.commit()
                 except _MetadataOnly as exc:
-                    metadata_only += 1
                     db.execute(
                         "UPDATE acts SET status='metadata_only', text_complete=0, error=?, updated_at=? WHERE item_id=?",
                         (str(exc), _utc_now(), entry.item_id),
                     )
                     db.commit()
                 except Exception as exc:
-                    jur_failures += 1
                     logger.warning("Regional act %s failed: %s", entry.item_id, exc)
                     errors.append(
                         {"jurisdiction": slug, "item_id": entry.item_id, "stage": "fetch", "error": str(exc)}
@@ -2635,11 +2656,18 @@ def archive(
                     )
                     db.commit()
 
-            complete_count = db.execute(
-                "SELECT COUNT(*) FROM acts WHERE jurisdiction=? AND status='complete'",
+            counts = dict(db.execute(
+                "SELECT status, COUNT(*) FROM acts WHERE jurisdiction=? GROUP BY status",
                 (slug,),
-            ).fetchone()[0]
-            sync_status = "partial" if jur_failures or metadata_only else "complete"
+            ))
+            complete_count = counts.get("complete", 0)
+            incomplete_count = sum(counts.values()) - complete_count
+            bounded = since_year is not None or until_year is not None or max_items is not None
+            sync_status = "partial" if bounded or incomplete_count or not entries else "complete"
+            status_detail = (
+                f"{incomplete_count} archived acts without complete text"
+                if incomplete_count else None
+            )
             db.execute(
                 "INSERT OR REPLACE INTO sync_state VALUES (?,?,?,?,?,?)",
                 (
@@ -2648,7 +2676,7 @@ def archive(
                     _utc_now(),
                     len(entries),
                     complete_count,
-                    f"{jur_failures} item failures, {metadata_only} metadata only" if jur_failures or metadata_only else None,
+                    status_detail,
                 ),
             )
             db.commit()
@@ -2927,6 +2955,9 @@ def reconcile_with_s3(
             "regional_acts_checked": len(reg_rows),
             "s3_acts_scanned": s3_scanned,
             "matched_total": len(matched),
+            "reconciled_total": reg_db.execute(
+                "SELECT COUNT(*) FROM acts WHERE s3_urn IS NOT NULL"
+            ).fetchone()[0],
             "matched_by_urn": matched_by_urn,
             "matched_by_key": len(matched) - matched_by_urn,
             "by_method": by_method,

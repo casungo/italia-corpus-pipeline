@@ -443,7 +443,8 @@ def parse_dcat_catalog(
                 "license": license_uri,
                 "format": "dcat-rdf",
                 "text": description,
-                "text_complete": True,
+                # The record describes the dataset; distributions are kept as links.
+                "text_complete": bool(description),
                 "official_url": official_url,
                 "download_urls": download_urls,
                 "metadata": {

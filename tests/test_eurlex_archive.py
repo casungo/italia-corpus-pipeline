@@ -1433,3 +1433,40 @@ def test_500_outage_across_years_retries_without_cooldown(tmp_path, monkeypatch)
         with sqlite3.connect(tmp_path / "archive.sqlite") as db:
             assert db.execute("SELECT COUNT(*) FROM acts WHERE retry_at IS NULL").fetchone()[0] == 3
             assert db.execute("SELECT status FROM windows WHERE year=2016").fetchone()[0] == "queued"
+
+
+def test_archive_requeues_in_force_only_windows_without_reprocessing_treaties(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    year = 2000
+    celex = "32000R0001"
+    entry = {
+        "celex": celex, "target_celex": celex, "doc_type": "R", "year": year,
+        "title": "Regolamento", "source_format": "O",
+    }
+    calls = []
+
+    def discover(self, doc_type, year, *, as_of=None, include_repealed=False):
+        calls.append((doc_type, include_repealed))
+        if doc_type == "T":
+            return []
+        return [{**entry, "in_force": 0 if include_repealed else None}]
+
+    monkeypatch.setattr(el.EurlexClient, "discover_year", discover)
+    monkeypatch.setattr(el.EurlexClient, "fetch_xhtml", lambda self, celex: ELI_XHTML.encode())
+    monkeypatch.setattr(el.shutil, "disk_usage", lambda _: SimpleNamespace(free=50 * 1024**3))
+    options = dict(since_year=year, until_year=year, doc_types=("R", "T"))
+    el.archive(tmp_path, **options)
+    with sqlite3.connect(tmp_path / "archive.sqlite") as db:
+        db.execute("UPDATE acts SET sector=NULL, record=json_remove(record, '$.sector')")
+    calls.clear()
+
+    result = el.archive(tmp_path, include_repealed=True, **options)
+    assert calls == [("R", True)]
+    assert result["downloaded_this_run"] == 0
+    with sqlite3.connect(tmp_path / "archive.sqlite") as db:
+        assert db.execute(
+            "SELECT sector, in_force, json_extract(record, '$.sector'), json_extract(record, '$.in_force') "
+            "FROM acts WHERE celex=?", (celex,),
+        ).fetchone() == ("3", 0, "3", 0)
+        assert dict(db.execute("SELECT doc_type, include_repealed FROM windows")) == {"R": 1, "T": 0}

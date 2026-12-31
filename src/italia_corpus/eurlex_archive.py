@@ -1820,6 +1820,13 @@ def _database(destination: Path) -> sqlite3.Connection:
     window_cols = {row["name"] for row in db.execute("PRAGMA table_info(windows)")}
     if "include_repealed" not in window_cols:
         db.execute("ALTER TABLE windows ADD COLUMN include_repealed INTEGER DEFAULT 0")
+    for doc_type, sector in TYPE_SECTORS.items():
+        db.execute(
+            "UPDATE acts SET sector=?, record=CASE WHEN json_valid(record) "
+            "THEN json_set(record, '$.sector', ?) ELSE record END "
+            "WHERE doc_type=? AND sector IS NULL",
+            (sector, sector, doc_type),
+        )
     db.commit()
     return db
 
@@ -1874,7 +1881,7 @@ def _load_existing_acts(db: sqlite3.Connection, celexes: list[str]) -> dict[str,
         batch = celexes[start : start + 500]
         placeholders = ",".join("?" for _ in batch)
         for row in db.execute(
-            f"SELECT celex, status, target_celex, record, retry_at FROM acts WHERE celex IN ({placeholders})",
+            f"SELECT celex, status, target_celex, record, retry_at, in_force, end_of_validity FROM acts WHERE celex IN ({placeholders})",
             batch,
         ):
             existing[row["celex"]] = row
@@ -2160,10 +2167,20 @@ def archive(
                                         and (existing["retry_at"] or "") > retry_cutoff
                                     ):
                                         continue
+                                    in_force = entry.get("in_force")
+                                    if in_force is None:
+                                        entry["in_force"] = existing["in_force"]
+                                    if not entry.get("end_of_validity"):
+                                        entry["end_of_validity"] = existing["end_of_validity"]
                                     if (
                                         existing["status"] == "non_textual"
                                         and existing["target_celex"] == entry["target_celex"]
                                     ):
+                                        db.execute(
+                                            "UPDATE acts SET in_force=COALESCE(?,in_force), "
+                                            "end_of_validity=COALESCE(?,end_of_validity) WHERE celex=?",
+                                            (in_force, entry.get("end_of_validity"), entry["celex"]),
+                                        )
                                         continue
                                     if (
                                         existing["status"] == "complete"
@@ -2172,11 +2189,21 @@ def archive(
                                         rec = json.loads(existing["record"]) if existing["record"] else {}
                                         rel = rec.get("path")
                                         size = rec.get("xml_bytes")
+                                        validity = entry.get("end_of_validity")
                                         if (
                                             rel
                                             and matches_archive_size(destination / rel, size)
                                             and int(rec.get("parser_version") or 1) >= PARSER_VERSION
+                                            and (not validity or validity == rec.get("end_of_validity"))
                                         ):
+                                            if in_force is not None and (
+                                                in_force != existing["in_force"] or in_force != rec.get("in_force")
+                                            ):
+                                                db.execute(
+                                                    "UPDATE acts SET in_force=?, "
+                                                    "record=json_set(record, '$.in_force', ?) WHERE celex=?",
+                                                    (in_force, in_force, entry["celex"]),
+                                                )
                                             continue
                                 pending_entries.append(entry)
 

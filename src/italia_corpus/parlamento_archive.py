@@ -27,7 +27,7 @@ import xml.etree.ElementTree as ET
 from collections.abc import Iterator
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -256,10 +256,23 @@ def _init_db(db_path: Path) -> sqlite3.Connection:
 
 
 def load_normattiva_urns(normattiva_reference: Path | None) -> set[str]:
-    """Load known Normattiva URNs in read-only mode from urn-index.json or corpus.sqlite."""
+    """Load known Normattiva URNs from the exported identities or a legacy index."""
     if normattiva_reference is None:
         return set()
     ref = Path(normattiva_reference)
+    from .hf_publish import IDENTITY_FILE, normattiva_identity_index
+
+    identities = ref if ref.name == IDENTITY_FILE else ref / IDENTITY_FILE
+    if identities.is_file():
+        try:
+            return {
+                urn.casefold()
+                for urns in normattiva_identity_index(identities).values()
+                for urn in urns
+            }
+        except (OSError, ValueError) as exc:
+            logger.warning("Failed reading %s: %s", identities, exc)
+
     index_candidates = [ref] if ref.is_file() and ref.name == "urn-index.json" else [
         ref / "urn-index.json",
         ref / "artifacts" / "urn-index.json",
@@ -268,7 +281,7 @@ def load_normattiva_urns(normattiva_reference: Path | None) -> set[str]:
         if candidate.is_file():
             try:
                 data = json.loads(candidate.read_text(encoding="utf-8"))
-                docs = data.get("documents", {})
+                docs = data.get("documents") if isinstance(data, dict) else None
                 if isinstance(docs, dict):
                     return {str(u).casefold() for u in docs}
             except (OSError, json.JSONDecodeError) as exc:
@@ -291,6 +304,22 @@ def load_normattiva_urns(normattiva_reference: Path | None) -> set[str]:
             except sqlite3.Error as exc:
                 logger.warning("Failed reading %s in read-only mode: %s", candidate, exc)
     return set()
+
+
+def refresh_normattiva_membership(
+    db: sqlite3.Connection, table: Literal["bills", "norm_links"], known_urns: set[str]
+) -> None:
+    if not known_urns:
+        return
+    changes = []
+    for rowid, urn, in_corpus in db.execute(
+        f"SELECT rowid, normattiva_urn, normattiva_in_corpus FROM {table}"
+    ):
+        matches = int(bool(urn and urn.casefold() in known_urns))
+        if matches != in_corpus:
+            changes.append((matches, rowid))
+    db.executemany(f"UPDATE {table} SET normattiva_in_corpus=? WHERE rowid=?", changes)
+    db.commit()
 
 
 def build_law_urn(law_date: str | None, law_number: str | None) -> str | None:
@@ -427,7 +456,7 @@ class ParlamentoClient:
             query = f"""
         PREFIX eli-dl: <http://data.europa.eu/eli/eli-draft-legislation-ontology#>
         PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
-        SELECT ?proc ?procId ?title ?status ?procType ?legalResource ?normattivaUrl ?subject
+        SELECT ?proc ?procId ?title ?status ?procType ?legalResource ?normattivaUrl ?subject ?presentationDate
         WHERE {{
           {{
             SELECT ?proc ?procId WHERE {{
@@ -435,7 +464,7 @@ class ParlamentoClient:
                     eli-dl:parliamentary_term <{term_uri}> .
               OPTIONAL {{ ?proc eli-dl:process_id ?procId }}
             }}
-            ORDER BY ?procId
+            ORDER BY ?procId ?proc
             OFFSET {current_offset}
             LIMIT {batch_limit}
           }}
@@ -443,6 +472,12 @@ class ParlamentoClient:
           OPTIONAL {{ ?proc eli-dl:process_status ?status }}
           OPTIONAL {{ ?proc eli-dl:process_type ?procType }}
           OPTIONAL {{ ?proc eli-dl:is_subject_of ?subject }}
+          OPTIONAL {{
+            ?firstReading eli-dl:forms_part_of ?proc ;
+                          eli-dl:activity_order ?readingOrder ;
+                          eli-dl:activity_start_date ?presentationDate .
+            FILTER (?readingOrder = 1)
+          }}
           OPTIONAL {{
             ?act eli-dl:forms_part_of ?proc ;
                  eli-dl:created_a_realization_of_legal_resource ?legalResource .
@@ -473,11 +508,16 @@ class ParlamentoClient:
                         "title": row.get("title") or None,
                         "status": (row.get("status") or "").rsplit("/", 1)[-1] or None,
                         "nature": (row.get("procType") or "").rsplit("/", 1)[-1] or None,
+                        "presentation_date": None,
                         "normattiva_urn": None,
                         "official_url": proc_uri,
                         "related_urls": [],
                     }
                     grouped[proc_uri] = entry
+
+                if presentation := _normalize_iso_date(row.get("presentationDate")):
+                    previous = entry["presentation_date"]
+                    entry["presentation_date"] = min(previous, presentation) if previous else presentation
 
                 subj = row.get("subject", "")
                 if subj and subj not in entry["related_urls"]:
@@ -1001,6 +1041,18 @@ def archive(
     errors: list[dict[str, Any]] = []
 
     try:
+        refresh_normattiva_membership(db, "bills", known_urns)
+        if not known_urns:
+            known_urns = {
+                urn.casefold() for (urn,) in db.execute(
+                    "SELECT DISTINCT normattiva_urn FROM bills WHERE normattiva_in_corpus=1"
+                ) if urn
+            }
+        db.execute(
+            "UPDATE sync_state SET status='partial', error='ELI-DL returned no legislative processes' "
+            "WHERE source='camera-elidl' AND status='complete' AND items_count=0"
+        )
+        db.commit()
         for leg in legislatures:
             if "camera-elidl" in sources:
                 try:
@@ -1012,7 +1064,9 @@ def archive(
                     for vote in votes:
                         _upsert_vote(db, vote, source="camera-elidl")
                         acquired_counts["votes"] += 1
-                    _upsert_sync_state(db, "camera-elidl", leg, "complete", len(bills))
+                    status = "complete" if bills and max_items is None else "partial"
+                    error = None if bills else "ELI-DL returned no legislative processes"
+                    _upsert_sync_state(db, "camera-elidl", leg, status, len(bills), error=error)
                     db.commit()
                 except Exception as exc:
                     logger.error("Camera ELI-DL leg %s failed: %s", leg, exc)

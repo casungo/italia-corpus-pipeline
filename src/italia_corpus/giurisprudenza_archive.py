@@ -43,7 +43,7 @@ from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
 from .dataset import write_json
-from .parlamento_archive import load_normattiva_urns
+from .parlamento_archive import load_normattiva_urns, refresh_normattiva_membership
 from .source_conditions import SOURCE_CONDITIONS_TEXT
 
 logger = logging.getLogger(__name__)
@@ -1131,6 +1131,8 @@ def _sync_hudoc(
 
         total = page_total
         if not items:
+            if offset < total:
+                raise ValueError(f"HUDOC returned no rows at offset {offset} of {total}")
             _upsert_sync_state(
                 db,
                 "hudoc",
@@ -1188,6 +1190,13 @@ def _sync_hudoc(
                 break
 
             decision_id = f"hudoc:{itemid}"
+            if not html_text:
+                previous = db.execute(
+                    "SELECT text FROM decisions WHERE decision_id=? AND text_complete=1",
+                    (decision_id,),
+                ).fetchone()
+                if previous:
+                    html_text = previous["text"]
             kpdate = _normalize_date(cols.get("kpdate"))
             year = int(kpdate[:4]) if kpdate and kpdate[:4].isdigit() else None
             official_url = HUDOC_ITEM_URL_TEMPLATE.format(itemid=itemid)
@@ -1237,7 +1246,7 @@ def _sync_hudoc(
 
         if paused_info is not None:
             break
-        if (total is not None and offset >= total) or len(items) < length:
+        if total is not None and offset >= total:
             _upsert_sync_state(
                 db,
                 "hudoc",
@@ -1316,6 +1325,13 @@ def archive(
     acquired: dict[str, Any] = {}
 
     try:
+        refresh_normattiva_membership(db, "norm_links", known_urns)
+        if not known_urns:
+            known_urns = {
+                urn.casefold() for (urn,) in db.execute(
+                    "SELECT DISTINCT normattiva_urn FROM norm_links WHERE normattiva_in_corpus=1"
+                ) if urn
+            }
         if "corte-costituzionale" in sources:
             try:
                 acquired["corte-costituzionale"] = _sync_corte_costituzionale(

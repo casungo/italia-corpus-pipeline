@@ -594,6 +594,7 @@ def test_reconcile_with_s3_readonly(tmp_path: Path) -> None:
 
     assert gaz_db_path.read_bytes() == gaz_before
     assert report["matched_total"] == 2
+    assert report["reconciled_total"] == 2
     assert report["matched_by_urn"] == 1
     assert report["matched_by_key"] == 1
     assert report["source_priority_order"] == list(SOURCE_PRIORITY_ORDER)
@@ -915,7 +916,10 @@ def test_demetra_abrogated_uses_linked_original_and_preserves_status() -> None:
 def test_toscana_unavailable_text_retains_retryable_metadata(tmp_path: Path, urn: str, page: str) -> None:
     search = TOSCANA_SEARCH_HTML.replace("urn:nir:regione.toscana:legge:2026-12-21;39", urn)
     client = _PortalClient(["Home", search, page])
-    result = archive(tmp_path, jurisdictions=["toscana"], client=client, max_items=1)
+    year = int(urn.split(":")[-1][:4])
+    result = archive(
+        tmp_path, jurisdictions=["toscana"], client=client, since_year=year, until_year=year, max_items=1,
+    )
     assert result["errors"] == []
     assert result["sync_state"][0]["status"] == "partial"
     assert not list(iter_records(tmp_path))
@@ -1127,3 +1131,51 @@ def test_lazio_abrogata_dall_article_note() -> None:
     config = JURISDICTIONS["lazio"]
     law, = client.discover_catalog(config, since_year=2025, until_year=2025)
     assert client.fetch_and_parse(law, config).vigenza_status == "abrogato"
+
+
+def test_akm_discovery_restarts_hit_page_for_each_year() -> None:
+    config = JURISDICTIONS["toscana"]
+
+    class StatefulPortal(RegioniClient):
+        def get_bytes(self, url: str, **kwargs: Any) -> bytes:
+            self.session.cookies.set("page", "last")
+            return b"La ricerca ha prodotto 1 risultati"
+
+        def post_bytes(self, url: str, data: Any) -> bytes:
+            assert self.session.cookies.get("year") is None
+            self.session.cookies.set("year", data["anno"])
+            html = TOSCANA_SEARCH_HTML.replace("2026", data["anno"])
+            return ("La ricerca ha prodotto 1 risultati" + html).encode()
+
+    rows = StatefulPortal(request_interval=0).discover_catalog(config, since_year=2021, until_year=2023)
+    assert [row.doc_date for row in rows] == ["2023-12-21", "2022-12-21", "2021-12-21"]
+
+
+def test_akm_discovery_rejects_truncated_year() -> None:
+    client = _PortalClient(["Home", "La ricerca ha prodotto 2 risultati" + TOSCANA_SEARCH_HTML, ""])
+    with pytest.raises(ValueError, match="incomplete Regione Toscana catalog for 2026"):
+        client.discover_catalog(JURISDICTIONS["toscana"], since_year=2026, until_year=2026)
+
+
+def test_empty_regional_akn_retains_raw_and_retries_legacy_rows(tmp_path: Path) -> None:
+    root = ET.fromstring(TOSCANA_AKM)
+    body = root.find("body")
+    assert body is not None
+    body.clear()
+    empty_akm = ET.tostring(root, encoding="unicode")
+    search = "La ricerca ha prodotto 1 risultati" + TOSCANA_SEARCH_HTML
+    pages = ["Home", search, TOSCANA_ARTICLE_HTML, empty_akm]
+    options = dict(jurisdictions=("toscana",), since_year=2026, until_year=2026, max_items=1)
+    first = archive(tmp_path, client=_PortalClient(pages), **options)
+    assert first["totals"]["acts_complete"] == 0
+    assert first["sync_state"][0]["status"] == "partial"
+    with sqlite3.connect(tmp_path / "archive.sqlite") as db:
+        raw_path, status = db.execute("SELECT raw_relative_path,status FROM acts").fetchone()
+        assert status == "metadata_only"
+        assert (tmp_path / raw_path).is_file()
+        db.execute("UPDATE acts SET status='complete'")
+        db.execute("UPDATE sync_state SET status='complete', complete_count=1")
+    second = archive(tmp_path, client=_PortalClient([*pages[:3], TOSCANA_AKM.decode()]), **options)
+    assert second["totals"]["acts_complete"] == 1
+    assert second["sync_state"][0]["status"] == "partial"
+    assert list(iter_records(tmp_path))[0]["articles"] > 0

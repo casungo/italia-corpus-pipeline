@@ -900,7 +900,7 @@ def _lavoro_locali_archive(args):
         verify=args.verify,
     )
     _print(result, True)
-    return 1 if result["errors"] else 0
+    return 1 if result["errors_this_run"] else 0
 
 
 def _regioni_archive(args):
@@ -932,6 +932,7 @@ def _regioni_archive(args):
     )
     if args.reconcile_s3:
         result["reconcile_s3"] = reconcile_with_s3(args.destination, args.reconcile_s3, apply=True)
+        result["totals"]["acts_reconciled_s3"] = result["reconcile_s3"]["reconciled_total"]
         write_json(args.destination / "archive-status.json", result)
     _print(result, True)
     return 1 if result["errors"] else 0

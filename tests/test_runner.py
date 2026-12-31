@@ -1405,22 +1405,31 @@ def test_archive_hf_watermarks_cover_all_configs(tmp_path: Path) -> None:
     wm2 = runner._archive_hf_watermark(eurlex_dir, "eurlex")
     assert wm2 is not None and wm2 != wm1
 
+    with sqlite3.connect(eurlex_dir / "archive.sqlite") as db:
+        db.execute("UPDATE acts SET record=json_set(record, '$.in_force', 0) WHERE doc_type='COR'")
+    assert runner._archive_hf_watermark(eurlex_dir, "eurlex") != wm2
+
     # Parlamento watermark ignores updated_at churn
     parl_dir = tmp_path / "parlamento"
     parl_dir.mkdir()
     with sqlite3.connect(parl_dir / "archive.sqlite") as db:
         db.execute(
             "CREATE TABLE bills (bill_id TEXT, status TEXT, approved_law_number TEXT, "
-            "approved_law_date TEXT, normattiva_urn TEXT, normattiva_in_corpus INT, title TEXT, updated_at TEXT)"
+            "approved_law_date TEXT, normattiva_urn TEXT, normattiva_in_corpus INT, title TEXT, "
+            "updated_at TEXT, presentation_date TEXT)"
         )
         db.execute(
             "CREATE TABLE akn_documents (doc_id TEXT, sha256 TEXT, status TEXT)"
         )
-        db.execute("INSERT INTO bills VALUES ('s:19:1', 'In corso', NULL, NULL, NULL, 0, 'DDL', 't1')")
+        db.execute("INSERT INTO bills VALUES ('s:19:1', 'In corso', NULL, NULL, NULL, 0, 'DDL', 't1', NULL)")
     pw1 = runner._archive_hf_watermark(parl_dir, "parlamento")
     with sqlite3.connect(parl_dir / "archive.sqlite") as db:
         db.execute("UPDATE bills SET updated_at='t2'")
     assert runner._archive_hf_watermark(parl_dir, "parlamento") == pw1
+
+    with sqlite3.connect(parl_dir / "archive.sqlite") as db:
+        db.execute("UPDATE bills SET presentation_date='2023-10-19'")
+    assert runner._archive_hf_watermark(parl_dir, "parlamento") != pw1
 
     # Giurisprudenza, regioni, prassi, lavoro_locali
     for cfg, sql in (
@@ -1444,10 +1453,11 @@ def test_archive_hf_watermarks_cover_all_configs(tmp_path: Path) -> None:
         ),
         (
             "lavoro_locali",
-            "CREATE TABLE contracts (contract_id TEXT, codice_ccnl TEXT, title TEXT, scadenza_date TEXT, official_url TEXT);"
+            "CREATE TABLE contracts (contract_id TEXT, codice_ccnl TEXT, title TEXT, stipula_date TEXT, "
+            "decorrenza_date TEXT, scadenza_date TEXT, pubblicazione_date TEXT, official_url TEXT);"
             "CREATE TABLE local_entities (entity_record_id TEXT, entity_name TEXT, role TEXT, person_name TEXT, effective_date TEXT);"
             "CREATE TABLE statutes (statute_id TEXT, entity_name TEXT, delibera_year INT, pdf_url TEXT);"
-            "INSERT INTO contracts VALUES ('c1', 'A01', 'CCNL', '2027-01-01', 'https://example.it');",
+            "INSERT INTO contracts VALUES ('c1', 'A01', 'CCNL', NULL, NULL, '2027-01-01', NULL, 'https://example.it');",
         ),
     ):
         d = tmp_path / cfg
