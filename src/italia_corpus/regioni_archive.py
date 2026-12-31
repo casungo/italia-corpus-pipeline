@@ -2217,7 +2217,7 @@ class RegioniClient:
         offset = 0
         total: int | None = None
         while max_works is None or len(seen) < max_works:
-            limit = 50 if max_works is None else min(50, max_works - len(seen))
+            limit = 10 if max_works is None else min(10, max_works - len(seen))
             query = urlencode({**params, "limit": limit, "offset": offset}, doseq=True)
             result = json.loads(self.get_bytes(f"{_WELEX_API}search?{query}"))
             rows, count = result["value"], result["count"]
