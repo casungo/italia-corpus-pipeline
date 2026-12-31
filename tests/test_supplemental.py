@@ -242,7 +242,11 @@ def test_fetch_opendata_missing_acquires_upgrades_skips_repealed_and_caches(
         fetched.append(source)
         return payloads[source]
 
+    def fail_html_fallback(**kw):
+        raise ValueError("no html title")
+
     monkeypatch.setattr(normattiva_pipeline, "_fetch_direct_akn", fake_fetch)
+    monkeypatch.setattr(supplemental, "_fetch_normattiva_html", fail_html_fallback)
 
     covered_v: set[tuple[str, str]] = set()
     covered_all = {("25G00143", "2025-09-25"), ("24G00050", "2024-05-05")}
@@ -324,3 +328,49 @@ def test_fetch_opendata_missing_preserves_cached_xml_on_transient_network_error(
     status = json.loads((dest / "status.json").read_text())
     assert status["complete"] is False
     assert status["pending"] == 1
+
+
+def test_parse_normattiva_html_source_and_opendata_html_fallback(tmp_path, monkeypatch) -> None:
+    import sqlite3
+    from italia_corpus import normattiva, normattiva_pipeline, supplemental
+
+    html_page = (
+        '<html><head>'
+        '<title>LEGGE 29 dicembre 2026, n. 239 - Normattiva</title>'
+        '<meta name="description" content="Tutela dei caregiver. (26G00255)">'
+        '</head><body><a href="/uri-res/N2Ls?urn:nir:stato:legge:2009-03-03;18">rif</a></body></html>'
+    )
+    meta = supplemental._parse_normattiva_html_source(
+        html_page,
+        code="26G00255",
+        publication_date="2026-12-29",
+        act_type="LEGGE",
+        url="https://www.normattiva.it/atto/caricaDettaglioAtto?atto.codiceRedazionale=26G00255",
+    )
+    assert meta["urn"] == "urn:nir:stato:legge:2026-12-29;239"
+    assert meta["date"] == "2026-12-29"
+    assert meta["number"] == "239"
+    assert meta["title"] == "Tutela dei caregiver."
+
+    monkeypatch.setattr(
+        normattiva,
+        "fetch_opendata_catalog",
+        lambda **kw: [{"code": "26G00255", "publication_date": "2026-12-29", "type": "LEGGE", "year": 2026}],
+    )
+    monkeypatch.setattr(
+        normattiva_pipeline,
+        "_fetch_direct_akn",
+        lambda session, source, cov: b"<html><body>error page</body></html>",
+    )
+    monkeypatch.setattr(
+        supplemental,
+        "_fetch_normattiva_html",
+        lambda **kw: supplemental._akn_document(meta, [("1", "Contenuto art. 1.")]),
+    )
+    dest = tmp_path / "opendata-fb"
+    sources = supplemental.fetch_opendata_missing(set(), set(), dest, "2026-12-30", since_year=2026, workers=1)
+    assert sources == [(supplemental.OPENDATA_COLLECTION, "V", dest / "vigente")]
+    assert (dest / "vigente" / "2026-12-29_26G00255.xml").is_file()
+    with sqlite3.connect(dest / "opendata.sqlite") as db:
+        status = db.execute("SELECT status FROM acts WHERE code='26G00255'").fetchone()[0]
+    assert status == "complete"

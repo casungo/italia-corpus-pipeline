@@ -22,6 +22,7 @@ Verified official structured endpoints:
 from __future__ import annotations
 
 import csv
+import html
 import io
 import json
 import logging
@@ -30,8 +31,9 @@ import sqlite3
 import time
 import zipfile
 import xml.etree.ElementTree as ET
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
@@ -64,6 +66,9 @@ CORTE_COST_IMPUGNATE_ZIPS: dict[str, str] = {
 }
 
 OPENGA_API_BASE = "https://openga.giustizia-amministrativa.it/api/3/action"
+OPENGA_ACT_PACKAGE_RE = re.compile(r"-(sentenze|ordinanze|decreti|pareri)$")
+OPENGA_PAGE_SIZE = 200
+_YEAR_IN_TEXT_RE = re.compile(r"\b(19\d{2}|20\d{2})\b")
 HUDOC_QUERY_URL = "https://hudoc.echr.coe.int/app/query/results"
 HUDOC_HTML_BODY_URL = "https://hudoc.echr.coe.int/app/conversion/docx/html/body"
 HUDOC_ITEM_URL_TEMPLATE = "https://hudoc.echr.coe.int/eng?i={itemid}"
@@ -72,6 +77,48 @@ ALL_SOURCES = ("corte-costituzionale", "openga", "hudoc")
 DEFAULT_SOURCES = ("corte-costituzionale", "openga", "hudoc")
 DEFAULT_TIMEOUT = 45.0
 DEFAULT_REQUEST_INTERVAL = 0.2
+DEFAULT_HUDOC_PAGE_SIZE = 50
+DEFAULT_HUDOC_MAX_429_RETRIES = 3
+DEFAULT_HUDOC_BACKOFF_BASE = 5.0
+DEFAULT_HUDOC_BACKOFF_MAX = 120.0
+
+
+class RateLimitError(RuntimeError):
+    """Raised when an upstream endpoint keeps returning HTTP 429 after retries."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        url: str,
+        retry_after: float | None = None,
+        status_code: int = 429,
+    ) -> None:
+        super().__init__(message)
+        self.url = url
+        self.retry_after = retry_after
+        self.status_code = status_code
+
+
+def _parse_retry_after(value: str | None) -> float | None:
+    if not value:
+        return None
+    raw = value.strip()
+    if not raw:
+        return None
+    try:
+        seconds = float(raw)
+        return max(0.0, seconds)
+    except ValueError:
+        pass
+    try:
+        target = parsedate_to_datetime(raw)
+        if target.tzinfo is None:
+            target = target.replace(tzinfo=timezone.utc)
+        delta = (target - datetime.now(timezone.utc)).total_seconds()
+        return max(0.0, delta)
+    except (TypeError, ValueError):
+        return None
 
 _DD_MM_YYYY_RE = re.compile(r"^(\d{2})/(\d{2})/(\d{4})$")
 _ISO_DATE_RE = re.compile(r"(\d{4}-\d{2}-\d{2})")
@@ -189,10 +236,11 @@ def _decode_json_bytes(raw: bytes) -> Any:
 
 def _build_session() -> requests.Session:
     session = requests.Session()
+    # Do not burst-retry HTTP 429 inside urllib3; HUDOC applies Retry-After / backoff explicitly.
     retry = Retry(
         total=3,
         backoff_factor=0.6,
-        status_forcelist=(429, 500, 502, 503, 504),
+        status_forcelist=(500, 502, 503, 504),
         allowed_methods=("GET", "HEAD"),
         raise_on_status=False,
     )
@@ -201,6 +249,56 @@ def _build_session() -> requests.Session:
     session.mount("http://", adapter)
     session.headers.update({"User-Agent": "italia-corpus-giurisprudenza/1.0"})
     return session
+
+
+def _ensure_sync_state_cursor_column(db: sqlite3.Connection) -> None:
+    cols = {row[1] for row in db.execute("PRAGMA table_info(sync_state)")}
+    if "cursor" not in cols:
+        db.execute("ALTER TABLE sync_state ADD COLUMN cursor TEXT")
+
+
+def _upsert_sync_state(
+    db: sqlite3.Connection,
+    source: str,
+    partition: str,
+    status: str,
+    items_count: int,
+    error: str | None = None,
+    cursor: str | None = None,
+) -> None:
+    db.execute(
+        """
+        INSERT OR REPLACE INTO sync_state (
+            source, partition, status, checked_at, items_count, error, cursor
+        ) VALUES (?,?,?,?,?,?,?)
+        """,
+        (source, partition, status, _utc_now(), items_count, error, cursor),
+    )
+
+
+def _load_hudoc_cursor(db: sqlite3.Connection, partition: str) -> tuple[str | None, int]:
+    row = db.execute(
+        "SELECT status, cursor FROM sync_state WHERE source='hudoc' AND partition=?",
+        (partition,),
+    ).fetchone()
+    if not row:
+        return None, 0
+    status = str(row["status"] or "")
+    raw_cursor = row["cursor"]
+    if not raw_cursor or status not in {"paused", "in_progress", "partial", "failed"}:
+        return status, 0
+    try:
+        parsed = json.loads(str(raw_cursor))
+        if isinstance(parsed, dict) and parsed.get("offset") is not None:
+            return status, max(0, int(parsed["offset"]))
+        if isinstance(parsed, int):
+            return status, max(0, parsed)
+    except (TypeError, ValueError, json.JSONDecodeError):
+        try:
+            return status, max(0, int(str(raw_cursor).strip()))
+        except ValueError:
+            pass
+    return status, 0
 
 
 def _init_db(db_path: Path) -> sqlite3.Connection:
@@ -219,6 +317,7 @@ def _init_db(db_path: Path) -> sqlite3.Connection:
             checked_at TEXT NOT NULL,
             items_count INTEGER NOT NULL DEFAULT 0,
             error TEXT,
+            cursor TEXT,
             PRIMARY KEY (source, partition)
         );
 
@@ -279,6 +378,7 @@ def _init_db(db_path: Path) -> sqlite3.Connection:
         CREATE INDEX IF NOT EXISTS idx_norm_links_urn ON norm_links (normattiva_urn, impact_status);
         """
     )
+    _ensure_sync_state_cursor_column(db)
     db.commit()
     return db
 
@@ -397,10 +497,18 @@ class GiurisprudenzaClient:
         session: requests.Session | None = None,
         timeout: float = DEFAULT_TIMEOUT,
         request_interval: float = DEFAULT_REQUEST_INTERVAL,
+        hudoc_max_429_retries: int = DEFAULT_HUDOC_MAX_429_RETRIES,
+        hudoc_backoff_base: float = DEFAULT_HUDOC_BACKOFF_BASE,
+        hudoc_backoff_max: float = DEFAULT_HUDOC_BACKOFF_MAX,
+        sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
         self.session = session or _build_session()
         self.timeout = timeout
         self.request_interval = request_interval
+        self.hudoc_max_429_retries = max(0, hudoc_max_429_retries)
+        self.hudoc_backoff_base = max(0.0, hudoc_backoff_base)
+        self.hudoc_backoff_max = max(0.0, hudoc_backoff_max)
+        self._sleep = sleep_fn
         self._last_request = 0.0
 
     def _pace(self) -> None:
@@ -408,8 +516,49 @@ class GiurisprudenzaClient:
             return
         elapsed = time.monotonic() - self._last_request
         if elapsed < self.request_interval:
-            time.sleep(self.request_interval - elapsed)
+            self._sleep(self.request_interval - elapsed)
         self._last_request = time.monotonic()
+
+    def _hudoc_get(
+        self,
+        url: str,
+        *,
+        params: dict[str, str | int],
+        headers: dict[str, str] | None = None,
+    ) -> requests.Response:
+        for attempt in range(self.hudoc_max_429_retries + 1):
+            self._pace()
+            resp = self.session.get(url, params=params, headers=headers, timeout=self.timeout)
+            if resp.status_code != 429:
+                return resp
+            retry_after = _parse_retry_after(resp.headers.get("Retry-After"))
+            if attempt >= self.hudoc_max_429_retries:
+                raise RateLimitError(
+                    f"429 Client Error: Too Many Requests for url: {resp.url}",
+                    url=str(resp.url),
+                    retry_after=retry_after,
+                )
+            if retry_after is not None and retry_after > self.hudoc_backoff_max:
+                raise RateLimitError(
+                    f"429 Client Error: Retry-After ({retry_after:.0f}s) exceeds max backoff for url: {resp.url}",
+                    url=str(resp.url),
+                    retry_after=retry_after,
+                )
+            delay = (
+                retry_after
+                if retry_after is not None
+                else min(self.hudoc_backoff_max, self.hudoc_backoff_base * (2**attempt))
+            )
+            logger.warning(
+                "HUDOC rate limited (429) on %s (attempt %d/%d); backing off %.1fs",
+                resp.url,
+                attempt + 1,
+                self.hudoc_max_429_retries,
+                delay,
+            )
+            if delay > 0:
+                self._sleep(delay)
+        raise RateLimitError(f"429 Client Error: Too Many Requests for url: {url}", url=url)
 
     def download_bytes(self, url: str) -> bytes:
         self._pace()
@@ -417,7 +566,9 @@ class GiurisprudenzaClient:
         resp.raise_for_status()
         return resp.content
 
-    def openga_search_packages(self, *, rows: int = 20, start: int = 0) -> list[dict[str, Any]]:
+    def openga_search_page(
+        self, *, rows: int = OPENGA_PAGE_SIZE, start: int = 0
+    ) -> tuple[int, list[dict[str, Any]]]:
         self._pace()
         resp = self.session.get(
             f"{OPENGA_API_BASE}/package_search",
@@ -428,7 +579,13 @@ class GiurisprudenzaClient:
         payload = resp.json()
         if not payload.get("success"):
             raise ValueError(f"OpenGA CKAN error: {payload}")
-        return list(payload.get("result", {}).get("results", []))
+        result = payload.get("result", {})
+        total = int(result.get("count", 0))
+        return total, list(result.get("results", []))
+
+    def openga_search_packages(self, *, rows: int = 20, start: int = 0) -> list[dict[str, Any]]:
+        _total, results = self.openga_search_page(rows=rows, start=start)
+        return results
 
     def hudoc_search(
         self,
@@ -455,11 +612,10 @@ class GiurisprudenzaClient:
             "start": start,
             "length": length,
         }
-        resp = self.session.get(
+        resp = self._hudoc_get(
             HUDOC_QUERY_URL,
             params=params,
             headers={"Accept": "application/json"},
-            timeout=self.timeout,
         )
         resp.raise_for_status()
         payload = resp.json()
@@ -468,11 +624,9 @@ class GiurisprudenzaClient:
         return total, items
 
     def hudoc_fetch_html_text(self, itemid: str) -> str | None:
-        self._pace()
-        resp = self.session.get(
+        resp = self._hudoc_get(
             HUDOC_HTML_BODY_URL,
             params={"library": "ECHR", "id": itemid},
-            timeout=self.timeout,
         )
         if resp.status_code == 204 or not resp.content.strip():
             return None
@@ -566,9 +720,8 @@ def _sync_corte_costituzionale(
                             )
                             saved_reg += 1
                             counts["norm_links"] += 1
-            db.execute(
-                "INSERT OR REPLACE INTO sync_state VALUES (?,?,?,?,?,NULL)",
-                ("corte-costituzionale", f"impugnate:{reg_name}", "complete", _utc_now(), saved_reg),
+            _upsert_sync_state(
+                db, "corte-costituzionale", f"impugnate:{reg_name}", "complete", saved_reg
             )
             db.commit()
 
@@ -596,7 +749,27 @@ def _sync_corte_costituzionale(
                     continue
                 decision_id = f"cortecost:{anno}:{tipo}:{num}"
                 dispositivo = p.get("dispositivo")
+                epigrafe = p.get("epigrafe")
                 testo = p.get("testo")
+                if testo:
+                    effective_text: str | None = testo
+                    text_complete = 1
+                elif epigrafe and dispositivo:
+                    epigrafe_clean = re.sub(
+                        r"\r\n?", "\n", html.unescape(str(epigrafe))
+                    ).strip()
+                    dispositivo_clean = re.sub(
+                        r"\r\n?", "\n", html.unescape(str(dispositivo))
+                    ).strip()
+                    if epigrafe_clean and dispositivo_clean:
+                        effective_text = f"{epigrafe_clean}\n\n{dispositivo_clean}"
+                        text_complete = 1
+                    else:
+                        effective_text = None
+                        text_complete = 0
+                else:
+                    effective_text = None
+                    text_complete = 0
                 official_url = (
                     f"https://www.cortecostituzionale.it/actionSchedaPronuncia.do"
                     f"?anno={anno}&numero={num}"
@@ -622,10 +795,10 @@ def _sync_corte_costituzionale(
                         _normalize_date(p.get("data_deposito")),
                         "it",
                         f"{tipo} {num}/{anno}",
-                        p.get("epigrafe") or None,
+                        epigrafe or None,
                         dispositivo or None,
-                        testo or None,
-                        1 if testo else 0,
+                        effective_text,
+                        text_complete,
                         "json",
                         official_url,
                         json.dumps(
@@ -673,9 +846,8 @@ def _sync_corte_costituzionale(
                     counts["norm_links"] += 1
                 saved_part += 1
                 counts["decisions"] += 1
-        db.execute(
-            "INSERT OR REPLACE INTO sync_state VALUES (?,?,?,?,?,NULL)",
-            ("corte-costituzionale", f"pronunce:{part}", "complete", _utc_now(), saved_part),
+        _upsert_sync_state(
+            db, "corte-costituzionale", f"pronunce:{part}", "complete", saved_part
         )
         db.commit()
 
@@ -715,13 +887,50 @@ def _sync_corte_costituzionale(
                     )
                     saved_massime += 1
                     counts["massime"] += 1
-            db.execute(
-                "INSERT OR REPLACE INTO sync_state VALUES (?,?,?,?,?,NULL)",
-                ("corte-costituzionale", f"massime:{part}", "complete", _utc_now(), saved_massime),
+            _upsert_sync_state(
+                db, "corte-costituzionale", f"massime:{part}", "complete", saved_massime
             )
             db.commit()
 
     return counts
+
+
+def _openga_resource_is_historical(res: dict[str, Any], *, current_year: int) -> bool:
+    label = f"{res.get('name') or ''} {res.get('url') or ''}"
+    years = [int(y) for y in _YEAR_IN_TEXT_RE.findall(label)]
+    return bool(years) and max(years) < current_year - 1
+
+
+def _openga_select_resources(pkg: dict[str, Any]) -> list[dict[str, Any]]:
+    """Return one structured resource per period (preferring JSON over CSV; never PDF/ODS)."""
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for res in pkg.get("resources", []):
+        fmt = str(res.get("format") or "").upper()
+        url = str(res.get("url") or "")
+        if fmt not in {"JSON", "CSV"} or not url:
+            continue
+        raw_name = str(res.get("name") or url.rsplit("/", 1)[-1])
+        key = re.sub(r"\.(json|csv)$", "", raw_name.strip().lower())
+        grouped.setdefault(key, []).append(res)
+    selected: list[dict[str, Any]] = []
+    for key in sorted(grouped):
+        candidates = grouped[key]
+        candidates.sort(
+            key=lambda r: (
+                0 if str(r.get("format") or "").upper() == "JSON" else 1,
+                str(r.get("name") or ""),
+            )
+        )
+        selected.append(candidates[0])
+    # Newer/current-year resources first so incremental runs refresh fresh rulings immediately.
+    selected.sort(
+        key=lambda r: max(
+            (int(y) for y in _YEAR_IN_TEXT_RE.findall(f"{r.get('name') or ''} {r.get('url') or ''}")),
+            default=0,
+        ),
+        reverse=True,
+    )
+    return selected
 
 
 def _sync_openga(
@@ -731,50 +940,257 @@ def _sync_openga(
     max_items: int | None,
 ) -> int:
     """Acquire metadata-only administrative court records from OpenGA CKAN (JSON/CSV, never PDF)."""
-    packages = client.openga_search_packages(rows=20 if max_items is None else min(20, max_items + 5))
+    packages: list[dict[str, Any]] = []
+    if hasattr(client, "openga_search_page"):
+        start = 0
+        while True:
+            total, page = client.openga_search_page(rows=OPENGA_PAGE_SIZE, start=start)
+            if not page:
+                break
+            packages.extend(page)
+            start += len(page)
+            if start >= total:
+                break
+    else:
+        packages = client.openga_search_packages(rows=20 if max_items is None else min(20, max_items + 5))
+
+    act_packages = [
+        pkg for pkg in packages if OPENGA_ACT_PACKAGE_RE.search(str(pkg.get("name") or ""))
+    ]
+    target_packages = act_packages if act_packages else packages
+    target_packages.sort(key=lambda p: str(p.get("name") or ""))
+
+    current_year = datetime.now(timezone.utc).year
     saved = 0
-    for pkg in packages:
+    for pkg in target_packages:
         if max_items is not None and saved >= max_items:
             break
         pkg_name = str(pkg.get("name") or "")
-        # Prioritize sentenze/ordinanze/decreti packages; skip PDF resources strictly.
-        resources = [
-            r
-            for r in pkg.get("resources", [])
-            if str(r.get("format") or "").upper() in {"JSON", "CSV"} and r.get("url")
-        ]
-        if not resources:
-            continue
-        # Prefer JSON over CSV for the most recent resource in each package
-        resources.sort(key=lambda r: (0 if str(r.get("format")).upper() == "JSON" else 1, str(r.get("name") or "")))
-        res = resources[0]
-        fmt = str(res.get("format") or "").upper()
-        url = str(res["url"])
-        try:
-            raw = client.download_bytes(url)
-        except Exception as exc:
-            logger.warning("OpenGA resource %s failed: %s", url, exc)
-            continue
-
-        records: list[dict[str, Any]] = []
-        if fmt == "JSON":
-            parsed = _decode_json_bytes(raw)
-            if isinstance(parsed, list):
-                records = [r for r in parsed if isinstance(r, dict)]
-        elif fmt == "CSV":
-            reader = csv.DictReader(io.StringIO(raw.decode("utf-8-sig", errors="replace")))
-            records = list(reader)
-
-        for idx, rec in enumerate(records):
+        for res in _openga_select_resources(pkg):
             if max_items is not None and saved >= max_items:
                 break
-            prov_num = str(
-                rec.get("NUMERO_PROVVEDIMENTO")
-                or rec.get("NUMERO_RICORSO")
-                or f"row-{idx}"
+            res_id = str(res.get("id") or res.get("name") or res.get("url"))
+            partition = f"{pkg_name}:{res_id}"
+            is_historical = _openga_resource_is_historical(res, current_year=current_year)
+            if max_items is None and is_historical:
+                prior = db.execute(
+                    "SELECT status FROM sync_state WHERE source='openga' AND partition=?",
+                    (partition,),
+                ).fetchone()
+                if prior and prior["status"] == "complete":
+                    continue
+
+            fmt = str(res.get("format") or "").upper()
+            url = str(res["url"])
+            try:
+                raw = client.download_bytes(url)
+            except Exception as exc:
+                logger.warning("OpenGA resource %s failed: %s", url, exc)
+                _upsert_sync_state(db, "openga", partition, "failed", 0, error=str(exc))
+                db.commit()
+                continue
+
+            records: list[dict[str, Any]] = []
+            if fmt == "JSON":
+                parsed = _decode_json_bytes(raw)
+                if isinstance(parsed, list):
+                    records = [r for r in parsed if isinstance(r, dict)]
+            elif fmt == "CSV":
+                reader = csv.DictReader(io.StringIO(raw.decode("utf-8-sig", errors="replace")))
+                records = list(reader)
+
+            res_saved = 0
+            now = _utc_now()
+            for idx, rec in enumerate(records):
+                if max_items is not None and saved >= max_items:
+                    break
+                prov_num = str(
+                    rec.get("NUMERO_PROVVEDIMENTO")
+                    or rec.get("NUMERO_RICORSO")
+                    or f"row-{idx}"
+                ).strip()
+                year_raw = str(rec.get("ANNO_PUBBLICAZIONE") or "").strip()
+                sezione = str(rec.get("CODICE_SEZIONE") or "").strip()
+                if prov_num.startswith("row-"):
+                    decision_id = f"openga:{pkg_name}:{res_id}:{prov_num}"
+                elif year_raw and not prov_num.startswith(year_raw):
+                    id_tail = f"{year_raw}:{sezione}:{prov_num}" if sezione else f"{year_raw}:{prov_num}"
+                    decision_id = f"openga:{pkg_name}:{id_tail}"
+                else:
+                    decision_id = f"openga:{pkg_name}:{prov_num}"
+                db.execute(
+                    """
+                    INSERT OR REPLACE INTO decisions (
+                        decision_id, source, court, ecli, year, number, decision_type,
+                        decision_date, deposit_date, language, title, epigrafe,
+                        dispositivo, text, text_complete, format, official_url,
+                        metadata_json, updated_at
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    """,
+                    (
+                        decision_id,
+                        "openga",
+                        str(rec.get("NOME_SEDE") or pkg.get("title") or "Giustizia Amministrativa"),
+                        None,
+                        int(year_raw) if year_raw.isdigit() else None,
+                        prov_num,
+                        str(rec.get("TIPO_PROVVEDIMENTO") or rec.get("TIPO_RICORSO") or pkg_name),
+                        _normalize_date(rec.get("DATA_PUBBLICAZIONE")),
+                        _normalize_date(rec.get("DATA_DEPOSITO_RICORSO")),
+                        "it",
+                        str(rec.get("OGGETTO_RICORSO") or pkg.get("title") or "")[:500] or None,
+                        None,
+                        str(rec.get("ESITO_PROVVEDIMENTO") or "") or None,
+                        None,
+                        0,
+                        fmt.lower(),
+                        url,
+                        json.dumps(rec, ensure_ascii=False),
+                        now,
+                    ),
+                )
+                saved += 1
+                res_saved += 1
+            status = "complete" if max_items is None or res_saved == len(records) else "partial"
+            _upsert_sync_state(db, "openga", partition, status, res_saved)
+            db.commit()
+    _upsert_sync_state(db, "openga", "ckan-metadata", "complete", saved)
+    db.commit()
+    return saved
+
+
+def _hudoc_partition_key(
+    respondent: str, doctype: str | None, language: str | None
+) -> str:
+    base = f"{respondent}:{doctype or 'all'}"
+    return f"{base}:{language.upper()}" if language else base
+
+
+def _sync_hudoc(
+    db: sqlite3.Connection,
+    client: GiurisprudenzaClient,
+    *,
+    max_items: int | None,
+    respondent: str = "ITA",
+    doctype: str | None = "HEJUD",
+    language: str | None = None,
+    reset_cursor: bool = False,
+) -> tuple[int, dict[str, Any] | None]:
+    """Acquire CEDU / ECHR decisions for Italy from HUDOC JSON + HTML body with cursor resume."""
+    partition = _hudoc_partition_key(respondent, doctype, language)
+    if reset_cursor:
+        offset = 0
+        _upsert_sync_state(
+            db,
+            "hudoc",
+            partition,
+            "in_progress",
+            0,
+            cursor=json.dumps({"offset": 0, "last_itemid": None, "total": None}),
+        )
+        db.commit()
+    else:
+        _prev_status, offset = _load_hudoc_cursor(db, partition)
+
+    saved = 0
+    total: int | None = None
+    last_itemid: str | None = None
+    paused_info: dict[str, Any] | None = None
+
+    while max_items is None or saved < max_items:
+        remaining = None if max_items is None else max_items - saved
+        length = min(DEFAULT_HUDOC_PAGE_SIZE, remaining) if remaining is not None else DEFAULT_HUDOC_PAGE_SIZE
+        try:
+            page_total, items = client.hudoc_search(
+                respondent=respondent,
+                doctype=doctype,
+                language=language,
+                start=offset,
+                length=length,
             )
-            year_raw = str(rec.get("ANNO_PUBBLICAZIONE") or "")
-            decision_id = f"openga:{pkg_name}:{prov_num}"
+        except RateLimitError as exc:
+            cursor_payload = {
+                "offset": offset,
+                "last_itemid": last_itemid,
+                "total": total,
+                "paused_on": "search",
+                "retry_after": exc.retry_after,
+            }
+            _upsert_sync_state(
+                db,
+                "hudoc",
+                partition,
+                "paused",
+                offset,
+                error=str(exc),
+                cursor=json.dumps(cursor_payload),
+            )
+            db.commit()
+            paused_info = {"source": "hudoc", "partition": partition, "offset": offset, "error": str(exc)}
+            break
+
+        total = page_total
+        if not items:
+            _upsert_sync_state(
+                db,
+                "hudoc",
+                partition,
+                "complete",
+                offset,
+                cursor=json.dumps({"offset": offset, "last_itemid": last_itemid, "total": total}),
+            )
+            db.commit()
+            break
+
+        for cols in items:
+            if max_items is not None and saved >= max_items:
+                break
+            itemid = str(cols.get("itemid") or "").strip()
+            if not itemid:
+                offset += 1
+                _upsert_sync_state(
+                    db,
+                    "hudoc",
+                    partition,
+                    "in_progress",
+                    offset,
+                    cursor=json.dumps({"offset": offset, "last_itemid": last_itemid, "total": total}),
+                )
+                db.commit()
+                continue
+            try:
+                html_text = client.hudoc_fetch_html_text(itemid)
+            except RateLimitError as exc:
+                cursor_payload = {
+                    "offset": offset,
+                    "last_itemid": last_itemid,
+                    "total": total,
+                    "paused_on": itemid,
+                    "retry_after": exc.retry_after,
+                }
+                _upsert_sync_state(
+                    db,
+                    "hudoc",
+                    partition,
+                    "paused",
+                    offset,
+                    error=str(exc),
+                    cursor=json.dumps(cursor_payload),
+                )
+                db.commit()
+                paused_info = {
+                    "source": "hudoc",
+                    "partition": partition,
+                    "offset": offset,
+                    "itemid": itemid,
+                    "error": str(exc),
+                }
+                break
+
+            decision_id = f"hudoc:{itemid}"
+            kpdate = _normalize_date(cols.get("kpdate"))
+            year = int(kpdate[:4]) if kpdate and kpdate[:4].isdigit() else None
+            official_url = HUDOC_ITEM_URL_TEMPLATE.format(itemid=itemid)
             db.execute(
                 """
                 INSERT OR REPLACE INTO decisions (
@@ -786,99 +1202,64 @@ def _sync_openga(
                 """,
                 (
                     decision_id,
-                    "openga",
-                    str(rec.get("NOME_SEDE") or pkg.get("title") or "Giustizia Amministrativa"),
+                    "hudoc",
+                    "CEDU",
+                    cols.get("ecli") or None,
+                    year,
+                    cols.get("appno") or itemid,
+                    cols.get("doctype") or None,
+                    kpdate,
                     None,
-                    int(year_raw) if year_raw.isdigit() else None,
-                    prov_num,
-                    str(rec.get("TIPO_PROVVEDIMENTO") or rec.get("TIPO_RICORSO") or pkg_name),
-                    _normalize_date(rec.get("DATA_PUBBLICAZIONE")),
-                    _normalize_date(rec.get("DATA_DEPOSITO_RICORSO")),
-                    "it",
-                    str(rec.get("OGGETTO_RICORSO") or pkg.get("title") or "")[:500] or None,
+                    (cols.get("languageisocode") or "").lower() or None,
+                    cols.get("docname") or None,
                     None,
-                    str(rec.get("ESITO_PROVVEDIMENTO") or "") or None,
-                    None,
-                    0,
-                    fmt.lower(),
-                    url,
-                    json.dumps(rec, ensure_ascii=False),
+                    cols.get("conclusion") or None,
+                    html_text,
+                    1 if html_text else 0,
+                    "html" if html_text else "metadata",
+                    official_url,
+                    json.dumps(cols, ensure_ascii=False),
                     _utc_now(),
                 ),
             )
+            offset += 1
             saved += 1
-    db.execute(
-        "INSERT OR REPLACE INTO sync_state VALUES (?,?,?,?,?,NULL)",
-        ("openga", "ckan-metadata", "complete", _utc_now(), saved),
-    )
-    db.commit()
-    return saved
-
-
-def _sync_hudoc(
-    db: sqlite3.Connection,
-    client: GiurisprudenzaClient,
-    *,
-    max_items: int | None,
-    respondent: str = "ITA",
-    doctype: str | None = "HEJUD",
-    language: str | None = None,
-) -> int:
-    """Acquire CEDU / ECHR decisions for Italy from HUDOC JSON + HTML body."""
-    page_size = min(50, max_items) if max_items is not None else 50
-    _total, items = client.hudoc_search(
-        respondent=respondent, doctype=doctype, language=language, start=0, length=page_size
-    )
-    saved = 0
-    for cols in items:
-        if max_items is not None and saved >= max_items:
-            break
-        itemid = str(cols.get("itemid") or "").strip()
-        if not itemid:
-            continue
-        decision_id = f"hudoc:{itemid}"
-        kpdate = _normalize_date(cols.get("kpdate"))
-        year = int(kpdate[:4]) if kpdate and kpdate[:4].isdigit() else None
-        html_text = client.hudoc_fetch_html_text(itemid)
-        official_url = HUDOC_ITEM_URL_TEMPLATE.format(itemid=itemid)
-        db.execute(
-            """
-            INSERT OR REPLACE INTO decisions (
-                decision_id, source, court, ecli, year, number, decision_type,
-                decision_date, deposit_date, language, title, epigrafe,
-                dispositivo, text, text_complete, format, official_url,
-                metadata_json, updated_at
-            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-            """,
-            (
-                decision_id,
+            last_itemid = itemid
+            _upsert_sync_state(
+                db,
                 "hudoc",
-                "CEDU",
-                cols.get("ecli") or None,
-                year,
-                cols.get("appno") or itemid,
-                cols.get("doctype") or None,
-                kpdate,
-                None,
-                (cols.get("languageisocode") or "").lower() or None,
-                cols.get("docname") or None,
-                None,
-                cols.get("conclusion") or None,
-                html_text,
-                1 if html_text else 0,
-                "html" if html_text else "metadata",
-                official_url,
-                json.dumps(cols, ensure_ascii=False),
-                _utc_now(),
-            ),
+                partition,
+                "in_progress",
+                offset,
+                cursor=json.dumps({"offset": offset, "last_itemid": last_itemid, "total": total}),
+            )
+            db.commit()
+
+        if paused_info is not None:
+            break
+        if (total is not None and offset >= total) or len(items) < length:
+            _upsert_sync_state(
+                db,
+                "hudoc",
+                partition,
+                "complete",
+                offset,
+                cursor=json.dumps({"offset": offset, "last_itemid": last_itemid, "total": total}),
+            )
+            db.commit()
+            break
+
+    if paused_info is None and total is not None and offset < total:
+        _upsert_sync_state(
+            db,
+            "hudoc",
+            partition,
+            "partial",
+            offset,
+            cursor=json.dumps({"offset": offset, "last_itemid": last_itemid, "total": total}),
         )
-        saved += 1
-    db.execute(
-        "INSERT OR REPLACE INTO sync_state VALUES (?,?,?,?,?,NULL)",
-        ("hudoc", f"{respondent}:{doctype or 'all'}", "complete", _utc_now(), saved),
-    )
-    db.commit()
-    return saved
+        db.commit()
+    return saved, paused_info
 
 
 def query_constitutional_impacts(
@@ -912,6 +1293,7 @@ def archive(
     verify: bool = False,
     normattiva_reference: Path | None = None,
     hudoc_language: str | None = None,
+    reset_cursor: bool = False,
     client: GiurisprudenzaClient | None = None,
 ) -> dict[str, Any]:
     """Run or resume open case-law acquisition into ``destination/archive.sqlite``."""
@@ -930,6 +1312,7 @@ def archive(
     owns_client = client is None
     db = _init_db(destination / "archive.sqlite")
     errors: list[dict[str, Any]] = []
+    paused: list[dict[str, Any]] = []
     acquired: dict[str, Any] = {}
 
     try:
@@ -945,10 +1328,7 @@ def archive(
             except Exception as exc:
                 logger.error("Corte Costituzionale sync failed: %s", exc)
                 errors.append({"source": "corte-costituzionale", "error": str(exc)})
-                db.execute(
-                    "INSERT OR REPLACE INTO sync_state VALUES (?,?,?,?,0,?)",
-                    ("corte-costituzionale", "all", "failed", _utc_now(), str(exc)),
-                )
+                _upsert_sync_state(db, "corte-costituzionale", "all", "failed", 0, error=str(exc))
                 db.commit()
 
         if "openga" in sources:
@@ -957,23 +1337,38 @@ def archive(
             except Exception as exc:
                 logger.error("OpenGA sync failed: %s", exc)
                 errors.append({"source": "openga", "error": str(exc)})
-                db.execute(
-                    "INSERT OR REPLACE INTO sync_state VALUES (?,?,?,?,0,?)",
-                    ("openga", "ckan-metadata", "failed", _utc_now(), str(exc)),
-                )
+                _upsert_sync_state(db, "openga", "ckan-metadata", "failed", 0, error=str(exc))
                 db.commit()
 
         if "hudoc" in sources:
+            hudoc_partition = _hudoc_partition_key("ITA", "HEJUD", hudoc_language)
             try:
-                acquired["hudoc"] = _sync_hudoc(
-                    db, active_client, max_items=max_items, language=hudoc_language
+                hudoc_saved, hudoc_paused = _sync_hudoc(
+                    db,
+                    active_client,
+                    max_items=max_items,
+                    language=hudoc_language,
+                    reset_cursor=reset_cursor,
                 )
+                acquired["hudoc"] = hudoc_saved
+                if hudoc_paused is not None:
+                    logger.warning("HUDOC paused cleanly: %s", hudoc_paused)
+                    paused.append(hudoc_paused)
             except Exception as exc:
                 logger.error("HUDOC sync failed: %s", exc)
                 errors.append({"source": "hudoc", "error": str(exc)})
-                db.execute(
-                    "INSERT OR REPLACE INTO sync_state VALUES (?,?,?,?,0,?)",
-                    ("hudoc", "ITA:HEJUD", "failed", _utc_now(), str(exc)),
+                row = db.execute(
+                    "SELECT items_count, cursor FROM sync_state WHERE source='hudoc' AND partition=?",
+                    (hudoc_partition,),
+                ).fetchone()
+                _upsert_sync_state(
+                    db,
+                    "hudoc",
+                    hudoc_partition,
+                    "failed",
+                    int(row["items_count"]) if row else 0,
+                    error=str(exc),
+                    cursor=str(row["cursor"]) if row and row["cursor"] is not None else None,
                 )
                 db.commit()
 
@@ -984,14 +1379,16 @@ def archive(
                 "sources": list(sources),
                 "corte_partitions": list(corte_partitions),
                 "max_items": max_items,
+                "reset_cursor": reset_cursor,
             },
             "acquired_this_run": acquired,
             "integrity_check": integrity,
             "errors": errors,
+            "paused": paused,
             "sync_state": [
                 dict(row)
                 for row in db.execute(
-                    "SELECT source, partition, status, items_count, error FROM sync_state "
+                    "SELECT source, partition, status, items_count, error, cursor FROM sync_state "
                     "ORDER BY source, partition"
                 )
             ],

@@ -230,6 +230,11 @@ def test_cli_lavoro_locali_parser() -> None:
             "CONTRATTI_QUADRO",
             "--dait-datasets",
             "ammreg",
+            "--statuti-max-pages",
+            "3",
+            "--reset-statuti-cursor",
+            "--cnel-timeout",
+            "240",
             "--max-items",
             "2",
             "--verify",
@@ -239,5 +244,172 @@ def test_cli_lavoro_locali_parser() -> None:
     assert args.sources == ["cnel-ccnl", "dait-statuti"]
     assert args.cnel_types == ["CONTRATTI_QUADRO"]
     assert args.dait_datasets == ["ammreg"]
+    assert args.statuti_max_pages == 3
+    assert args.reset_statuti_cursor is True
+    assert args.cnel_timeout == 240.0
     assert args.max_items == 2
     assert args.verify is True
+
+
+def test_dait_statuti_page_persistence_legacy_and_reset(tmp_path: Path) -> None:
+    import sqlite3
+
+    pages = {
+        0: '<a href="/territorio-e-autonomie-locali/statuti/comune-0">COMUNE 0</a>',
+        1: '<a href="/territorio-e-autonomie-locali/statuti/comune-1">COMUNE 1</a>',
+        2: '<a href="/territorio-e-autonomie-locali/statuti/comune-2">COMUNE 2</a>',
+        3: "",
+    }
+
+    class _PagedStatutiClient(LavoroLocaliClient):
+        def __init__(self) -> None:
+            super().__init__(request_interval=0.0)
+            self.pages_requested: list[int] = []
+
+        def fetch_text(self, url: str, *, params: dict[str, Any] | None = None) -> str:
+            if url == DAIT_STATUTI_BASE_URL:
+                page = int((params or {}).get("page", 0))
+                self.pages_requested.append(page)
+                return pages.get(page, "")
+            return DAIT_STATUTO_DETAIL_HTML
+
+    client = _PagedStatutiClient()
+    dest = tmp_path / "statuti"
+
+    # Run 1: max_pages=2 fetches pages 0 and 1, persists next_page=2 (status='partial').
+    s1 = archive(dest, sources=("dait-statuti",), statuti_max_pages=2, client=client)
+    assert s1["errors"] == []
+    assert client.pages_requested == [0, 1]
+    state1 = next(r for r in s1["sync_state"] if r["partition"] == "pages")
+    assert state1["status"] == "partial"
+    assert json.loads(state1["cursor"])["next_page"] == 2
+
+    # Run 2: resumes automatically at page 2, sees empty page 3, marks complete.
+    client.pages_requested.clear()
+    s2 = archive(dest, sources=("dait-statuti",), statuti_max_pages=2, client=client)
+    assert client.pages_requested == [2, 3]
+    assert s2["totals"]["statutes"] == 3
+    state2 = next(r for r in s2["sync_state"] if r["partition"] == "pages")
+    assert state2["status"] == "complete"
+    assert json.loads(state2["cursor"])["exhausted"] is True
+
+    # Reset cursor restarts at page 0 even when a partial cursor is stored.
+    with sqlite3.connect(dest / "archive.sqlite") as db:
+        db.execute(
+            "UPDATE sync_state SET status='partial', cursor=? WHERE source='dait-statuti' AND partition='pages'",
+            (json.dumps({"next_page": 2, "exhausted": False}),),
+        )
+        db.commit()
+    client.pages_requested.clear()
+    archive(
+        dest,
+        sources=("dait-statuti",),
+        statuti_max_pages=1,
+        reset_statuti_cursor=True,
+        client=client,
+    )
+    assert client.pages_requested == [0]
+
+    # Legacy DB without cursor column and with "pages-0..49" resumes at page 50.
+    legacy_dir = tmp_path / "legacy-statuti"
+    legacy_dir.mkdir()
+    with sqlite3.connect(legacy_dir / "archive.sqlite") as db:
+        db.execute(
+            """
+            CREATE TABLE sync_state (
+                source TEXT NOT NULL,
+                partition TEXT NOT NULL,
+                status TEXT NOT NULL,
+                checked_at TEXT NOT NULL,
+                items_count INTEGER NOT NULL DEFAULT 0,
+                error TEXT,
+                PRIMARY KEY (source, partition)
+            )
+            """
+        )
+        db.execute(
+            "INSERT INTO sync_state VALUES ('dait-statuti', 'pages-0..49', 'complete', '2026-12-29T00:00:00Z', 1000, NULL)"
+        )
+        db.commit()
+    client.pages_requested.clear()
+    archive(legacy_dir, sources=("dait-statuti",), statuti_max_pages=1, client=client)
+    assert client.pages_requested == [50]
+
+
+def test_cnel_timeout_and_transient_retry() -> None:
+    import requests
+    from italia_corpus.lavoro_locali_archive import DEFAULT_CNEL_TIMEOUT
+
+    timeouts_seen: list[Any] = []
+    slept: list[float] = []
+    calls = 0
+
+    class _FlakyCnelSession:
+        def get(self, url, *, params=None, timeout=None):
+            nonlocal calls
+            calls += 1
+            timeouts_seen.append(timeout)
+            if calls == 1:
+                raise requests.exceptions.ReadTimeout("read timed out")
+            resp = requests.Response()
+            resp.status_code = 200
+            resp.url = url
+            resp._content = CNEL_ARAN_FIXTURE
+            return resp
+
+    client = LavoroLocaliClient(
+        session=_FlakyCnelSession(),  # type: ignore[arg-type]
+        request_interval=0.0,
+        cnel_max_retries=2,
+        sleep_fn=slept.append,
+    )
+    payload = client.fetch_bytes(CNEL_OPENDATA_BASE_URL, params={"type": "ARAN_DECENTRATI_PUBBLICO"})
+    assert payload == CNEL_ARAN_FIXTURE
+    assert calls == 2
+    assert timeouts_seen == [DEFAULT_CNEL_TIMEOUT, DEFAULT_CNEL_TIMEOUT]
+    assert DEFAULT_CNEL_TIMEOUT == (15.0, 180.0)
+    assert slept == [2.0]
+
+
+def test_default_cnel_and_dait_coverage_and_unbounded_statuti(tmp_path: Path) -> None:
+    from italia_corpus.lavoro_locali_archive import (
+        ALL_CNEL_TYPES,
+        CNEL_ARAN_PA_TYPES,
+        CNEL_PRIVATE_TYPES,
+        DAIT_AMMINISTRATORI_CSVS,
+        DEFAULT_DAIT_DATASETS,
+        _init_db,
+        _sync_dait_statuti,
+    )
+
+    assert set(CNEL_PRIVATE_TYPES) | set(CNEL_ARAN_PA_TYPES) == set(ALL_CNEL_TYPES)
+    assert set(DEFAULT_DAIT_DATASETS) == set(DAIT_AMMINISTRATORI_CSVS.keys())
+
+    class _TwoPageStatutiClient:
+        def __init__(self) -> None:
+            self.pages: list[int] = []
+
+        def fetch_text(self, url: str, *, params: dict[str, Any] | None = None) -> str:
+            if params and "page" in params:
+                page = int(params["page"])
+                self.pages.append(page)
+                if page == 0:
+                    return '<a href="/territorio-e-autonomie-locali/statuti/comune-a">Comune A</a>'
+                if page == 1:
+                    return '<a href="/territorio-e-autonomie-locali/statuti/comune-b">Comune B</a>'
+                return "<html><body>Nessun risultato</body></html>"
+            return '<h1>Comune</h1><a href="https://dait.interno.gov.it/statuto.pdf">Statuto</a>'
+
+    db = _init_db(tmp_path / "archive.sqlite")
+    try:
+        client = _TwoPageStatutiClient()
+        saved = _sync_dait_statuti(db, client, max_pages=0)  # type: ignore[arg-type]
+        assert saved == 2
+        assert client.pages == [0, 1, 2]
+        state = db.execute(
+            "SELECT status, cursor FROM sync_state WHERE source='dait-statuti' AND partition='pages'"
+        ).fetchone()
+        assert state["status"] == "complete"
+        assert json.loads(state["cursor"])["exhausted"] is True
+    finally:
+        db.close()

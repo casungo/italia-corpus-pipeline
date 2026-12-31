@@ -227,6 +227,9 @@ def test_cli_parlamento_parser():
             "senato-sparql",
             "--max-items",
             "3",
+            "--resume-from-id-fase",
+            "55267",
+            "--reset-cursor",
             "--verify",
         ]
     )
@@ -234,4 +237,180 @@ def test_cli_parlamento_parser():
     assert args.legislatures == [18, 19]
     assert args.sources == ["camera-elidl", "senato-sparql"]
     assert args.max_items == 3
+    assert args.resume_from_id_fase == "55267"
+    assert args.reset_cursor is True
     assert args.verify is True
+
+
+def test_list_senato_akn_files_uses_git_trees_over_1000():
+    import requests
+
+    class _GitTreeSession:
+        def __init__(self, *, truncated: bool = False) -> None:
+            self.truncated = truncated
+            self.urls: list[str] = []
+
+        def get(self, url: str, timeout=None):
+            self.urls.append(url)
+            resp = requests.Response()
+            resp.url = url
+            resp.status_code = 200
+            if "/contents/Leg19/Atto00055205" in url:
+                payload = [
+                    {"type": "dir", "name": "emendc", "sha": "sha-emendc"},
+                    {"type": "file", "name": "README.MD", "sha": "sha-readme"},
+                ]
+            elif "/git/trees/sha-emendc" in url:
+                tree = [
+                    {"type": "blob", "path": f"{i:08d}-em.akn.xml", "sha": f"b{i}"}
+                    for i in range(1326)
+                ]
+                tree.append({"type": "tree", "path": "nested", "sha": "sha-nested"})
+                payload = {"truncated": self.truncated, "tree": tree}
+            elif "/git/trees/sha-nested" in url:
+                payload = {
+                    "truncated": False,
+                    "tree": [{"type": "blob", "path": "sub-em.akn.xml", "sha": "bsub"}],
+                }
+            else:
+                resp.status_code = 404
+                payload = {}
+            resp._content = json.dumps(payload).encode("utf-8")
+            return resp
+
+    session = _GitTreeSession()
+    client = pa.ParlamentoClient(session=session, request_interval=0.0)  # type: ignore[arg-type]
+    files = client.list_senato_akn_files(19, "55205", doc_types=("emendc",))
+    assert len(files) == 1327
+    assert any(f["filename"] == "nested/sub-em.akn.xml" for f in files)
+    assert any("/git/trees/sha-emendc" in u for u in session.urls)
+    assert all("/contents/Leg19/Atto00055205/emendc" not in u for u in session.urls)
+
+    # truncated=True must fail loudly rather than silently dropping files.
+    trunc_client = pa.ParlamentoClient(
+        session=_GitTreeSession(truncated=True),  # type: ignore[arg-type]
+        request_interval=0.0,
+    )
+    try:
+        trunc_client.list_senato_akn_files(19, "55205", doc_types=("emendc",))
+        raise AssertionError("expected RuntimeError on truncated tree")
+    except RuntimeError as exc:
+        assert "truncated=True" in str(exc)
+
+
+def test_parlamento_akn_cursor_resume_and_sparql_pagination(tmp_path: Path):
+    import sqlite3
+
+    dest = tmp_path / "parl-resume"
+    dest.mkdir()
+    # Create legacy sync_state without cursor column + 3 bills with id_fase 100, 200, 300.
+    with pa._init_db(dest / "archive.sqlite") as db:
+        for fid in ("100", "200", "300"):
+            db.execute(
+                """
+                INSERT INTO bills (
+                    bill_id, source, legislature, id_fase, normattiva_in_corpus, updated_at
+                ) VALUES (?,?,?,?,0,'2026-12-29T00:00:00Z')
+                """,
+                (f"senato:19:{fid}", "senato-sparql", 19, fid),
+            )
+        db.commit()
+    with sqlite3.connect(dest / "archive.sqlite") as db:
+        db.execute("DROP TABLE sync_state")
+        db.execute(
+            """
+            CREATE TABLE sync_state (
+                source TEXT NOT NULL,
+                legislature INTEGER NOT NULL,
+                status TEXT NOT NULL,
+                checked_at TEXT NOT NULL,
+                items_count INTEGER NOT NULL DEFAULT 0,
+                error TEXT,
+                PRIMARY KEY (source, legislature)
+            )
+            """
+        )
+        db.commit()
+
+    class _MultiFaseClient(pa.ParlamentoClient):
+        def __init__(self) -> None:
+            super().__init__(request_interval=0.0)
+            self.listed_fases: list[str] = []
+
+        def list_senato_akn_files(self, legislature: int, id_fase: str, *, doc_types=pa.DEFAULT_AKN_DOC_TYPES):
+            self.listed_fases.append(id_fase)
+            return [
+                {
+                    "legislature": str(legislature),
+                    "id_fase": id_fase,
+                    "doc_type": "ddlpres",
+                    "filename": f"{id_fase}.akn.xml",
+                    "download_url": f"https://example.invalid/{id_fase}.akn.xml",
+                }
+            ]
+
+        def download_bytes(self, url: str) -> bytes:
+            return SAMPLE_AKN_XML
+
+    client = _MultiFaseClient()
+    # Explicit resume_from_id_fase skips 100 and stops after 200 (max_items=1).
+    s1 = pa.archive(
+        dest,
+        legislatures=(19,),
+        sources=("senato-akn",),
+        resume_from_id_fase=200,
+        max_items=1,
+        client=client,
+    )
+    assert client.listed_fases == ["200"]
+    st1 = next(r for r in s1["sync_state"] if r["source"] == "senato-akn")
+    assert st1["status"] == "partial"
+    assert json.loads(st1["cursor"])["resume_from_id_fase"] == "300"
+
+    # Next run resumes automatically at 300 without repeating 100 or 200.
+    client.listed_fases.clear()
+    s2 = pa.archive(dest, legislatures=(19,), sources=("senato-akn",), client=client)
+    assert client.listed_fases == ["300"]
+    st2 = next(r for r in s2["sync_state"] if r["source"] == "senato-akn")
+    assert st2["status"] == "complete"
+
+    # reset_cursor=True scans from 100 again.
+    client.listed_fases.clear()
+    pa.archive(dest, legislatures=(19,), sources=("senato-akn",), reset_cursor=True, client=client)
+    assert client.listed_fases == ["100", "200", "300"]
+
+    # Explicit SPARQL pagination when limit=None.
+    class _PagedSparqlClient(pa.ParlamentoClient):
+        def __init__(self) -> None:
+            super().__init__(request_interval=0.0)
+            self.queries: list[str] = []
+
+        def sparql_query(self, endpoint: str, query: str) -> list[dict[str, str]]:
+            self.queries.append(query)
+            if "osr:Ddl" in query:
+                if "FILTER (?idFase > 2)" in query:
+                    return [{"idFase": "3", "titolo": "C"}]
+                return [
+                    {"idFase": "1", "titolo": "A"},
+                    {"idFase": "2", "titolo": "B"},
+                ]
+            if "osr:Votazione" in query:
+                if 'FILTER (STR(?vot) > "v2")' in query:
+                    return [{"vot": "v3"}]
+                return [{"vot": "v1"}, {"vot": "v2"}]
+            if "OFFSET 0" in query:
+                if "eli-dl:Decision" in query:
+                    return [{"dec": "d1", "proc": "p1"}, {"dec": "d2", "proc": "p2"}]
+                return [{"proc": "p1", "procId": "C.1"}, {"proc": "p2", "procId": "C.2"}]
+            if "OFFSET 2" in query:
+                if "eli-dl:Decision" in query:
+                    return [{"dec": "d3", "proc": "p3"}]
+                return [{"proc": "p3", "procId": "C.3"}]
+            return []
+
+    sp = _PagedSparqlClient()
+    assert len(sp.fetch_senato_ddls(19, limit=None, page_size=2)) == 3
+    assert len(sp.fetch_senato_votes(19, limit=None, page_size=2)) == 3
+    assert len(sp.fetch_camera_elidl_processes(19, limit=None, page_size=2)) == 3
+    assert len(sp.fetch_camera_elidl_decisions(19, limit=None, page_size=2)) == 3
+    assert len(sp.queries) == 8

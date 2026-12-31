@@ -1,6 +1,6 @@
 # Censimento Tecnico delle Banche Dati Legislative Regionali e delle Province Autonome
 
-Data rilevazione: 29 dicembre 2026 (probe HTTP/TLS, `robots.txt` e API `dati.gov.it` eseguiti in data odierna).
+Prima rilevazione il 29 dicembre 2026, aggiornata il 30 dicembre per la seconda fase.
 Ambito: 20 Regioni + 2 Province autonome (22 giurisdizioni) + aggregatori nazionali.
 Vincolo di raccolta: solo fonti testuali strutturate (Akoma Ntoso, XML, JSON, CSV, HTML, TXT); nessun PDF/OCR; rispetto stretto di `robots.txt`, WAF, TLS e rate limit.
 
@@ -8,18 +8,30 @@ Vincolo di raccolta: solo fonti testuali strutturate (Akoma Ntoso, XML, JSON, CS
 
 ## 1. Sintesi esecutiva
 
-Il panorama legislativo sub-nazionale italiano è frammentato ma offre un nucleo immediatamente ingestibile di cataloghi open data e motori con esportazione strutturata.
+Il 30 dicembre 2026 risultano registrate 14 giurisdizioni. Le prove hanno riguardato i cataloghi 2024 e 2025, il primo e l’ultimo risultato del 2025 e un testo dell’anno iniziale per ciascuno degli otto nuovi adattatori. La verifica non copre tutte le annate. La tabella comparativa della sezione 3 conserva la fotografia del 29 dicembre.
 
-| Categoria rilevata | Conteggio (su 22) | Giurisdizioni |
-| --- | --- | --- |
-| **Akoma Ntoso (`.akm`) nativo scaricabile via HTTP 200** | 2 | Toscana, Liguria |
-| **Catalogo XML/CSV/JSON open data (`dati.gov.it`) + full-text TXT/HTML diretto** | 4 | P.A. Trento (XML+TXT, CC BY 4.0), Calabria (XML+TXT, CC BY 4.0), Piemonte (CSV+REST TXT/HTML, CC BY 4.0), Marche (XML/CSV, CC BY 4.0 — *dettaglio HTML bloccato da TLS rotto*) |
-| **Catalogo JSON open data CC0 ma full-text bloccato da WAF** | 1 | Lombardia (`dati.lombardia.it` Socrata CC0 1.0 con 2.692 atti e link XML, ma `normelombardia` risponde `Request Rejected` / F5 BIG-IP ASM) |
-| **HTML consolidato/vigente accessibile (senza bulk API open data verificata)** | 9 | Emilia-Romagna (Demetra), Friuli-Venezia Giulia (LexView), Lazio, Puglia (Bussola Normativa), Sardegna, Umbria, Campania, Abruzzo (`affassweb`), Basilicata (`atticonsiglio`) |
-| **Copertura prevalentemente PDF / solo originario o portale non strutturato** | 3 | Molise (BURM richiede login), Sicilia (ARS / GURS), Trentino-Alto Adige (Regione) |
-| **Blocchi tecnici / indisponibilità rilevati al probe** | 6 | **Lombardia** (WAF F5 ASM `Request Rejected` su `normelombardia`), **Veneto** (`consiglioveneto.it` HTTP 403), **P.A. Bolzano** (`lexbrowser.provincia.bz.it` e `provinz.bz.it` rispondono `Servizio non disponibile`), **Marche** (`norme.marche.it` e `consiglio.marche.it` TLS chain incompleta), **Valle d'Aosta** (`consiglio.vda.it` TLS chain incompleta / `consiglio.regione.vda.it` no route), **Umbria** (`www.consiglio.regione.umbria.it` hostname mismatch TLS, aggirabile legittimamente usando `leggi.alumbria.it` che risponde 200) |
+### Verifica del 30 dicembre 2026
 
-**Conclusione operativa**: 4 giurisdizioni pilota (**P.A. Trento, Toscana, Calabria, Piemonte**) + 2 estensioni Wave 2 già implementate e verificate in `regioni_archive.py` (**Liguria** via adapter condiviso `akm_portal` con `.akm` nativo; **Emilia-Romagna / Demetra** via adapter dedicato `demetra_html` su HTML strutturato NIR/XHTML, poiché Demetra non espone export `.akm` per singolo atto né licenza CC BY).
+Le richieste di prova hanno mantenuto attiva la verifica TLS, con almeno un secondo fra le richieste successive allo stesso portale. Abruzzo pubblica il catalogo su HTTP. Nessuno degli otto portali dichiara una licenza aperta per il testo HTML verificato. Il CSV pugliese su `dati.gov.it` ha licenza CC BY 4.0 e rinvia al BURP in PDF. L’adattatore usa solo Bussola Normativa.
+
+| Giurisdizione | Adattatore | Anno iniziale | Leggi 2025 rilevate | Verifica del catalogo e del testo (HTTP 200) | `robots.txt` |
+| --- | --- | --- | --- | --- | --- |
+| `umbria` | `alumbria_html` | 1971 | 11 | POST annuale su `leggi.alumbria.it/leggi_02.php`, lista unica. Sia `atto.php` sia `mostra_atto_stampabile.php` espongono blocchi NIR `div.articolo`. | 404 |
+| `friuli-venezia-giulia` | `lexview_html` | 1964 | 20 | L’indice cronologico di Fonti normative porta a `Lista.aspx?ANN=2025&TIP=1&fx=1`. Postback ogni 10 risultati. Il testo coordinato è in `xmlLex.aspx` con `db=DBC`. La vecchia ricerca LexView restituiva zero risultati. | 404 |
+| `lazio` | `lazio_html` | 1971 | 21 | Ricerca per `annoLegge`, poi `pg`. Il testo è in `#contenuto_legge`, con un eventuale sommario prima degli articoli. | 200, percorsi delle leggi consentiti |
+| `sardegna` | `sardegna_akn` | 1949 | 36 | L’applicazione usa `/regional-laws/front-office/search` con `year`, `page`, `size` e `actType=LEGGE_REGIONALE`. L’endpoint `/{id}/rendering` restituisce HTML con elementi Akoma Ntoso. | 200, HTML della home |
+| `puglia` | `bussola_html` | 1972 | 20 | `RicercaSemplice.aspx` offre gli anni dal 1972. Postback su `RisultatiRicerca.aspx`, poi `LeggeNavscroll.aspx?id=…`. Esclusi i regolamenti. | 404 |
+| `campania` | `campania_html` | 1971 | 34 | La home imposta la sessione. POST su `_searchCompute.php` per anno, massimo 99 risultati per pagina. Il testo di `item.php` è in `#document`. | 200, percorsi usati consentiti |
+| `abruzzo` | `affassweb_html` | 1972 | 36 | L’indice `Cronologico/Indice.asp` inizia nel 1972. La pagina annuale indica il testo nel parametro `passo`. Il file HTM contiene gli articoli oppure rimanda a `Articolato.asp`. | 200, consente `/leggi_tv/` |
+| `basilicata` | `atticonsiglio_html` | 1971 | 57 | `AD_Elenco_Leggi` usa postback da 30 risultati. La selezione restituisce HTML Word in `MainContent_LblLegge`. Prima di accettare il testo si controllano data e numero. | 404 |
+
+I conteggi indicano le leggi individuate nel catalogo, senza attestare la completezza dei testi o degli allegati. Per le leggi più vecchie i portali possono offrire solo la versione originaria.
+
+- **Demetra**. Le 32 schede con corpo vuoto indicano tutte «Documento abrogato». Il link «Testo orig.» ha restituito 29 testi, con 515 articoli estratti. L’archivio mantiene `abrogato` e assegna al testo la priorità `regional_original`. Per le leggi 16/2013 e 15/2011 il percorso `dl` è vuoto. Per la legge 10/2014 il portale risponde «Documento non trovato». La scheda 4/2020 restituisce ancora HTTP 500.
+- **Toscana**. Le leggi 45/2019, 27/2019 e 23/2017 restituiscono HTTP 200 con «caricamento del documento fallito». Il quarto record è il repertorio `altrefonti` 66/2010, con link PDF e RTF e senza articoli HTML. Le schede prive di testo riconosciute restano nel database con stato `metadata_only`, escluse dai testi completi e riprovabili. La sincronizzazione resta parziale. Un errore HTTP resta un errore di acquisizione.
+- **Liguria**. GET `https://lrv.regione.liguria.it/robots.txt` restituisce **HTTP 403 Forbidden**, 199 byte HTML e nessuna direttiva leggibile. Rimane da chiarire la policy prima di una raccolta massiva.
+- **Bolzano**. Entrambi i domini LexBrowser rispondono 200 a `robots.txt` con `Allow: /`. La home restituisce HTTP 200 e «Dienst nicht verfügbar – Servizio non disponibile».
+- **Marche**. Sia `www.norme.marche.it` sia `www.consiglio.marche.it` falliscono la verifica TLS su `robots.txt` e sul portale con `unable to get local issuer certificate`. Nessun testo acquisito.
 
 ---
 
@@ -94,7 +106,7 @@ Legenda colonne:
 - **Vincoli**: non scaricare i PDF in `/doc/clex_*.pdf` (vietati da `robots.txt`); applicare throttling gentile (es. 1–2 req/s) per i 2.733 file TXT.
 
 ### 4.2 Toscana (`Raccolta Normativa`) — Pilota #2 (standard Akoma Ntoso + effetto leva 3x)
-- **Perché**: esportazione **nativa OASIS Akoma Ntoso 2.0 XML** con struttura semantica completa (metadati FRBR, articoli, commi, riferimenti, pubblicazione BUR). Inoltre condivide lo stesso motore applicativo di **Liguria** (anch'essa con `.akm` nativo) ed **Emilia-Romagna (Demetra)**, permettendo di riusare il parser su 3 regioni.
+- **Perché**: esportazione **nativa OASIS Akoma Ntoso 2.0 XML** con struttura semantica completa (metadati FRBR, articoli, commi, riferimenti, pubblicazione BUR). La Liguria espone lo stesso formato. Demetra richiede un parser HTML separato.
 - **Endpoint verificati**:
   - Home / ricerca: `https://raccoltanormativa.consiglio.regione.toscana.it/` e form `home/getSearch?id_wgt=adv` (HTTP 200).
   - Scheda atto via URN:NIR: `https://raccoltanormativa.consiglio.regione.toscana.it/articolo?urndoc=urn:nir:regione.toscana:legge:2026-12-21;39` (HTTP 200, HTML strutturato + link al download `.akm`).

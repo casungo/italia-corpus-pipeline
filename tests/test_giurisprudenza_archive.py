@@ -247,6 +247,7 @@ def test_cli_giurisprudenza_parser():
             "2001_oggi",
             "--max-items",
             "3",
+            "--reset-cursor",
             "--verify",
         ]
     )
@@ -254,4 +255,304 @@ def test_cli_giurisprudenza_parser():
     assert args.sources == ["corte-costituzionale", "openga", "hudoc"]
     assert args.corte_partitions == ["2001_oggi"]
     assert args.max_items == 3
+    assert args.reset_cursor is True
     assert args.verify is True
+
+
+def test_hudoc_cursor_persistence_429_pause_and_reset(tmp_path: Path):
+    import sqlite3
+    import requests
+
+    all_items = [
+        {
+            "itemid": f"001-10000{i}",
+            "docname": f"CASE {i} v. ITALY",
+            "doctype": "HEJUD",
+            "appno": f"{i}/24",
+            "conclusion": "No violation",
+            "kpdate": f"2026-12-0{i}T00:00:00",
+            "ecli": f"ECLI:CE:ECHR:2026:120{i}JUD000000{i}24",
+            "languageisocode": "ENG",
+            "respondent": "ITA",
+        }
+        for i in range(1, 5)
+    ]
+
+    class _PagedHudocClient(ga.GiurisprudenzaClient):
+        def __init__(self) -> None:
+            super().__init__(request_interval=0.0, sleep_fn=lambda _s: None)
+            self.starts: list[int] = []
+            self.fetched_ids: list[str] = []
+            self.fail_429_on: str | None = None
+
+        def hudoc_search(self, *, respondent="ITA", doctype="HEJUD", language=None, start=0, length=20):
+            self.starts.append(start)
+            return len(all_items), all_items[start : start + length]
+
+        def hudoc_fetch_html_text(self, itemid: str) -> str | None:
+            self.fetched_ids.append(itemid)
+            if itemid == self.fail_429_on:
+                raise ga.RateLimitError(
+                    f"429 Client Error: Too Many Requests for url: ...id={itemid}",
+                    url=f"https://hudoc.echr.coe.int/app/conversion/docx/html/body?library=ECHR&id={itemid}",
+                    retry_after=30.0,
+                )
+            return f"BODY {itemid}"
+
+    dest = tmp_path / "giur-resume"
+    dest.mkdir()
+    # Seed legacy sync_state table WITHOUT cursor column to verify backward-compatible migration.
+    with sqlite3.connect(dest / "archive.sqlite") as db:
+        db.execute(
+            """
+            CREATE TABLE sync_state (
+                source TEXT NOT NULL,
+                partition TEXT NOT NULL,
+                status TEXT NOT NULL,
+                checked_at TEXT NOT NULL,
+                items_count INTEGER NOT NULL DEFAULT 0,
+                error TEXT,
+                PRIMARY KEY (source, partition)
+            )
+            """
+        )
+        db.commit()
+
+    client = _PagedHudocClient()
+    client.fail_429_on = "001-100003"
+
+    # Run 1: saves 001-100001 and 001-100002, then pauses cleanly on 001-100003 (offset=2).
+    s1 = ga.archive(dest, sources=("hudoc",), max_items=4, client=client)
+    assert s1["errors"] == []
+    assert len(s1["paused"]) == 1
+    assert s1["paused"][0]["offset"] == 2
+    assert s1["paused"][0]["itemid"] == "001-100003"
+    assert s1["acquired_this_run"]["hudoc"] == 2
+    assert s1["totals"]["decisions"] == 2
+    hudoc_state = next(r for r in s1["sync_state"] if r["source"] == "hudoc")
+    assert hudoc_state["status"] == "paused"
+    assert json.loads(hudoc_state["cursor"])["offset"] == 2
+
+    # Run 2: clears 429 condition and resumes at offset=2 without re-fetching 001-100001/2.
+    client.fail_429_on = None
+    client.starts.clear()
+    client.fetched_ids.clear()
+    s2 = ga.archive(dest, sources=("hudoc",), max_items=1, client=client)
+    assert client.starts == [2]
+    assert client.fetched_ids == ["001-100003"]
+    assert s2["totals"]["decisions"] == 3
+    hudoc_state2 = next(r for r in s2["sync_state"] if r["source"] == "hudoc")
+    assert hudoc_state2["status"] == "partial"
+    assert json.loads(hudoc_state2["cursor"])["offset"] == 3
+
+    # Run 3: finishes item 4 (offset=3 -> 4 == total) and marks complete.
+    client.starts.clear()
+    client.fetched_ids.clear()
+    s3 = ga.archive(dest, sources=("hudoc",), client=client)
+    assert client.starts == [3]
+    assert client.fetched_ids == ["001-100004"]
+    assert s3["totals"]["decisions"] == 4
+    hudoc_state3 = next(r for r in s3["sync_state"] if r["source"] == "hudoc")
+    assert hudoc_state3["status"] == "complete"
+
+    # Run 4: reset_cursor=True restarts from offset=0 even if paused.
+    with sqlite3.connect(dest / "archive.sqlite") as db:
+        db.execute(
+            "UPDATE sync_state SET status='paused', cursor=? WHERE source='hudoc'",
+            (json.dumps({"offset": 2}),),
+        )
+        db.commit()
+    client.starts.clear()
+    ga.archive(dest, sources=("hudoc",), max_items=1, reset_cursor=True, client=client)
+    assert client.starts == [0]
+
+    # Verify Retry-After + backoff inside GiurisprudenzaClient._hudoc_get
+    slept: list[float] = []
+    responses: list[requests.Response] = []
+    for code, hdr in ((429, {"Retry-After": "3"}), (429, {}), (200, {})):
+        resp = requests.Response()
+        resp.status_code = code
+        resp.url = ga.HUDOC_HTML_BODY_URL
+        resp.headers.update(hdr)
+        resp._content = b"<p>ok</p>" if code == 200 else b""
+        responses.append(resp)
+
+    class _FakeSession:
+        def get(self, url, **kwargs):
+            return responses.pop(0)
+
+    http_client = ga.GiurisprudenzaClient(
+        session=_FakeSession(),  # type: ignore[arg-type]
+        request_interval=0.0,
+        hudoc_max_429_retries=2,
+        hudoc_backoff_base=5.0,
+        sleep_fn=slept.append,
+    )
+    assert http_client.hudoc_fetch_html_text("001-1") == "ok"
+    assert slept == [3.0, 10.0]
+
+    # When Retry-After exceeds max backoff, raise RateLimitError immediately without sleeping.
+    slept.clear()
+    big_429 = requests.Response()
+    big_429.status_code = 429
+    big_429.url = ga.HUDOC_HTML_BODY_URL
+    big_429.headers["Retry-After"] = "3600"
+    big_429._content = b""
+
+    class _AlwaysBig429Session:
+        def get(self, url, **kwargs):
+            return big_429
+
+    big_client = ga.GiurisprudenzaClient(
+        session=_AlwaysBig429Session(),  # type: ignore[arg-type]
+        request_interval=0.0,
+        hudoc_max_429_retries=3,
+        hudoc_backoff_max=60.0,
+        sleep_fn=slept.append,
+    )
+    try:
+        big_client.hudoc_fetch_html_text("001-2")
+        raise AssertionError("expected RateLimitError")
+    except ga.RateLimitError as exc:
+        assert exc.retry_after == 3600.0
+    assert slept == []
+
+
+def test_corte_cost_ordinanza_fallback_and_openga_pagination(tmp_path: Path):
+    ordinanza_json = json.dumps(
+        {
+            "elenco_pronunce": [
+                {
+                    "anno_pronuncia": "2026",
+                    "numero_pronuncia": "229",
+                    "tipologia_pronuncia": "O",
+                    "data_decisione": "03/11/2026",
+                    "data_deposito": "05/11/2026",
+                    "ecli": "ECLI:IT:COST:2026:229",
+                    "epigrafe": "Considerato che il ricorrente ha rinunciato&#13;\r\nal ricorso.",
+                    "dispositivo": "dichiara estinto il processo.",
+                    "testo": "",
+                }
+            ]
+        }
+    ).encode("utf-8")
+
+    class _PagedClient:
+        def __init__(self) -> None:
+            self.pages_called: list[int] = []
+            self.downloaded: list[str] = []
+
+        def download_bytes(self, url: str) -> bytes:
+            self.downloaded.append(url)
+            if "P_json2001_oggi.zip" in url:
+                return _make_flat_zip("ord.json", ordinanza_json)
+            if "CC_OpenMassime" in url:
+                return _make_flat_zip("empty.xml", b"<massime/>")
+            if "NormeImpugnate" in url:
+                return _make_flat_zip("empty.json", b"{}")
+            if "cds-sentenze-2026.json" in url:
+                return json.dumps(
+                    [
+                        {
+                            "TIPO_PROVVEDIMENTO": "SENTENZA",
+                            "NOME_SEDE": "CdS ROMA",
+                            "CODICE_SEZIONE": "7",
+                            "NUMERO_PROVVEDIMENTO": "101",
+                            "ANNO_PUBBLICAZIONE": 2026,
+                            "DATA_PUBBLICAZIONE": "2026-01-12",
+                            "ESITO_PROVVEDIMENTO": "RESPINGE",
+                            "OGGETTO_RICORSO": "Appello 2026",
+                        }
+                    ]
+                ).encode("utf-8")
+            if "cds-sentenze-2020.json" in url:
+                return json.dumps(
+                    [
+                        {
+                            "TIPO_PROVVEDIMENTO": "SENTENZA",
+                            "NOME_SEDE": "CdS ROMA",
+                            "CODICE_SEZIONE": "4",
+                            "NUMERO_PROVVEDIMENTO": "101",
+                            "ANNO_PUBBLICAZIONE": 2020,
+                            "DATA_PUBBLICAZIONE": "2020-02-10",
+                            "ESITO_PROVVEDIMENTO": "ACCOGLIE",
+                            "OGGETTO_RICORSO": "Appello 2020",
+                        }
+                    ]
+                ).encode("utf-8")
+            raise AssertionError(f"unexpected download URL: {url}")
+
+        def openga_search_page(self, *, rows: int = 200, start: int = 0):
+            self.pages_called.append(start)
+            if start == 0:
+                return 2, [
+                    {
+                        "name": "cds-ricorsi-pendenti-per-periodo",
+                        "title": "Aggregato",
+                        "resources": [
+                            {
+                                "id": "agg-1",
+                                "name": "Aggregato 2026",
+                                "format": "JSON",
+                                "url": "https://openga.giustizia-amministrativa.it/agg.json",
+                            }
+                        ],
+                    }
+                ]
+            return 2, [
+                {
+                    "name": "cds-sentenze",
+                    "title": "CdS Sentenze",
+                    "resources": [
+                        {
+                            "id": "r-2026-csv",
+                            "name": "CDS - Sentenze - 2026",
+                            "format": "CSV",
+                            "url": "https://openga.giustizia-amministrativa.it/cds-sentenze-2026.csv",
+                        },
+                        {
+                            "id": "r-2026-json",
+                            "name": "CDS - Sentenze - 2026",
+                            "format": "JSON",
+                            "url": "https://openga.giustizia-amministrativa.it/cds-sentenze-2026.json",
+                        },
+                        {
+                            "id": "r-2020-json",
+                            "name": "CDS - Sentenze - 2020",
+                            "format": "JSON",
+                            "url": "https://openga.giustizia-amministrativa.it/cds-sentenze-2020.json",
+                        },
+                    ],
+                }
+            ]
+
+    client = _PagedClient()
+    dest = tmp_path / "giur"
+    summary = ga.archive(
+        dest,
+        sources=("corte-costituzionale", "openga"),
+        corte_partitions=("2001_oggi",),
+        client=client,  # type: ignore[arg-type]
+    )
+    assert not summary["errors"]
+    assert client.pages_called == [0, 1]
+    records = {r["record_id"]: r for r in ga.iter_records(dest)}
+    ord_rec = records["cortecost:2026:O:229"]
+    assert ord_rec["text_complete"] is True
+    assert "ha rinunciato\n\nal ricorso." in ord_rec["text"] or "ha rinunciato\nal ricorso." in ord_rec["text"]
+    assert "dichiara estinto il processo." in ord_rec["text"]
+    assert "&#13;" not in ord_rec["text"]
+    # Collision-free IDs across years/sections + JSON preferred over CSV + aggregate skipped
+    assert "openga:cds-sentenze:2026:7:101" in records
+    assert "openga:cds-sentenze:2020:4:101" in records
+    assert not any("agg.json" in u or u.endswith(".csv") for u in client.downloaded)
+
+    # Re-running skips immutable historical resource (2020) once complete.
+    client.downloaded.clear()
+    ga.archive(
+        dest,
+        sources=("openga",),
+        client=client,  # type: ignore[arg-type]
+    )
+    assert any("2026.json" in u for u in client.downloaded)
+    assert not any("2020.json" in u for u in client.downloaded)

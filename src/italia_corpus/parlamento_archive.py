@@ -43,6 +43,9 @@ CAMERA_LEGACY_SPARQL_URL = "https://dati.camera.it/sparql"
 SENATO_AKN_GITHUB_API = (
     "https://api.github.com/repos/SenatoDellaRepubblica/AkomaNtosoBulkData/contents"
 )
+SENATO_AKN_TREES_API = (
+    "https://api.github.com/repos/SenatoDellaRepubblica/AkomaNtosoBulkData/git/trees"
+)
 SENATO_AKN_RAW_BASE = (
     "https://raw.githubusercontent.com/SenatoDellaRepubblica/AkomaNtosoBulkData/master"
 )
@@ -53,6 +56,8 @@ DEFAULT_LEGISLATURES = (19,)
 DEFAULT_AKN_DOC_TYPES = ("ddlpres", "ddlcomm", "ddlmess", "emend", "emendc", "resaula", "sommcomm")
 DEFAULT_TIMEOUT = 30.0
 DEFAULT_REQUEST_INTERVAL = 0.2
+DEFAULT_SPARQL_PAGE_SIZE = 500
+DEFAULT_SENATO_VOTES_PAGE_SIZE = 200
 
 _DATE_RE = re.compile(r"(\d{4}-\d{2}-\d{2})")
 _DD_MM_YYYY_RE = re.compile(r"^(\d{2})/(\d{2})/(\d{4})$")
@@ -106,6 +111,59 @@ def _build_session(github_token: str | None = None) -> requests.Session:
     return session
 
 
+def _ensure_sync_state_cursor_column(db: sqlite3.Connection) -> None:
+    cols = {row[1] for row in db.execute("PRAGMA table_info(sync_state)")}
+    if "cursor" not in cols:
+        db.execute("ALTER TABLE sync_state ADD COLUMN cursor TEXT")
+
+
+def _upsert_sync_state(
+    db: sqlite3.Connection,
+    source: str,
+    legislature: int,
+    status: str,
+    items_count: int,
+    error: str | None = None,
+    cursor: str | None = None,
+) -> None:
+    db.execute(
+        """
+        INSERT OR REPLACE INTO sync_state (
+            source, legislature, status, checked_at, items_count, error, cursor
+        ) VALUES (?,?,?,?,?,?,?)
+        """,
+        (source, legislature, status, _utc_now(), items_count, error, cursor),
+    )
+
+
+def _load_akn_resume_cursor(db: sqlite3.Connection, legislature: int) -> tuple[int | None, bool]:
+    """Return ``(id_fase, inclusive)`` to resume ``senato-akn`` for ``legislature``."""
+    row = db.execute(
+        "SELECT status, cursor FROM sync_state WHERE source='senato-akn' AND legislature=?",
+        (legislature,),
+    ).fetchone()
+    if not row:
+        return None, True
+    status = str(row["status"] or "")
+    raw_cursor = row["cursor"]
+    if not raw_cursor or status not in {"in_progress", "partial", "paused", "failed"}:
+        return None, True
+    try:
+        parsed = json.loads(str(raw_cursor))
+        if isinstance(parsed, dict):
+            if parsed.get("resume_from_id_fase") is not None:
+                return int(str(parsed["resume_from_id_fase"])), True
+            if parsed.get("last_completed_id_fase") is not None:
+                return int(str(parsed["last_completed_id_fase"])), False
+        elif isinstance(parsed, int):
+            return parsed, True
+    except (TypeError, ValueError, json.JSONDecodeError):
+        val = str(raw_cursor).strip()
+        if val.isdigit():
+            return int(val), True
+    return None, True
+
+
 def _init_db(db_path: Path) -> sqlite3.Connection:
     db_path.parent.mkdir(parents=True, exist_ok=True)
     db = sqlite3.connect(db_path)
@@ -122,6 +180,7 @@ def _init_db(db_path: Path) -> sqlite3.Connection:
             checked_at TEXT NOT NULL,
             items_count INTEGER NOT NULL DEFAULT 0,
             error TEXT,
+            cursor TEXT,
             PRIMARY KEY (source, legislature)
         );
 
@@ -194,6 +253,7 @@ def _init_db(db_path: Path) -> sqlite3.Connection:
         CREATE INDEX IF NOT EXISTS idx_akn_fase ON akn_documents (legislature, id_fase);
         """
     )
+    _ensure_sync_state_cursor_column(db)
     db.commit()
     return db
 
@@ -341,12 +401,32 @@ class ParlamentoClient:
         ]
 
     def fetch_camera_elidl_processes(
-        self, legislature: int, *, limit: int | None = None, offset: int = 0
+        self,
+        legislature: int,
+        *,
+        limit: int | None = None,
+        offset: int = 0,
+        page_size: int = DEFAULT_SPARQL_PAGE_SIZE,
     ) -> list[dict[str, Any]]:
-        """Query bicameral LegislativeProcess + activities + LegalResource from Camera ELI-DL Lab."""
+        """Query bicameral LegislativeProcess + activities + LegalResource from Camera ELI-DL Lab.
+
+        When ``limit`` is ``None``, explicitly paginates with ``LIMIT``/``OFFSET`` until exhausted.
+        """
         term_uri = f"https://dati.camera.it/vocab/legislatura/{legislature}"
-        limit_clause = f"LIMIT {int(limit)}" if limit is not None else "LIMIT 500"
-        query = f"""
+        grouped: dict[str, dict[str, Any]] = {}
+        current_offset = int(offset)
+        effective_page_size = max(1, int(page_size))
+
+        while True:
+            if limit is not None:
+                remaining = int(limit) - len(grouped)
+                if remaining <= 0:
+                    break
+                batch_limit = min(effective_page_size, remaining)
+            else:
+                batch_limit = effective_page_size
+
+            query = f"""
         PREFIX eli-dl: <http://data.europa.eu/eli/eli-draft-legislation-ontology#>
         PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
         SELECT ?proc ?procId ?title ?status ?procType ?legalResource ?normattivaUrl ?subject
@@ -358,8 +438,8 @@ class ParlamentoClient:
               OPTIONAL {{ ?proc eli-dl:process_id ?procId }}
             }}
             ORDER BY ?procId
-            OFFSET {int(offset)}
-            {limit_clause}
+            OFFSET {current_offset}
+            LIMIT {batch_limit}
           }}
           OPTIONAL {{ ?proc eli-dl:process_title ?title }}
           OPTIONAL {{ ?proc eli-dl:process_status ?status }}
@@ -372,55 +452,85 @@ class ParlamentoClient:
           }}
         }}
         """
-        rows = self.sparql_query(CAMERA_ELIDL_SPARQL_URL, query)
-        grouped: dict[str, dict[str, Any]] = {}
-        for row in rows:
-            proc_uri = row.get("proc", "")
-            if not proc_uri:
-                continue
-            entry = grouped.get(proc_uri)
-            if entry is None:
-                entry = {
-                    "bill_id": f"camera-elidl:{legislature}:{row.get('procId') or proc_uri.rsplit('/', 1)[-1]}",
-                    "proc_uri": proc_uri,
-                    "legislature": legislature,
-                    "chamber": "C",
-                    "act_number": row.get("procId") or None,
-                    "id_fase": None,
-                    "title": row.get("title") or None,
-                    "status": (row.get("status") or "").rsplit("/", 1)[-1] or None,
-                    "nature": (row.get("procType") or "").rsplit("/", 1)[-1] or None,
-                    "normattiva_urn": None,
-                    "official_url": proc_uri,
-                    "related_urls": [],
-                }
-                grouped[proc_uri] = entry
+            rows = self.sparql_query(CAMERA_ELIDL_SPARQL_URL, query)
+            if not rows:
+                break
+            page_procs: set[str] = set()
+            new_procs = 0
+            for row in rows:
+                proc_uri = row.get("proc", "")
+                if not proc_uri:
+                    continue
+                page_procs.add(proc_uri)
+                entry = grouped.get(proc_uri)
+                if entry is None:
+                    new_procs += 1
+                    entry = {
+                        "bill_id": f"camera-elidl:{legislature}:{row.get('procId') or proc_uri.rsplit('/', 1)[-1]}",
+                        "proc_uri": proc_uri,
+                        "legislature": legislature,
+                        "chamber": "C",
+                        "act_number": row.get("procId") or None,
+                        "id_fase": None,
+                        "title": row.get("title") or None,
+                        "status": (row.get("status") or "").rsplit("/", 1)[-1] or None,
+                        "nature": (row.get("procType") or "").rsplit("/", 1)[-1] or None,
+                        "normattiva_urn": None,
+                        "official_url": proc_uri,
+                        "related_urls": [],
+                    }
+                    grouped[proc_uri] = entry
 
-            subj = row.get("subject", "")
-            if subj and subj not in entry["related_urls"]:
-                entry["related_urls"].append(subj)
-                if "uri-res/N2Ls?urn:camera-it:" in subj and entry["official_url"] == proc_uri:
-                    entry["official_url"] = subj
-                if match := _SENATO_DDL_ID_RE.search(subj):
-                    entry["id_fase"] = match.group(1)
-                    entry["chamber"] = "B"
+                subj = row.get("subject", "")
+                if subj and subj not in entry["related_urls"]:
+                    entry["related_urls"].append(subj)
+                    if "uri-res/N2Ls?urn:camera-it:" in subj and entry["official_url"] == proc_uri:
+                        entry["official_url"] = subj
+                    if match := _SENATO_DDL_ID_RE.search(subj):
+                        entry["id_fase"] = match.group(1)
+                        entry["chamber"] = "B"
 
-            legal_resource = row.get("legalResource") or None
-            if legal_resource and not entry["normattiva_urn"]:
-                if not _NORMATTIVA_URN_RE.match(legal_resource):
-                    normattiva_url = row.get("normattivaUrl", "")
-                    if m := _NORMATTIVA_URN_RE.search(normattiva_url):
-                        legal_resource = m.group(0)
-                entry["normattiva_urn"] = legal_resource
+                legal_resource = row.get("legalResource") or None
+                if legal_resource and not entry["normattiva_urn"]:
+                    if not _NORMATTIVA_URN_RE.match(legal_resource):
+                        normattiva_url = row.get("normattivaUrl", "")
+                        if m := _NORMATTIVA_URN_RE.search(normattiva_url):
+                            legal_resource = m.group(0)
+                    entry["normattiva_urn"] = legal_resource
+
+            current_offset += batch_limit
+            if limit is not None or len(page_procs) < batch_limit or new_procs == 0:
+                break
         return list(grouped.values())
 
     def fetch_camera_elidl_decisions(
-        self, legislature: int, *, limit: int | None = None, offset: int = 0
+        self,
+        legislature: int,
+        *,
+        limit: int | None = None,
+        offset: int = 0,
+        page_size: int = DEFAULT_SPARQL_PAGE_SIZE,
     ) -> list[dict[str, Any]]:
-        """Query final legislative decisions (votes/adoptions) from Camera ELI-DL Lab."""
+        """Query final legislative decisions (votes/adoptions) from Camera ELI-DL Lab.
+
+        When ``limit`` is ``None``, explicitly paginates with ``LIMIT``/``OFFSET`` until exhausted.
+        """
         term_uri = f"https://dati.camera.it/vocab/legislatura/{legislature}"
-        limit_clause = f"LIMIT {int(limit)}" if limit is not None else "LIMIT 500"
-        query = f"""
+        out: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        current_offset = int(offset)
+        effective_page_size = max(1, int(page_size))
+
+        while True:
+            if limit is not None:
+                remaining = int(limit) - len(out)
+                if remaining <= 0:
+                    break
+                batch_limit = min(effective_page_size, remaining)
+            else:
+                batch_limit = effective_page_size
+
+            query = f"""
         PREFIX eli-dl: <http://data.europa.eu/eli/eli-draft-legislation-ontology#>
         SELECT ?dec ?act ?proc ?procId ?date ?actType ?outcome
         WHERE {{
@@ -434,37 +544,75 @@ class ParlamentoClient:
           OPTIONAL {{ ?dec eli-dl:decision_outcome ?outcome }}
         }}
         ORDER BY DESC(?date)
-        OFFSET {int(offset)}
-        {limit_clause}
+        OFFSET {current_offset}
+        LIMIT {batch_limit}
         """
-        rows = self.sparql_query(CAMERA_ELIDL_SPARQL_URL, query)
-        out: list[dict[str, Any]] = []
-        for row in rows:
-            dec_uri = row.get("dec", "")
-            if not dec_uri:
-                continue
-            proc_id = row.get("procId") or row.get("proc", "").rsplit("/", 1)[-1]
-            out.append(
-                {
-                    "vote_id": f"camera-elidl:{dec_uri}",
-                    "legislature": legislature,
-                    "bill_id": f"camera-elidl:{legislature}:{proc_id}" if proc_id else None,
-                    "vote_date": _normalize_iso_date(row.get("date")),
-                    "label": (row.get("actType") or "").rsplit("/", 1)[-1] or "decision",
-                    "vote_type": (row.get("actType") or "").rsplit("/", 1)[-1] or None,
-                    "outcome": (row.get("outcome") or "").rsplit("/", 1)[-1] or None,
-                    "session_uri": row.get("act") or None,
-                    "metadata": row,
-                }
-            )
+            rows = self.sparql_query(CAMERA_ELIDL_SPARQL_URL, query)
+            if not rows:
+                break
+            new_count = 0
+            for row in rows:
+                dec_uri = row.get("dec", "")
+                if not dec_uri:
+                    continue
+                vote_id = f"camera-elidl:{dec_uri}"
+                if vote_id in seen_ids:
+                    continue
+                seen_ids.add(vote_id)
+                new_count += 1
+                proc_id = row.get("procId") or row.get("proc", "").rsplit("/", 1)[-1]
+                out.append(
+                    {
+                        "vote_id": vote_id,
+                        "legislature": legislature,
+                        "bill_id": f"camera-elidl:{legislature}:{proc_id}" if proc_id else None,
+                        "vote_date": _normalize_iso_date(row.get("date")),
+                        "label": (row.get("actType") or "").rsplit("/", 1)[-1] or "decision",
+                        "vote_type": (row.get("actType") or "").rsplit("/", 1)[-1] or None,
+                        "outcome": (row.get("outcome") or "").rsplit("/", 1)[-1] or None,
+                        "session_uri": row.get("act") or None,
+                        "metadata": row,
+                    }
+                )
+            current_offset += batch_limit
+            if limit is not None or len(rows) < batch_limit or new_count == 0:
+                break
         return out
 
     def fetch_senato_ddls(
-        self, legislature: int, *, limit: int | None = None, offset: int = 0
+        self,
+        legislature: int,
+        *,
+        limit: int | None = None,
+        offset: int = 0,
+        page_size: int = DEFAULT_SPARQL_PAGE_SIZE,
     ) -> list[dict[str, Any]]:
-        """Query Senato DDL metadata from https://dati.senato.it/sparql."""
-        limit_clause = f"LIMIT {int(limit)}" if limit is not None else "LIMIT 500"
-        query = f"""
+        """Query Senato DDL metadata from https://dati.senato.it/sparql.
+
+        Uses keyset pagination on ``osr:idFase`` to avoid Virtuoso's 10,000-row
+        ``OFFSET`` ceiling on large historical legislatures (e.g. 13, 14).
+        """
+        results: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        last_id_fase: int | None = None
+        first_offset = int(offset)
+        effective_page_size = max(1, int(page_size))
+
+        while True:
+            if limit is not None:
+                remaining = int(limit) - len(results)
+                if remaining <= 0:
+                    break
+                batch_limit = min(effective_page_size, remaining)
+            else:
+                batch_limit = effective_page_size
+
+            keyset_filter = (
+                f"FILTER (?idFase > {last_id_fase})" if last_id_fase is not None else ""
+            )
+            offset_clause = f"OFFSET {first_offset}" if last_id_fase is None and first_offset > 0 else ""
+
+            query = f"""
         PREFIX osr: <http://dati.senato.it/osr/>
         PREFIX owl: <http://www.w3.org/2002/07/owl#>
         SELECT ?ddl ?idFase ?idDdl ?fase ?ramo ?titolo ?titoloBreve ?stato ?natura
@@ -486,54 +634,106 @@ class ParlamentoClient:
           OPTIONAL {{ ?ddl osr:numeroLegge ?numeroLegge }}
           OPTIONAL {{ ?ddl osr:dataLegge ?dataLegge }}
           OPTIONAL {{ ?ddl owl:sameAs ?sameAs }}
+          {keyset_filter}
         }}
-        ORDER BY ?idFase
-        OFFSET {int(offset)}
-        {limit_clause}
+        ORDER BY ASC(?idFase)
+        {offset_clause}
+        LIMIT {batch_limit}
         """
-        rows = self.sparql_query(SENATO_SPARQL_URL, query)
-        results: list[dict[str, Any]] = []
-        for row in rows:
-            id_fase = row.get("idFase", "").strip()
-            if not id_fase:
-                continue
-            id_ddl = row.get("idDdl") or None
-            law_num = row.get("numeroLegge") or None
-            law_date = _normalize_iso_date(row.get("dataLegge"))
-            urn = build_law_urn(law_date, law_num)
-            related = [u for u in (row.get("ddl"), row.get("sameAs")) if u]
-            results.append(
-                {
-                    "bill_id": f"senato:{legislature}:{id_fase}",
-                    "legislature": legislature,
-                    "chamber": row.get("ramo") or "S",
-                    "act_number": row.get("fase") or None,
-                    "id_fase": id_fase,
-                    "id_ddl": id_ddl,
-                    "title": row.get("titolo") or None,
-                    "short_title": row.get("titoloBreve") or None,
-                    "status": row.get("stato") or None,
-                    "nature": row.get("natura") or None,
-                    "initiative": row.get("iniziativa") or None,
-                    "presentation_date": _normalize_iso_date(row.get("dataPres")),
-                    "status_date": _normalize_iso_date(row.get("dataStato")),
-                    "approved_law_number": law_num,
-                    "approved_law_date": law_date,
-                    "normattiva_urn": urn,
-                    "official_url": f"https://www.senato.it/leg/{legislature}/BGT/Schede/Ddliter/{id_ddl or id_fase}.htm",
-                    "related_urls": related,
-                    "dossiers": _senato_dossier_links(legislature, id_ddl, id_fase),
-                    "metadata": row,
-                }
-            )
+            rows = self.sparql_query(SENATO_SPARQL_URL, query)
+            if not rows:
+                break
+            new_count = 0
+            page_max_id_fase: int | None = last_id_fase
+            for row in rows:
+                id_fase = row.get("idFase", "").strip()
+                if not id_fase:
+                    continue
+                if id_fase.isdigit():
+                    num_id = int(id_fase)
+                    if page_max_id_fase is None or num_id > page_max_id_fase:
+                        page_max_id_fase = num_id
+                bill_id = f"senato:{legislature}:{id_fase}"
+                if bill_id in seen_ids:
+                    continue
+                seen_ids.add(bill_id)
+                new_count += 1
+                id_ddl = row.get("idDdl") or None
+                law_num = row.get("numeroLegge") or None
+                law_date = _normalize_iso_date(row.get("dataLegge"))
+                urn = build_law_urn(law_date, law_num)
+                related = [u for u in (row.get("ddl"), row.get("sameAs")) if u]
+                results.append(
+                    {
+                        "bill_id": bill_id,
+                        "legislature": legislature,
+                        "chamber": row.get("ramo") or "S",
+                        "act_number": row.get("fase") or None,
+                        "id_fase": id_fase,
+                        "id_ddl": id_ddl,
+                        "title": row.get("titolo") or None,
+                        "short_title": row.get("titoloBreve") or None,
+                        "status": row.get("stato") or None,
+                        "nature": row.get("natura") or None,
+                        "initiative": row.get("iniziativa") or None,
+                        "presentation_date": _normalize_iso_date(row.get("dataPres")),
+                        "status_date": _normalize_iso_date(row.get("dataStato")),
+                        "approved_law_number": law_num,
+                        "approved_law_date": law_date,
+                        "normattiva_urn": urn,
+                        "official_url": f"https://www.senato.it/leg/{legislature}/BGT/Schede/Ddliter/{id_ddl or id_fase}.htm",
+                        "related_urls": related,
+                        "dossiers": _senato_dossier_links(legislature, id_ddl, id_fase),
+                        "metadata": row,
+                    }
+                )
+            if (
+                limit is not None
+                or len(rows) < batch_limit
+                or new_count == 0
+                or page_max_id_fase is None
+                or page_max_id_fase == last_id_fase
+            ):
+                break
+            last_id_fase = page_max_id_fase
         return results
 
     def fetch_senato_votes(
-        self, legislature: int, *, limit: int | None = None, offset: int = 0
+        self,
+        legislature: int,
+        *,
+        limit: int | None = None,
+        offset: int = 0,
+        page_size: int = DEFAULT_SENATO_VOTES_PAGE_SIZE,
     ) -> list[dict[str, Any]]:
-        """Query Senato roll-call / assembly votes from https://dati.senato.it/sparql."""
-        limit_clause = f"LIMIT {int(limit)}" if limit is not None else "LIMIT 200"
-        query = f"""
+        """Query Senato roll-call / assembly votes from https://dati.senato.it/sparql.
+
+        Uses keyset pagination on ``STR(?vot)`` to avoid Virtuoso's 10,000-row
+        ``OFFSET`` ceiling (e.g. legislature 17 has >17,000 votes).
+        """
+        out: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        last_vot_uri: str | None = None
+        first_offset = int(offset)
+        effective_page_size = max(1, int(page_size))
+
+        while True:
+            if limit is not None:
+                remaining = int(limit) - len(out)
+                if remaining <= 0:
+                    break
+                batch_limit = min(effective_page_size, remaining)
+            else:
+                batch_limit = effective_page_size
+
+            if last_vot_uri is not None:
+                escaped = last_vot_uri.replace("\\", "\\\\").replace('"', '\\"')
+                keyset_filter = f'FILTER (STR(?vot) > "{escaped}")'
+            else:
+                keyset_filter = ""
+            offset_clause = f"OFFSET {first_offset}" if last_vot_uri is None and first_offset > 0 else ""
+
+            query = f"""
         PREFIX osr: <http://dati.senato.it/osr/>
         PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
         SELECT ?vot ?label ?tipo ?seduta ?presenti ?votanti ?favorevoli ?contrari ?maggioranza ?data
@@ -549,36 +749,105 @@ class ParlamentoClient:
           OPTIONAL {{ ?vot osr:contrari ?contrari }}
           OPTIONAL {{ ?vot osr:maggioranza ?maggioranza }}
           OPTIONAL {{ ?seduta osr:dataSeduta ?data }}
+          {keyset_filter}
         }}
-        ORDER BY DESC(?data)
-        OFFSET {int(offset)}
-        {limit_clause}
+        ORDER BY ASC(STR(?vot))
+        {offset_clause}
+        LIMIT {batch_limit}
         """
-        rows = self.sparql_query(SENATO_SPARQL_URL, query)
-        out: list[dict[str, Any]] = []
-        for row in rows:
-            vot_uri = row.get("vot", "")
-            if not vot_uri:
-                continue
-            out.append(
-                {
-                    "vote_id": f"senato:{vot_uri}",
-                    "legislature": legislature,
-                    "bill_id": None,
-                    "vote_date": _normalize_iso_date(row.get("data")),
-                    "label": row.get("label") or None,
-                    "vote_type": row.get("tipo") or None,
-                    "outcome": None,
-                    "present_count": _safe_int(row.get("presenti")),
-                    "voters_count": _safe_int(row.get("votanti")),
-                    "favor_count": _safe_int(row.get("favorevoli")),
-                    "against_count": _safe_int(row.get("contrari")),
-                    "majority_threshold": _safe_int(row.get("maggioranza")),
-                    "session_uri": row.get("seduta") or None,
-                    "metadata": row,
-                }
-            )
+            rows = self.sparql_query(SENATO_SPARQL_URL, query)
+            if not rows:
+                break
+            new_count = 0
+            page_max_vot: str | None = last_vot_uri
+            for row in rows:
+                vot_uri = row.get("vot", "")
+                if not vot_uri:
+                    continue
+                if page_max_vot is None or vot_uri > page_max_vot:
+                    page_max_vot = vot_uri
+                vote_id = f"senato:{vot_uri}"
+                if vote_id in seen_ids:
+                    continue
+                seen_ids.add(vote_id)
+                new_count += 1
+                out.append(
+                    {
+                        "vote_id": vote_id,
+                        "legislature": legislature,
+                        "bill_id": None,
+                        "vote_date": _normalize_iso_date(row.get("data")),
+                        "label": row.get("label") or None,
+                        "vote_type": row.get("tipo") or None,
+                        "outcome": None,
+                        "present_count": _safe_int(row.get("presenti")),
+                        "voters_count": _safe_int(row.get("votanti")),
+                        "favor_count": _safe_int(row.get("favorevoli")),
+                        "against_count": _safe_int(row.get("contrari")),
+                        "majority_threshold": _safe_int(row.get("maggioranza")),
+                        "session_uri": row.get("seduta") or None,
+                        "metadata": row,
+                    }
+                )
+            if (
+                limit is not None
+                or len(rows) < batch_limit
+                or new_count == 0
+                or page_max_vot is None
+                or page_max_vot == last_vot_uri
+            ):
+                break
+            last_vot_uri = page_max_vot
         return out
+
+    def _list_git_tree_akn(
+        self,
+        *,
+        tree_sha: str,
+        atto_dir: str,
+        legislature: int,
+        id_fase: str,
+        doc_type: str,
+        prefix: str = "",
+    ) -> list[dict[str, str]]:
+        self._pace()
+        resp = self.session.get(f"{SENATO_AKN_TREES_API}/{tree_sha}", timeout=self.timeout)
+        if resp.status_code == 404:
+            return []
+        resp.raise_for_status()
+        payload = resp.json()
+        if payload.get("truncated"):
+            raise RuntimeError(
+                f"Git Trees API returned truncated=True for {atto_dir}/{doc_type} "
+                f"(tree_sha={tree_sha}, prefix={prefix!r})"
+            )
+        found: list[dict[str, str]] = []
+        for item in payload.get("tree", []):
+            item_path = str(item.get("path", ""))
+            item_type = item.get("type")
+            rel_item = f"{prefix}/{item_path}" if prefix else item_path
+            if item_type == "blob" and item_path.endswith(".akn.xml"):
+                found.append(
+                    {
+                        "legislature": str(legislature),
+                        "id_fase": str(id_fase),
+                        "doc_type": doc_type,
+                        "filename": rel_item,
+                        "download_url": f"{SENATO_AKN_RAW_BASE}/{atto_dir}/{doc_type}/{rel_item}",
+                    }
+                )
+            elif item_type == "tree" and item.get("sha"):
+                found.extend(
+                    self._list_git_tree_akn(
+                        tree_sha=str(item["sha"]),
+                        atto_dir=atto_dir,
+                        legislature=legislature,
+                        id_fase=id_fase,
+                        doc_type=doc_type,
+                        prefix=rel_item,
+                    )
+                )
+        return found
 
     def list_senato_akn_files(
         self,
@@ -587,7 +856,11 @@ class ParlamentoClient:
         *,
         doc_types: tuple[str, ...] = DEFAULT_AKN_DOC_TYPES,
     ) -> list[dict[str, str]]:
-        """List available .akn.xml files in SenatoDellaRepubblica/AkomaNtosoBulkData for an act."""
+        """List available .akn.xml files in SenatoDellaRepubblica/AkomaNtosoBulkData for an act.
+
+        Uses the Git Trees API (up to 100,000 entries per tree, explicit ``truncated`` check)
+        instead of the Contents API (which silently caps directory listings at 1,000 files).
+        """
         atto_dir = f"Leg{legislature}/Atto{int(id_fase):08d}"
         self._pace()
         resp = self.session.get(f"{SENATO_AKN_GITHUB_API}/{atto_dir}", timeout=self.timeout)
@@ -604,30 +877,18 @@ class ParlamentoClient:
             doc_type = str(entry.get("name", ""))
             if doc_type not in doc_types:
                 continue
-            self._pace()
-            sub = self.session.get(
-                f"{SENATO_AKN_GITHUB_API}/{atto_dir}/{doc_type}",
-                timeout=self.timeout,
+            tree_sha = str(entry.get("sha") or "").strip()
+            if not tree_sha:
+                raise RuntimeError(f"Missing tree SHA for {atto_dir}/{doc_type}")
+            found.extend(
+                self._list_git_tree_akn(
+                    tree_sha=tree_sha,
+                    atto_dir=atto_dir,
+                    legislature=legislature,
+                    id_fase=id_fase,
+                    doc_type=doc_type,
+                )
             )
-            if sub.status_code == 404:
-                continue
-            sub.raise_for_status()
-            for item in sub.json():
-                name = str(item.get("name", ""))
-                if item.get("type") == "file" and name.endswith(".akn.xml"):
-                    download_url = str(
-                        item.get("download_url")
-                        or f"{SENATO_AKN_RAW_BASE}/{atto_dir}/{doc_type}/{name}"
-                    )
-                    found.append(
-                        {
-                            "legislature": str(legislature),
-                            "id_fase": str(id_fase),
-                            "doc_type": doc_type,
-                            "filename": name,
-                            "download_url": download_url,
-                        }
-                    )
         return found
 
     def download_bytes(self, url: str) -> bytes:
@@ -756,6 +1017,8 @@ def archive(
     sources: tuple[str, ...] = DEFAULT_SOURCES,
     akn_doc_types: tuple[str, ...] = DEFAULT_AKN_DOC_TYPES,
     max_items: int | None = None,
+    resume_from_id_fase: str | int | None = None,
+    reset_cursor: bool = False,
     verify: bool = False,
     normattiva_reference: Path | None = None,
     client: ParlamentoClient | None = None,
@@ -792,18 +1055,12 @@ def archive(
                     for vote in votes:
                         _upsert_vote(db, vote, source="camera-elidl")
                         acquired_counts["votes"] += 1
-                    db.execute(
-                        "INSERT OR REPLACE INTO sync_state VALUES (?,?,?,?,?,NULL)",
-                        ("camera-elidl", leg, "complete", _utc_now(), len(bills)),
-                    )
+                    _upsert_sync_state(db, "camera-elidl", leg, "complete", len(bills))
                     db.commit()
                 except Exception as exc:
                     logger.error("Camera ELI-DL leg %s failed: %s", leg, exc)
                     errors.append({"source": "camera-elidl", "legislature": leg, "error": str(exc)})
-                    db.execute(
-                        "INSERT OR REPLACE INTO sync_state VALUES (?,?,?,?,0,?)",
-                        ("camera-elidl", leg, "failed", _utc_now(), str(exc)),
-                    )
+                    _upsert_sync_state(db, "camera-elidl", leg, "failed", 0, error=str(exc))
                     db.commit()
 
             if "senato-sparql" in sources:
@@ -816,38 +1073,61 @@ def archive(
                     for vote in votes:
                         _upsert_vote(db, vote, source="senato-sparql")
                         acquired_counts["votes"] += 1
-                    db.execute(
-                        "INSERT OR REPLACE INTO sync_state VALUES (?,?,?,?,?,NULL)",
-                        ("senato-sparql", leg, "complete", _utc_now(), len(ddls)),
-                    )
+                    _upsert_sync_state(db, "senato-sparql", leg, "complete", len(ddls))
                     db.commit()
                 except Exception as exc:
                     logger.error("Senato SPARQL leg %s failed: %s", leg, exc)
                     errors.append({"source": "senato-sparql", "legislature": leg, "error": str(exc)})
-                    db.execute(
-                        "INSERT OR REPLACE INTO sync_state VALUES (?,?,?,?,0,?)",
-                        ("senato-sparql", leg, "failed", _utc_now(), str(exc)),
-                    )
+                    _upsert_sync_state(db, "senato-sparql", leg, "failed", 0, error=str(exc))
                     db.commit()
 
             if "senato-akn" in sources:
                 try:
-                    fase_rows = db.execute(
-                        "SELECT DISTINCT id_fase FROM bills "
-                        "WHERE legislature=? AND id_fase IS NOT NULL AND id_fase != '' "
-                        "ORDER BY CAST(id_fase AS INTEGER)",
-                        (leg,),
-                    ).fetchall()
+                    if resume_from_id_fase is not None:
+                        resume_val: int | None = int(str(resume_from_id_fase))
+                        resume_inclusive = True
+                    elif reset_cursor:
+                        resume_val = None
+                        resume_inclusive = True
+                    else:
+                        resume_val, resume_inclusive = _load_akn_resume_cursor(db, leg)
+
+                    if resume_val is not None:
+                        op = ">=" if resume_inclusive else ">"
+                        fase_rows = db.execute(
+                            f"SELECT DISTINCT id_fase FROM bills "
+                            f"WHERE legislature=? AND id_fase IS NOT NULL AND id_fase != '' "
+                            f"AND CAST(id_fase AS INTEGER) {op} ? "
+                            f"ORDER BY CAST(id_fase AS INTEGER)",
+                            (leg, resume_val),
+                        ).fetchall()
+                    else:
+                        fase_rows = db.execute(
+                            "SELECT DISTINCT id_fase FROM bills "
+                            "WHERE legislature=? AND id_fase IS NOT NULL AND id_fase != '' "
+                            "ORDER BY CAST(id_fase AS INTEGER)",
+                            (leg,),
+                        ).fetchall()
+
                     akn_saved = 0
+                    stopped_by_limit = False
+                    last_completed_id_fase: str | None = None
+                    current_id_fase: str | None = None
                     for row in fase_rows:
                         if max_items is not None and akn_saved >= max_items:
+                            stopped_by_limit = True
+                            current_id_fase = str(row["id_fase"])
                             break
                         id_fase = str(row["id_fase"])
+                        current_id_fase = id_fase
                         files = active_client.list_senato_akn_files(
                             leg, id_fase, doc_types=akn_doc_types
                         )
+                        act_stopped = False
                         for item in files:
                             if max_items is not None and akn_saved >= max_items:
+                                act_stopped = True
+                                stopped_by_limit = True
                                 break
                             doc_id = f"senato-akn:{leg}:{id_fase}:{item['doc_type']}:{item['filename']}"
                             rel_path = f"akn/Leg{leg}/Atto{int(id_fase):08d}/{item['doc_type']}/{item['filename']}"
@@ -892,17 +1172,65 @@ def archive(
                             )
                             akn_saved += 1
                             acquired_counts["akn_documents"] += 1
-                    db.execute(
-                        "INSERT OR REPLACE INTO sync_state VALUES (?,?,?,?,?,NULL)",
-                        ("senato-akn", leg, "complete", _utc_now(), akn_saved),
-                    )
+                            db.commit()
+
+                        if act_stopped:
+                            break
+                        last_completed_id_fase = id_fase
+                        _upsert_sync_state(
+                            db,
+                            "senato-akn",
+                            leg,
+                            "in_progress",
+                            akn_saved,
+                            cursor=json.dumps({"last_completed_id_fase": last_completed_id_fase}),
+                        )
+                        db.commit()
+
+                    if stopped_by_limit and current_id_fase is not None:
+                        _upsert_sync_state(
+                            db,
+                            "senato-akn",
+                            leg,
+                            "partial",
+                            akn_saved,
+                            cursor=json.dumps(
+                                {
+                                    "resume_from_id_fase": current_id_fase,
+                                    "last_completed_id_fase": last_completed_id_fase,
+                                }
+                            ),
+                        )
+                    else:
+                        _upsert_sync_state(
+                            db,
+                            "senato-akn",
+                            leg,
+                            "complete",
+                            akn_saved,
+                            cursor=json.dumps(
+                                {
+                                    "last_completed_id_fase": last_completed_id_fase,
+                                    "exhausted": True,
+                                }
+                            ),
+                        )
                     db.commit()
                 except Exception as exc:
                     logger.error("Senato AKN leg %s failed: %s", leg, exc)
                     errors.append({"source": "senato-akn", "legislature": leg, "error": str(exc)})
-                    db.execute(
-                        "INSERT OR REPLACE INTO sync_state VALUES (?,?,?,?,0,?)",
-                        ("senato-akn", leg, "failed", _utc_now(), str(exc)),
+                    row = db.execute(
+                        "SELECT items_count, cursor FROM sync_state WHERE source='senato-akn' AND legislature=?",
+                        (leg,),
+                    ).fetchone()
+                    _upsert_sync_state(
+                        db,
+                        "senato-akn",
+                        leg,
+                        "failed",
+                        int(row["items_count"]) if row else 0,
+                        error=str(exc),
+                        cursor=str(row["cursor"]) if row and row["cursor"] is not None else None,
                     )
                     db.commit()
 
@@ -912,6 +1240,10 @@ def archive(
                 "legislatures": list(legislatures),
                 "sources": list(sources),
                 "max_items": max_items,
+                "resume_from_id_fase": str(resume_from_id_fase)
+                if resume_from_id_fase is not None
+                else None,
+                "reset_cursor": reset_cursor,
             },
             "acquired_this_run": acquired_counts,
             "verification": verification_report,
@@ -919,7 +1251,7 @@ def archive(
             "sync_state": [
                 dict(row)
                 for row in db.execute(
-                    "SELECT source, legislature, status, items_count, error FROM sync_state "
+                    "SELECT source, legislature, status, items_count, error, cursor FROM sync_state "
                     "ORDER BY legislature, source"
                 )
             ],

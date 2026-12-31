@@ -783,6 +783,8 @@ def test_eurlex_archive_loop_handles_backfill_failures_and_opt_in_hf(
     monkeypatch.setenv("EURLEX_RUN_DAYS", "")
     monkeypatch.setenv("EURLEX_STOP_AT", "")
     monkeypatch.setenv("EURLEX_TYPES", "R,L")
+    monkeypatch.delenv("EURLEX_INCLUDE_CORRIGENDA", raising=False)
+    monkeypatch.delenv("EURLEX_INCLUDE_REPEALED", raising=False)
     monkeypatch.delenv("EURLEX_SINCE_YEAR", raising=False)
     monkeypatch.setenv("EURLEX_PUBLISH_HF", "true")
     monkeypatch.setenv("HF_DATASET_REPO", "owner/dataset")
@@ -1379,3 +1381,99 @@ def test_gazzetta_since_year_env_rejects_invalid_values(
     monkeypatch.delenv("GAZZETTA_HF_DATASET_REPO", raising=False)
     with pytest.raises(SystemExit, match="GAZZETTA_SINCE_YEAR"):
         runner.run_gazzetta_archive_loop(tmp_path / "acquisition")
+
+
+def test_archive_hf_watermarks_cover_all_configs(tmp_path: Path) -> None:
+    import sqlite3
+
+    # EUR-Lex watermark includes extended doc types (e.g. COR, CJ)
+    eurlex_dir = tmp_path / "eurlex"
+    eurlex_dir.mkdir()
+    with sqlite3.connect(eurlex_dir / "archive.sqlite") as db:
+        db.execute(
+            "CREATE TABLE acts (celex TEXT, doc_type TEXT, target_celex TEXT, status TEXT, record TEXT)"
+        )
+        db.execute(
+            "INSERT INTO acts VALUES ('62025CJ0001', 'CJ', NULL, 'complete', '{\"xml_sha256\":\"abc\"}')"
+        )
+    wm1 = runner._archive_hf_watermark(eurlex_dir, "eurlex")
+    assert wm1 is not None
+    with sqlite3.connect(eurlex_dir / "archive.sqlite") as db:
+        db.execute(
+            "INSERT INTO acts VALUES ('32025R0001R(01)', 'COR', '32025R0001', 'complete', '{\"xml_sha256\":\"def\"}')"
+        )
+    wm2 = runner._archive_hf_watermark(eurlex_dir, "eurlex")
+    assert wm2 is not None and wm2 != wm1
+
+    # Parlamento watermark ignores updated_at churn
+    parl_dir = tmp_path / "parlamento"
+    parl_dir.mkdir()
+    with sqlite3.connect(parl_dir / "archive.sqlite") as db:
+        db.execute(
+            "CREATE TABLE bills (bill_id TEXT, status TEXT, approved_law_number TEXT, "
+            "approved_law_date TEXT, normattiva_urn TEXT, normattiva_in_corpus INT, title TEXT, updated_at TEXT)"
+        )
+        db.execute(
+            "CREATE TABLE akn_documents (doc_id TEXT, sha256 TEXT, status TEXT)"
+        )
+        db.execute("INSERT INTO bills VALUES ('s:19:1', 'In corso', NULL, NULL, NULL, 0, 'DDL', 't1')")
+    pw1 = runner._archive_hf_watermark(parl_dir, "parlamento")
+    with sqlite3.connect(parl_dir / "archive.sqlite") as db:
+        db.execute("UPDATE bills SET updated_at='t2'")
+    assert runner._archive_hf_watermark(parl_dir, "parlamento") == pw1
+
+    # Giurisprudenza, regioni, prassi, lavoro_locali
+    for cfg, sql in (
+        (
+            "giurisprudenza",
+            "CREATE TABLE decisions (decision_id TEXT, text_complete INT, format TEXT, ecli TEXT, "
+            "title TEXT, text TEXT, dispositivo TEXT, epigrafe TEXT);"
+            "INSERT INTO decisions VALUES ('d1', 1, 'json', NULL, 'T', 'body', 'disp', 'epi');",
+        ),
+        (
+            "regioni",
+            "CREATE TABLE acts (item_id TEXT, sha256 TEXT, raw_sha256 TEXT, s3_urn TEXT, "
+            "vigenza_status TEXT, text_complete INT, status TEXT);"
+            "INSERT INTO acts VALUES ('r1', 's1', 'rs1', NULL, 'vigente', 1, 'complete');",
+        ),
+        (
+            "prassi",
+            "CREATE TABLE records (record_id TEXT, title TEXT, published_date TEXT, format TEXT, "
+            "text_complete INT, official_url TEXT, text TEXT);"
+            "INSERT INTO records VALUES ('p1', 'T', '2026-01-01', 'html', 1, 'https://example.it', 'ok');",
+        ),
+        (
+            "lavoro_locali",
+            "CREATE TABLE contracts (contract_id TEXT, codice_ccnl TEXT, title TEXT, scadenza_date TEXT, official_url TEXT);"
+            "CREATE TABLE local_entities (entity_record_id TEXT, entity_name TEXT, role TEXT, person_name TEXT, effective_date TEXT);"
+            "CREATE TABLE statutes (statute_id TEXT, entity_name TEXT, delibera_year INT, pdf_url TEXT);"
+            "INSERT INTO contracts VALUES ('c1', 'A01', 'CCNL', '2027-01-01', 'https://example.it');",
+        ),
+    ):
+        d = tmp_path / cfg
+        d.mkdir()
+        with sqlite3.connect(d / "archive.sqlite") as db:
+            db.executescript(sql)
+        assert runner._archive_hf_watermark(d, cfg) is not None
+
+
+def test_run_archive_loop_publishes_and_sleeps(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("HEARTBEAT_FILE", str(tmp_path / ".heartbeat"))
+    monkeypatch.setenv("TESTARCH_RUN_AT", "")
+    monkeypatch.setenv("TESTARCH_PUBLISH_HF", "false")
+    monkeypatch.delenv("TESTARCH_HF_DATASET_REPO", raising=False)
+    published: list[str] = []
+    monkeypatch.setattr(
+        runner, "_publish_archive_to_hf",
+        lambda *args, **kwargs: published.append(str(kwargs["config_name"])),
+    )
+    _interrupt_on_sleep(monkeypatch)
+    with pytest.raises(KeyboardInterrupt):
+        runner.run_archive_loop(
+            tmp_path / "acquisition",
+            config_name="prassi",
+            source_flag="--prassi",
+            env_prefix="TESTARCH",
+            run_once=lambda _ref, _dl: {"acquired_this_run": {"agcm-rss": 3}, "errors": []},
+        )
+    assert published == ["prassi"]

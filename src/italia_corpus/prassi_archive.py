@@ -1,47 +1,7 @@
 """Resumable archive of Italian administrative guidance and independent authorities.
 
-Verified official structured endpoints and live probe findings:
-
-Fascia 1 (API / structured open data):
-- AGCM Open Data (``agcm-opendata``): ``opendata.agcm.it`` does not resolve in DNS;
-  the official portal is ``https://dati.agcm.it/`` (CKAN 2.9.9, CC BY 4.0).
-  Because ``https://dati.agcm.it/robots.txt`` sets ``Disallow: /api/`` and
-  ``Crawl-Delay: 10``, this connector never calls ``/api/`` and instead ingests
-  the official DCAT-AP_IT RDF catalog (``https://dati.agcm.it/catalog.rdf``) plus
-  the public news/decisions feed (``https://www.agcm.it/rss/atom-feed``).
-- Banca d'Italia BDS Open Data (``bancaditalia-bds``): official DCAT-AP_IT catalog
-  (``https://www.bancaditalia.it/footer/open-data/Open_Data_BdI.rdf``, CC BY 4.0)
-  indexing statistical cubes and direct A2A export URLs
-  (``https://a2a.bancaditalia.it/infostat/dataservices/export/...``).
-- Banca d'Italia Provvedimenti Sanzionatori (``bancaditalia-provvedimenti``):
-  official HTML index
-  (``https://www.bancaditalia.it/compiti/vigilanza/provvedimenti-sanzionatori/index.html``)
-  permitted by ``robots.txt``. Saves structured metadata + official PDF URL
-  (``format="pdf"``, ``text_complete=False``); PDFs are never downloaded or parsed.
-- ANAC (``dati.anticorruzione.it``): BLOCKED by Volterra/F5 WAF (``Server: volt-adc``,
-  "Request Rejected" even on ``/robots.txt`` and CKAN API). Not bypassed.
-- MEF / Dipartimento delle Finanze (``def.finanze.it``, ``www.finanze.gov.it``):
-  ``www.finanze.gov.it`` is BLOCKED by AkamaiGHost WAF (HTTP 403 even on ``/robots.txt``);
-  ``def.finanze.it/robots.txt`` returns HTTP 403 and the legacy JSP portal exposes no
-  public REST/JSON/RSS open-data feed. Not bypassed.
-
-Fascia 2 (lightweight HTML metadata connectors where clean, structured and permitted):
-- ARERA (``arera-atti``): ``https://www.arera.it/atti-e-provvedimenti`` (``robots.txt``
-  allows ``/``). Extracts act metadata + official detail/PDF links (no PDF parsing).
-- AGCOM (``agcom-provvedimenti``): ``https://www.agcom.it/provvedimenti`` (``robots.txt``
-  allows public pages). Extracts resolution/communication metadata + official URLs.
-- Conferenza Stato-Regioni (``statoregioni-sedute``):
-  ``https://www.statoregioni.it/it/conferenza-stato-regioni/sedute-2025/`` (``robots.txt``
-  allows ``/``). Extracts session metadata + official URLs.
-- Excluded Fascia 2 portals (documented, not bypassed):
-  - Agenzia delle Entrate (``www.agenziaentrate.gov.it``): HTTP 403 AkamaiGHost WAF on
-    ``/robots.txt``; PDF-heavy portal.
-  - Garante Privacy (``www.garanteprivacy.it``): HTTP 403 WAF on provvedimenti listing
-    and RSS feed.
-  - CONSOB (``www.consob.it``): ``Crawl-delay: 3``, Liferay dynamic portlet, PDF-only.
-  - IVASS (``www.ivass.it``): static nested HTML indices linking to PDFs, no open API/feed.
-  - INPS / INAIL: INPS atti page is a JS-rendered AEM shell without public API; INAIL
-    resets connections (``ConnectionResetError 104``) on ``/robots.txt``.
+Only structured catalogs, source documents and public listing metadata are fetched.
+Publication conditions and endpoints are listed in PRASSI_SOURCE_CONDITIONS.
 """
 
 from __future__ import annotations
@@ -58,11 +18,10 @@ from html import unescape
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
-from urllib.parse import urljoin
+from urllib.parse import parse_qs, quote, urljoin, urlsplit
+from urllib.robotparser import RobotFileParser
 
 import requests
-from requests.adapters import HTTPAdapter
-from urllib3.util.retry import Retry
 
 from .dataset import write_json
 from .source_conditions import SOURCE_CONDITIONS_TEXT
@@ -77,7 +36,13 @@ BDI_PROVVEDIMENTI_URL = (
 )
 ARERA_ATTI_URL = "https://www.arera.it/atti-e-provvedimenti"
 AGCOM_PROVVEDIMENTI_URL = "https://www.agcom.it/provvedimenti"
-STATOREGIONI_SEDUTE_URL = "https://www.statoregioni.it/it/conferenza-stato-regioni/sedute-2025/"
+STATOREGIONI_SEDUTE_URL = "https://www.statoregioni.it/it/conferenza-stato-regioni/"
+UNIFICATA_URL = "https://www.statoregioni.it/it/conferenza-unificata/"
+CITTA_URL = "https://www.conferenzastatocitta.gov.it/home/sedute-e-atti/sedute/"
+CITTA_ARCHIVE = CITTA_URL + "archivio-sedute-per-governi/"
+AGID_URL = "https://www.agid.gov.it/it/linee-guida"
+DOCS_URL = "https://docs.italia.it/AgID/documenti-in-consultazione/"
+DEVELOPERS_URL = "https://developers.italia.it/it/guide/"
 
 ALL_SOURCES = (
     "agcm-opendata",
@@ -87,10 +52,14 @@ ALL_SOURCES = (
     "arera-atti",
     "agcom-provvedimenti",
     "statoregioni-sedute",
+    "agid-linee-guida",
+    "docs-italia-agid",
+    "developers-italia-guide",
+    "italia-regole-tecniche",
 )
 DEFAULT_SOURCES = ALL_SOURCES
 DEFAULT_TIMEOUT = 30.0
-DEFAULT_REQUEST_INTERVAL = 0.25
+DEFAULT_REQUEST_INTERVAL = 1.0
 
 _NS_DCAT = "http://www.w3.org/ns/dcat#"
 _NS_DCATAPIT = "http://dati.gov.it/onto/dcatapit#"
@@ -125,9 +94,9 @@ _ITALIAN_MONTHS: dict[str, str] = {
     "dicembre": "12",
 }
 _ISO_DATE_RE = re.compile(r"(\d{4}-\d{2}-\d{2})")
-_DD_MM_YYYY_RE = re.compile(r"(\d{1,2})/(\d{1,2})/(\d{4})")
+_DD_MM_YYYY_RE = re.compile(r"(\d{1,2})\s*/\s*(\d{1,2})\s*/\s*(\d{4})")
 _IT_TEXT_DATE_RE = re.compile(
-    r"(\d{1,2})\s+(gen(?:naio)?|feb(?:braio)?|mar(?:zo)?|apr(?:ile)?|mag(?:gio)?|"
+    r"(\d{1,2})\s*(gen(?:naio)?|feb(?:braio)?|mar(?:zo)?|apr(?:ile)?|mag(?:gio)?|"
     r"giu(?:gno)?|lug(?:lio)?|ago(?:sto)?|set(?:tembre)?|ott(?:obre)?|nov(?:embre)?|"
     r"dic(?:embre)?)\s+(\d{4})",
     re.IGNORECASE,
@@ -135,8 +104,7 @@ _IT_TEXT_DATE_RE = re.compile(
 _PROV_NUM_RE = re.compile(r"provvedimento\s+n\.?\s*(\d+)", re.IGNORECASE)
 
 PRASSI_SOURCE_CONDITIONS = (
-    SOURCE_CONDITIONS_TEXT.rstrip()
-    + "\n\n## Prassi amministrativa e Autorità indipendenti\n\n"
+    SOURCE_CONDITIONS_TEXT.rstrip() + "\n\n## Prassi amministrativa e Autorità indipendenti\n\n"
     "- AGCM — Open Data (catalogo DCAT-AP_IT): https://dati.agcm.it/catalog.rdf "
     "(CC BY 4.0; rispetta robots.txt Disallow: /api/)\n"
     "- AGCM — Feed RSS: https://www.agcm.it/rss/atom-feed (attribuzione alla fonte)\n"
@@ -151,6 +119,13 @@ PRASSI_SOURCE_CONDITIONS = (
     "(solo metadati e link ufficiale, nessun parsing PDF)\n"
     "- Conferenza Stato-Regioni: https://www.statoregioni.it/ "
     "(solo metadati sedute/atti e link ufficiale, nessun parsing PDF)\n"
+    "- Conferenza Unificata e Stato-Città (https://www.conferenzastatocitta.gov.it/): "
+    "metadati delle sedute, CC BY 3.0 come per Stato-Regioni, salvo diversa indicazione.\n"
+    f"- AgID {AGID_URL} e Docs Italia {DOCS_URL}: metadati CC BY 4.0 salvo eccezioni. "
+    "Le bozze in consultazione non sono testi definitivi.\n"
+    f"- Developers Italia {DEVELOPERS_URL}: metadati delle guide, CC BY-SA 4.0.\n"
+    "- https://github.com/italia/: CAD, SPID/CIE e pagoPA, sorgenti RST e Markdown "
+    "CC0 1.0, anche storici. Verificare sempre la versione vigente.\n"
     "- Fonti escluse per blocchi tecnici/WAF o assenza di feed strutturati:\n"
     "  - ANAC (dati.anticorruzione.it): bloccato da WAF volt-adc (Request Rejected).\n"
     "  - MEF/DEF (finanze.gov.it / def.finanze.it): Akamai 403 / robots.txt 403, JSP legacy.\n"
@@ -201,16 +176,6 @@ def _normalize_date(value: str | None) -> str | None:
 
 def _build_session() -> requests.Session:
     session = requests.Session()
-    retry = Retry(
-        total=3,
-        backoff_factor=0.6,
-        status_forcelist=(429, 500, 502, 503, 504),
-        allowed_methods=("GET", "HEAD"),
-        raise_on_status=False,
-    )
-    adapter = HTTPAdapter(max_retries=retry, pool_connections=8, pool_maxsize=8)
-    session.mount("https://", adapter)
-    session.mount("http://", adapter)
     session.headers.update({"User-Agent": "italia-corpus-prassi/1.0"})
     return session
 
@@ -257,6 +222,8 @@ def _init_db(db_path: Path) -> sqlite3.Connection:
         CREATE INDEX IF NOT EXISTS idx_prassi_authority ON records (authority);
         """
     )
+    if "cursor" not in {row[1] for row in db.execute("PRAGMA table_info(sync_state)")}:
+        db.execute("ALTER TABLE sync_state ADD COLUMN cursor TEXT")
     db.commit()
     return db
 
@@ -274,25 +241,64 @@ class PrassiClient:
         self.session = session or _build_session()
         self.timeout = timeout
         self.request_interval = request_interval
-        self._last_request = 0.0
+        self._last_request: dict[str, float] = {}
+        self._robots: dict[str, RobotFileParser] = {}
 
-    def _pace(self) -> None:
-        elapsed = time.monotonic() - self._last_request
-        if elapsed < self.request_interval:
-            time.sleep(self.request_interval - elapsed)
-        self._last_request = time.monotonic()
+    def _get(self, url: str, delay: float) -> requests.Response:
+        host = urlsplit(url).netloc
+        if host in self._last_request:
+            wait = self._last_request[host] + max(delay, self.request_interval) - time.monotonic()
+            if wait > 0:
+                time.sleep(wait)
+        self._last_request[host] = time.monotonic()
+        return self.session.get(url, timeout=self.timeout, allow_redirects=False, stream=True)
+
+    def _fetch(self, url: str) -> bytes:
+        parts = urlsplit(url)
+        if parts.scheme != "https" or ".pdf" in parts.path.lower():
+            raise ValueError(f"Unsupported URL: {url}")
+        host = parts.netloc
+        if host not in self._robots:
+            robots_url = f"https://{host}/robots.txt"
+            policy = RobotFileParser()
+            for _ in range(5):
+                with self._get(robots_url, 1) as response:
+                    if response.is_redirect:
+                        target = urljoin(robots_url, response.headers["Location"])
+                        if not target.startswith(f"https://{host}/") or not target.endswith(
+                            "/robots.txt"
+                        ):
+                            raise ValueError(f"Unexpected robots redirect: {target}")
+                        robots_url = target
+                        continue
+                    if response.status_code == 404:
+                        policy.parse([])
+                    else:
+                        response.raise_for_status()
+                        if response.text.lstrip().startswith("<"):
+                            raise ValueError(f"Invalid robots response: {robots_url}")
+                        policy.parse(response.text.splitlines())
+                    self._robots[host] = policy
+                    break
+            else:
+                raise ValueError(f"Too many robots redirects: {host}")
+        policy = self._robots[host]
+        if not policy.can_fetch("italia-corpus-prassi", url):
+            raise PermissionError(f"robots.txt disallows {url}")
+        with self._get(url, float(policy.crawl_delay("italia-corpus-prassi") or 0)) as response:
+            response.raise_for_status()
+            if (
+                response.status_code != 200
+                or "pdf" in response.headers.get("Content-Type", "").lower()
+            ):
+                raise ValueError(f"Unexpected response for {url}")
+            return response.content
 
     def fetch_bytes(self, url: str) -> bytes:
-        self._pace()
-        resp = self.session.get(url, timeout=self.timeout)
-        resp.raise_for_status()
-        return resp.content
+        return self._fetch(url)
 
     def fetch_text(self, url: str) -> str:
-        self._pace()
-        resp = self.session.get(url, timeout=self.timeout)
-        resp.raise_for_status()
-        return resp.text
+        return self._fetch(url).decode("utf-8-sig")
 
 
 def _rdf_resource_attr(elem: ET.Element | None) -> str | None:
@@ -358,7 +364,7 @@ def parse_dcat_catalog(
             continue
         record_id = f"{source}:{identifier or title}"
         if record_id in seen_ids:
-            continue
+            raise ValueError(f"Duplicate DCAT dataset identifier: {record_id}")
         seen_ids.add(record_id)
 
         description = _pick_it_text(elem, f"{{{_NS_DCT}}}description")
@@ -394,16 +400,13 @@ def parse_dcat_catalog(
                     break
         license_uri = license_uri or default_license
 
-        download_urls = [
-            u
-            for d in distributions
-            for u in (d.get("download_url"), d.get("access_url"))
-            if isinstance(u, str) and u
-        ]
+        download_urls = [u for d in distributions for u in d["urls"] if isinstance(u, str) and u]
         # Deduplicate while preserving order
         download_urls = list(dict.fromkeys(download_urls))
-        official_url = landing or (about if about.startswith("http") else None) or (
-            download_urls[0] if download_urls else None
+        official_url = (
+            landing
+            or (about if about.startswith("http") else None)
+            or (download_urls[0] if download_urls else None)
         )
         records.append(
             {
@@ -438,7 +441,13 @@ def _extract_distribution(elem: ET.Element) -> dict[str, Any]:
     return {
         "title": _pick_it_text(elem, f"{{{_NS_DCT}}}title"),
         "format": _rdf_resource_attr(elem.find(f"{{{_NS_DCT}}}format")),
-        "media_type": _pick_it_text(elem, f"{{{_NS_DCAT}}}mediaType"),
+        "media_type": _rdf_resource_attr(elem.find(f"{{{_NS_DCAT}}}mediaType")),
+        "urls": [
+            url
+            for tag in ("downloadURL", "accessURL")
+            for link in elem.findall(f"{{{_NS_DCAT}}}{tag}")
+            if (url := _rdf_resource_attr(link))
+        ],
         "download_url": _rdf_resource_attr(elem.find(f"{{{_NS_DCAT}}}downloadURL")),
         "access_url": _rdf_resource_attr(elem.find(f"{{{_NS_DCAT}}}accessURL")),
         "license": _rdf_resource_attr(elem.find(f"{{{_NS_DCT}}}license")),
@@ -554,9 +563,7 @@ def parse_bdi_provvedimenti_html(
     return records
 
 
-def parse_arera_atti_html(
-    html: str, *, base_url: str = ARERA_ATTI_URL
-) -> list[dict[str, Any]]:
+def parse_arera_atti_html(html: str, *, base_url: str = ARERA_ATTI_URL) -> list[dict[str, Any]]:
     """Parse ARERA atti-e-provvedimenti listing HTML (metadata + official detail links)."""
     records: list[dict[str, Any]] = []
     anchor_re = re.compile(
@@ -580,7 +587,7 @@ def parse_arera_atti_html(
                 "authority": "ARERA",
                 "record_type": "provvedimento",
                 "identifier": slug,
-                "title": text_block[:300] if text_block else slug,
+                "title": text_block if text_block else slug,
                 "description": text_block or None,
                 "published_date": pub_date,
                 "license": "ARERA — riproduzione informativa non ufficiale",
@@ -659,7 +666,7 @@ def parse_statoregioni_sedute_html(
     """Parse Conferenza Stato-Regioni sedute listing HTML (metadata + official session URLs)."""
     records: list[dict[str, Any]] = []
     link_re = re.compile(
-        r'<a[^>]+href="(/it/conferenza-[^"]+/sedute-\d{4}/seduta-del-[^"]+)"[^>]*>(.*?)</a>',
+        r'<a[^>]+href="(/it/conferenza-(?:stato-regioni|unificata)/sedut[ae]-\d{4}/[^/"?#]+/?|/home/sedute-e-atti/sedute/(?:\d{4}|archivio-sedute-per-governi/[^/"]+)/[^/"?#]+/?)"[^>]*>(.*?)</a>',
         re.IGNORECASE | re.DOTALL,
     )
     seen: set[str] = set()
@@ -671,20 +678,27 @@ def parse_statoregioni_sedute_html(
         label = _strip_html(match.group(2))
         full_url = urljoin(base_url, rel)
         parts = [p for p in rel.strip("/").split("/") if p]
-        conf_type = parts[1] if len(parts) > 1 else "conferenza-stato-regioni"
+        conf_type = parts[1] if parts[0] == "it" else "conferenza-stato-citta"
+        authority = {
+            "conferenza-stato-regioni": "Conferenza Stato-Regioni",
+            "conferenza-unificata": "Conferenza Unificata",
+            "conferenza-stato-citta": "Conferenza Stato-Città ed autonomie locali",
+        }[conf_type]
         slug = "/".join(parts[1:])
         pub_date = _normalize_date(label) or _normalize_date(slug.replace("-", " "))
+        if not pub_date and (match_date := re.search(r"(?<!\d)(\d{2})(\d{2})(\d{4})(?!\d)", slug)):
+            pub_date = _normalize_date("/".join(match_date.groups()))
         records.append(
             {
                 "record_id": f"statoregioni-sedute:{slug}",
                 "source": "statoregioni-sedute",
-                "authority": "Conferenza Stato-Regioni",
+                "authority": authority,
                 "record_type": "seduta-atti",
                 "identifier": slug,
                 "title": label or slug,
                 "description": f"{conf_type}: {label}" if label else conf_type,
                 "published_date": pub_date,
-                "license": "Presidenza del Consiglio dei Ministri — Conferenza Stato-Regioni",
+                "license": "https://creativecommons.org/licenses/by/3.0/it/",
                 "format": "pdf",
                 "text": None,
                 "text_complete": False,
@@ -699,14 +713,9 @@ def parse_statoregioni_sedute_html(
 def _upsert_records(
     db: sqlite3.Connection,
     records: list[dict[str, Any]],
-    *,
-    source: str,
-    partition: str,
-    max_items: int | None = None,
-) -> int:
-    selected = records[:max_items] if max_items is not None else records
+) -> None:
     now = _utc_now()
-    for rec in selected:
+    for rec in records:
         db.execute(
             """
             INSERT OR REPLACE INTO records (
@@ -734,12 +743,6 @@ def _upsert_records(
                 now,
             ),
         )
-    db.execute(
-        "INSERT OR REPLACE INTO sync_state VALUES (?,?,?,?,?,NULL)",
-        (source, partition, "complete", now, len(selected)),
-    )
-    db.commit()
-    return len(selected)
 
 
 def verify_archive(destination: Path) -> dict[str, Any]:
@@ -764,101 +767,68 @@ def archive(
     *,
     sources: tuple[str, ...] = DEFAULT_SOURCES,
     max_items: int | None = None,
+    max_pages: int | None = None,
+    full_backfill: bool = False,
     verify: bool = False,
     client: PrassiClient | None = None,
 ) -> dict[str, Any]:
-    """Run or resume prassi & independent authority acquisition into ``destination/archive.sqlite``."""
+    """Resume each source independently, committing records and cursor together per page.
+
+    Limits apply per source. A Git tree counts as one page. After a successful
+    backfill, chronological listings stop at the first wholly known page unless
+    full_backfill is set. Unordered DCAT catalogs always follow all continuations.
+    """
     destination = Path(destination)
     destination.mkdir(parents=True, exist_ok=True)
-    (destination / "SOURCE_CONDITIONS.md").write_text(
-        PRASSI_SOURCE_CONDITIONS, encoding="utf-8"
-    )
+    (destination / "SOURCE_CONDITIONS.md").write_text(PRASSI_SOURCE_CONDITIONS, encoding="utf-8")
 
     invalid = [s for s in sources if s not in ALL_SOURCES]
     if invalid:
         raise ValueError(f"unknown prassi sources: {invalid}")
 
+    if any(n is not None and n < 1 for n in (max_items, max_pages)):
+        raise ValueError("max_items and max_pages must be positive")
     active_client = client or PrassiClient()
     owns_client = client is None
     db = _init_db(destination / "archive.sqlite")
     acquired: dict[str, int] = {}
     errors: list[dict[str, Any]] = []
 
-    fetchers: dict[str, tuple[str, Any]] = {
-        "agcm-opendata": (
-            "catalog-rdf",
-            lambda: parse_dcat_catalog(
-                active_client.fetch_bytes(AGCM_CATALOG_RDF_URL),
-                source="agcm-opendata",
-                authority="AGCM",
-                default_license="https://creativecommons.org/licenses/by/4.0/",
-            ),
-        ),
-        "agcm-rss": (
-            "atom-feed",
-            lambda: parse_agcm_rss(active_client.fetch_bytes(AGCM_RSS_FEED_URL)),
-        ),
-        "bancaditalia-bds": (
-            "catalog-rdf",
-            lambda: parse_dcat_catalog(
-                active_client.fetch_bytes(BDI_CATALOG_RDF_URL),
-                source="bancaditalia-bds",
-                authority="Banca d'Italia",
-                default_license="https://creativecommons.org/licenses/by/4.0/",
-            ),
-        ),
-        "bancaditalia-provvedimenti": (
-            "provvedimenti-html",
-            lambda: parse_bdi_provvedimenti_html(
-                active_client.fetch_text(BDI_PROVVEDIMENTI_URL)
-            ),
-        ),
-        "arera-atti": (
-            "atti-html",
-            lambda: parse_arera_atti_html(active_client.fetch_text(ARERA_ATTI_URL)),
-        ),
-        "agcom-provvedimenti": (
-            "provvedimenti-html",
-            lambda: parse_agcom_provvedimenti_html(
-                active_client.fetch_text(AGCOM_PROVVEDIMENTI_URL)
-            ),
-        ),
-        "statoregioni-sedute": (
-            "sedute-2025",
-            lambda: parse_statoregioni_sedute_html(
-                active_client.fetch_text(STATOREGIONI_SEDUTE_URL)
-            ),
-        ),
-    }
-
     try:
         for src in sources:
-            partition, fn = fetchers[src]
             try:
-                recs = fn()
-                acquired[src] = _upsert_records(
-                    db, recs, source=src, partition=partition, max_items=max_items
+                acquired[src] = _sync_source(
+                    db, active_client, src, max_pages, max_items, full_backfill
                 )
             except Exception as exc:
+                db.rollback()
                 logger.error("Prassi source %s failed: %s", src, exc)
                 errors.append({"source": src, "error": str(exc)})
                 db.execute(
-                    "INSERT OR REPLACE INTO sync_state VALUES (?,?,?,?,0,?)",
-                    (src, partition, "failed", _utc_now(), str(exc)),
+                    """INSERT INTO sync_state(source,partition,status,checked_at,error)
+                    VALUES (?, 'sync-v2', 'failed', ?, ?)
+                    ON CONFLICT(source,partition) DO UPDATE SET status='failed',
+                    checked_at=excluded.checked_at,error=excluded.error""",
+                    (src, _utc_now(), str(exc)),
                 )
                 db.commit()
 
         verification = verify_archive(destination) if verify else None
         summary: dict[str, Any] = {
             "checked_at": _utc_now(),
-            "requested": {"sources": list(sources), "max_items": max_items},
+            "requested": {
+                "sources": list(sources),
+                "max_items": max_items,
+                "max_pages": max_pages,
+                "full_backfill": full_backfill,
+            },
             "acquired_this_run": acquired,
             "verification": verification,
             "errors": errors,
             "sync_state": [
                 dict(row)
                 for row in db.execute(
-                    "SELECT source, partition, status, items_count, error FROM sync_state "
+                    "SELECT source, partition, status, items_count, error, cursor FROM sync_state "
                     "ORDER BY source, partition"
                 )
             ],
@@ -906,3 +876,266 @@ def iter_records(destination: Path) -> Iterator[dict[str, Any]]:
                 "download_urls": json.loads(row["download_urls_json"] or "[]"),
                 "metadata": json.loads(row["metadata_json"] or "{}"),
             }
+
+
+_LISTINGS = {
+    "arera-atti": (ARERA_ATTI_URL, "pagina", 1, parse_arera_atti_html),
+    "agcom-provvedimenti": (AGCOM_PROVVEDIMENTI_URL, "page", 0, parse_agcom_provvedimenti_html),
+    "bancaditalia-provvedimenti": (BDI_PROVVEDIMENTI_URL, "page", 1, parse_bdi_provvedimenti_html),
+}
+_REPOSITORIES = (
+    "cad-docs",
+    "spid-cie-oidc-docs",
+    "pagopa-docs-specattuative",
+    "pagopa-docs-specWS",
+    "pagopa-docs-formatoXML",
+    "pagopa-docs-architettura",
+    "pagopa-docs-overview",
+)
+_START = {
+    **{source: [info[0]] for source, info in _LISTINGS.items()},
+    "agcm-opendata": [AGCM_CATALOG_RDF_URL],
+    "agcm-rss": [AGCM_RSS_FEED_URL],
+    "bancaditalia-bds": [BDI_CATALOG_RDF_URL],
+    "statoregioni-sedute": [STATOREGIONI_SEDUTE_URL, UNIFICATA_URL, CITTA_URL, CITTA_ARCHIVE],
+    "agid-linee-guida": [AGID_URL],
+    "docs-italia-agid": [DOCS_URL],
+    "developers-italia-guide": [DEVELOPERS_URL],
+    "italia-regole-tecniche": [
+        f"https://api.github.com/repos/italia/{repo}/git/trees/HEAD?recursive=1"
+        for repo in _REPOSITORIES
+    ],
+}
+_ANCHORS = re.compile(r"""<a\b[^>]*?\bhref=["']([^"']+)["'][^>]*>(.*?)</a>""", re.I | re.S)
+
+
+def _guides(source: str, url: str, html: str) -> list[dict[str, Any]]:
+    records = {}
+    for href, body in _ANCHORS.findall(html):
+        link = urljoin(url, unescape(href))
+        parts = urlsplit(link)
+        if parts.netloc != urlsplit(url).netloc or parts.scheme != "https":
+            continue
+        path = parts.path
+        title = _strip_html(
+            re.sub(r"<(?:script|style)\b.*?</(?:script|style)>", "", body, flags=re.S | re.I)
+        )
+        license_id = "by"
+        metadata = {}
+        if source == "agid-linee-guida":
+            if not path.startswith(("/documents/", "/sites/agid/")):
+                continue
+            title = title.removeprefix("SCARICA ").strip()
+            authority = "AgID"
+            identifier = path.rstrip("/").split("/")[-1]
+            metadata["field"] = parse_qs(parts.query).get(
+                "objectFieldExternalReferenceCode", [None]
+            )[0]
+        elif source == "docs-italia-agid":
+            if not re.fullmatch(
+                r"/(?:AgID/documenti-in-consultazione|docs)/[^/]+/it/[^/]+/?", path
+            ):
+                continue
+            authority = "AgID"
+            identifier = path.strip("/")
+            metadata["version"] = identifier.split("/")[-1]
+        else:
+            if not re.fullmatch(r"/it/guide/[^/]+/?", path):
+                continue
+            authority = "Developers Italia"
+            license_id = "by-sa"
+            identifier = path.strip("/")
+            title = title.removeprefix("Vai alla pagina").removesuffix("Vai alla pagina").strip()
+        if not title:
+            continue
+        records[identifier] = {
+            "source": source,
+            "record_id": f"{source}:{identifier}",
+            "identifier": identifier,
+            "authority": authority,
+            "record_type": "guida" if source == "developers-italia-guide" else "linea-guida",
+            "title": title,
+            "official_url": link,
+            "download_urls": [link] if source == "agid-linee-guida" else [],
+            "license": f"https://creativecommons.org/licenses/{license_id}/4.0/",
+            "format": "pdf" if ".pdf" in path.lower() else "html",
+            "text_complete": False,
+            "metadata": metadata,
+        }
+    return list(records.values())
+
+
+def _technical_files(url: str, payload: bytes) -> list[dict[str, Any]]:
+    tree = json.loads(payload)
+    if tree["truncated"]:
+        raise ValueError(f"Incomplete Git tree: {url}")
+    repo = urlsplit(url).path.split("/")[3]
+    records = []
+    for item in tree["tree"]:
+        path = item["path"]
+        if (
+            item["type"] != "blob"
+            or not path.endswith((".rst", ".md"))
+            or not path.startswith(("_rst/", "rst/", "docs/it/", "docs/common/"))
+        ):
+            continue
+        identifier = f"{repo}/{path}"
+        revision = f"italia/{repo}/{tree['sha']}/{quote(path)}"
+        records.append(
+            {
+                "source": "italia-regole-tecniche",
+                "record_id": f"italia-regole-tecniche:{identifier}",
+                "identifier": identifier,
+                "authority": "italia",
+                "record_type": "documentazione-tecnica",
+                "title": path,
+                "official_url": f"https://github.com/italia/{repo}/blob/{tree['sha']}/{quote(path)}",
+                "download_urls": [f"https://raw.githubusercontent.com/{revision}"],
+                "license": "https://creativecommons.org/publicdomain/zero/1.0/",
+                "format": "rst" if path.endswith(".rst") else "markdown",
+                "metadata": {
+                    "repository": repo,
+                    "path": path,
+                    "blob": item["sha"],
+                    "revision": tree["sha"],
+                },
+            }
+        )
+    return records
+
+
+def _next_page(url: str, root: str, key: str, first: int, links: list[str]) -> list[str]:
+    current = int(parse_qs(urlsplit(url).query).get(key, [str(first)])[0])
+    for link in links:
+        parts = urlsplit(urljoin(url, unescape(link)))
+        if parts.netloc != urlsplit(root).netloc or parts.path.lstrip("/") != urlsplit(
+            root
+        ).path.lstrip("/"):
+            continue
+        if parse_qs(parts.query).get(key) == [str(current + 1)]:
+            return [f"{root}?{key}={current + 1}"]
+    return []
+
+
+def _page(client: PrassiClient, source: str, url: str) -> tuple[list[dict[str, Any]], list[str]]:
+    if source == "agcm-rss":
+        return parse_agcm_rss(client.fetch_bytes(url)), []
+    if source == "italia-regole-tecniche":
+        return _technical_files(url, client.fetch_bytes(url)), []
+    if source in ("agcm-opendata", "bancaditalia-bds"):
+        xml = client.fetch_bytes(url)
+        records = parse_dcat_catalog(
+            xml,
+            source=source,
+            authority="AGCM" if source == "agcm-opendata" else "Banca d'Italia",
+            default_license="https://creativecommons.org/licenses/by/4.0/",
+        )
+        catalog = ET.fromstring(xml)
+        links = [
+            _rdf_resource_attr(node) or ""
+            for node in catalog.iter()
+            if node.tag
+            in (
+                "{http://www.w3.org/ns/hydra/core#}nextPage",
+                "{http://www.w3.org/ns/hydra/core#}next",
+            )
+        ]
+        following = _next_page(url, _START[source][0], "page", 1, links)
+        last = catalog.find(".//{http://www.w3.org/ns/hydra/core#}lastPage")
+        last_url = _rdf_resource_attr(last)
+        current_number = parse_qs(urlsplit(url).query).get("page", ["1"])[0]
+        if (
+            last_url
+            and not links
+            and parse_qs(urlsplit(last_url).query).get("page") != [current_number]
+        ):
+            raise ValueError(f"Missing DCAT continuation at {url}")
+        if links and not following:
+            raise ValueError(f"Invalid DCAT continuation at {url}")
+        return records, following
+    html = client.fetch_text(url)
+    if source in _LISTINGS:
+        root, key, first, parser = _LISTINGS[source]
+        return parser(html), _next_page(
+            url, root, key, first, [href for href, _ in _ANCHORS.findall(html)]
+        )
+    if source == "statoregioni-sedute":
+        records = parse_statoregioni_sedute_html(html, base_url=url)
+        # Both conference menus normally embed all sessions. Fetch any year listed only as a link.
+        years = []
+        for href, _ in _ANCHORS.findall(html):
+            link = urljoin(url, href)
+            if (
+                url in (STATOREGIONI_SEDUTE_URL, UNIFICATA_URL, CITTA_URL)
+                and link.startswith(url)
+                and re.fullmatch(r"(?:sedut[ae]-)?\d{4}/", link[len(url) :])
+            ):
+                if not any(rec["official_url"].startswith(link) for rec in records):
+                    years.append(link)
+        return records, list(dict.fromkeys(years))
+    return _guides(source, url, html), []
+
+
+def _sync_source(
+    db: sqlite3.Connection,
+    client: PrassiClient,
+    source: str,
+    max_pages: int | None,
+    max_items: int | None,
+    full_backfill: bool,
+) -> int:
+    state = db.execute(
+        "SELECT status,cursor FROM sync_state WHERE source=? AND partition='sync-v2'", (source,)
+    ).fetchone()
+    pending = _START[source].copy()
+    offset = 0
+    incremental = bool(state and state["status"] == "complete" and not full_backfill)
+    if state and state["cursor"]:
+        pending, offset, incremental = json.loads(state["cursor"])
+        incremental = incremental and not full_backfill
+    count = pages = 0
+    while pending and (max_pages is None or pages < max_pages):
+        url = pending[0]
+        records, following = _page(client, source, url)
+        pages += 1
+        if not records and not following:
+            raise ValueError(f"No records found at {url}")
+        if (
+            incremental
+            and source in _LISTINGS
+            and all(
+                db.execute(
+                    "SELECT 1 FROM records WHERE record_id=?", (rec["record_id"],)
+                ).fetchone()
+                for rec in records
+            )
+        ):
+            following = []
+        selected = records[offset : None if max_items is None else offset + max_items - count]
+        if source == "italia-regole-tecniche":
+            for rec in selected:
+                old = db.execute(
+                    "SELECT text,metadata_json FROM records WHERE record_id=?", (rec["record_id"],)
+                ).fetchone()
+                if old and json.loads(old["metadata_json"])["blob"] == rec["metadata"]["blob"]:
+                    rec["text"] = old["text"]
+                else:
+                    rec["text"] = client.fetch_text(rec["download_urls"][0])
+                rec["text_complete"] = True
+        _upsert_records(db, selected)
+        count += len(selected)
+        offset += len(selected)
+        if offset >= len(records):
+            pending = following + pending[1:]
+            offset = 0
+        cursor = json.dumps([pending, offset, incremental]) if pending else None
+        db.execute(
+            """INSERT OR REPLACE INTO sync_state
+          (source,partition,status,checked_at,items_count,error,cursor)
+          VALUES (?,'sync-v2',?,?,?,NULL,?)""",
+            (source, "partial" if cursor else "complete", _utc_now(), count, cursor),
+        )
+        db.commit()
+        if count == max_items:
+            break
+    return count

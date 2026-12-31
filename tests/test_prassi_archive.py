@@ -8,6 +8,7 @@ from typing import Any
 
 import pytest
 
+import italia_corpus.prassi_archive as prassi
 from italia_corpus.cli import build_parser
 from italia_corpus.prassi_archive import (
     AGCM_CATALOG_RDF_URL,
@@ -149,9 +150,7 @@ class _FakePrassiClient(PrassiClient):
 
 
 def test_parsers_extract_structured_metadata() -> None:
-    agcm_ds = parse_dcat_catalog(
-        AGCM_RDF_FIXTURE, source="agcm-opendata", authority="AGCM"
-    )
+    agcm_ds = parse_dcat_catalog(AGCM_RDF_FIXTURE, source="agcm-opendata", authority="AGCM")
     assert len(agcm_ds) == 1
     assert agcm_ds[0]["identifier"] == "Istruttorie_concorrenza_2021-2025"
     assert agcm_ds[0]["license"] == "https://creativecommons.org/licenses/by/4.0/"
@@ -206,19 +205,26 @@ def test_archive_full_lifecycle_and_verify(tmp_path: Path) -> None:
             STATOREGIONI_SEDUTE_URL: CSR_HTML,
         }
     )
-    summary = archive(tmp_path, max_items=2, verify=True, client=client)
+    client.payloads.update(
+        {
+            prassi.UNIFICATA_URL: CSR_HTML.replace("stato-regioni", "unificata"),
+            prassi.CITTA_URL: CITY_HTML,
+            prassi.CITTA_ARCHIVE: CITY_ARCHIVE_HTML,
+        }
+    )
+    summary = archive(tmp_path, sources=prassi.ALL_SOURCES[:7], verify=True, client=client)
     assert summary["errors"] == []
-    assert summary["totals"]["records"] == 7
+    assert summary["totals"]["records"] == 10
     assert summary["verification"]["ok"] is True
     assert (tmp_path / "SOURCE_CONDITIONS.md").is_file()
     assert (tmp_path / "archive-status.json").is_file()
     status_data: dict[str, Any] = json.loads(
         (tmp_path / "archive-status.json").read_text(encoding="utf-8")
     )
-    assert status_data["totals"]["records"] == 7
+    assert status_data["totals"]["records"] == 10
 
     records = list(iter_records(tmp_path))
-    assert len(records) == 7
+    assert len(records) == 10
     assert verify_archive(tmp_path)["ok"] is True
 
 
@@ -230,9 +236,7 @@ def test_archive_isolates_source_failure_and_validates_sources(tmp_path: Path) -
         {AGCM_CATALOG_RDF_URL: AGCM_RDF_FIXTURE},
         failing={ARERA_ATTI_URL},
     )
-    summary = archive(
-        tmp_path, sources=("agcm-opendata", "arera-atti"), client=client
-    )
+    summary = archive(tmp_path, sources=("agcm-opendata", "arera-atti"), client=client)
     assert summary["totals"]["records"] == 1
     assert len(summary["errors"]) == 1
     assert summary["errors"][0]["source"] == "arera-atti"
@@ -240,9 +244,259 @@ def test_archive_isolates_source_failure_and_validates_sources(tmp_path: Path) -
 
 def test_cli_prassi_parser() -> None:
     args = build_parser().parse_args(
-        ["prassi", "/tmp/out", "--sources", "agcm-opendata", "arera-atti", "--max-items", "3", "--verify"]
+        [
+            "prassi",
+            "/tmp/out",
+            "--sources",
+            "agcm-opendata",
+            "arera-atti",
+            "--max-items",
+            "3",
+            "--verify",
+        ]
     )
     assert args.command == "prassi"
     assert args.sources == ["agcm-opendata", "arera-atti"]
     assert args.max_items == 3
     assert args.verify is True
+
+
+CITY_HTML = (
+    '<a href="/home/sedute-e-atti/sedute/2026/seduta-del-21-gennaio-2026/">21 gennaio 2026</a>'
+)
+CITY_ARCHIVE_HTML = '<a href="/home/sedute-e-atti/sedute/archivio-sedute-per-governi/governo-meloni/seduta-del-18-dicembre-2025/">18 dicembre 2025</a>'
+
+
+def test_conference_menus_and_year_discovery(tmp_path: Path) -> None:
+    client = _FakePrassiClient(
+        {
+            STATOREGIONI_SEDUTE_URL: CSR_HTML
+            + '<a href="sedute-2026/">Anno corrente</a><a href="sedute-2019/">Archivio</a>',
+            STATOREGIONI_SEDUTE_URL + "sedute-2026/": CSR_HTML.replace("2025", "2026"),
+            STATOREGIONI_SEDUTE_URL + "sedute-2019/": CSR_HTML.replace("2025", "2019"),
+            prassi.UNIFICATA_URL: '<a href="/it/conferenza-unificata/seduta-2020/seduta-del-23122020/">Seduta</a>',
+            prassi.CITTA_URL: CITY_HTML,
+            prassi.CITTA_ARCHIVE: CITY_ARCHIVE_HTML,
+        }
+    )
+    for page in range(6):
+        result = archive(tmp_path, sources=("statoregioni-sedute",), client=client, max_pages=1)
+        assert not result["errors"]
+        assert bool(result["sync_state"][0]["cursor"]) == (page < 5)
+    items = list(iter_records(tmp_path))
+    assert len({i["authority"] for i in items}) == 3
+    assert {i["published_date"] for i in items} == {
+        "2026-07-10",
+        "2025-07-10",
+        "2019-07-10",
+        "2020-12-23",
+        "2026-01-21",
+        "2025-12-18",
+    }
+
+
+@pytest.mark.parametrize(
+    "source,url,query,html,slug",
+    [
+        ("arera-atti", ARERA_ATTI_URL, "?pagina=2", ARERA_HTML, "3-26-sge"),
+        (
+            "agcom-provvedimenti",
+            AGCOM_PROVVEDIMENTI_URL,
+            "?page=1",
+            AGCOM_HTML,
+            "delibera-277-26-cons",
+        ),
+        ("bancaditalia-provvedimenti", BDI_PROVVEDIMENTI_URL, "?page=2", BDI_PROVV_HTML, "Profilo"),
+    ],
+)
+def test_incremental_listing(
+    tmp_path: Path, source: str, url: str, query: str, html: str, slug: str
+) -> None:
+    page2 = url + query
+    client = _FakePrassiClient(
+        {url: html + f'<a href="{query}">Avanti</a>', page2: html.replace(slug, "second")}
+    )
+    first = archive(tmp_path, sources=(source,), client=client, max_pages=1)
+    assert first["sync_state"][0]["status"] == "partial"
+    client.failing = {page2}
+    assert archive(tmp_path, sources=(source,), client=client)["errors"]
+    client.failing = {url}
+    resumed = archive(tmp_path, sources=(source,), client=client)
+    assert not resumed["errors"] and resumed["totals"]["records"] == 2
+    client.failing = {page2}
+    assert not archive(tmp_path, sources=(source,), client=client)["errors"]
+    assert archive(tmp_path, sources=(source,), client=client, full_backfill=True)["errors"]
+    client.failing.clear()
+    client.payloads[page2] = html.replace(slug, "third")
+    assert archive(tmp_path, sources=(source,), client=client)["totals"]["records"] == 3
+    client.payloads[url] = html.replace(slug, "new") + f'<a href="{query}">Avanti</a>'
+    assert archive(tmp_path, sources=(source,), client=client)["totals"]["records"] == 4
+
+
+def test_dcat_hydra_and_item_resume(tmp_path: Path) -> None:
+    rdf = AGCM_RDF_FIXTURE.decode()
+    dataset = rdf[rdf.index("<dcat:Dataset") : rdf.index("</dcat:Dataset>") + 15]
+    rdf = rdf.replace(
+        "</rdf:RDF>",
+        dataset.replace("Istruttorie_concorrenza", "altro")
+        + """
+    <hydra:nextPage xmlns:hydra="http://www.w3.org/ns/hydra/core#">https://dati.agcm.it//catalog.rdf?page=2</hydra:nextPage></rdf:RDF>""",
+    )
+    client = _FakePrassiClient(
+        {
+            AGCM_CATALOG_RDF_URL: rdf,
+            AGCM_CATALOG_RDF_URL + "?page=2": AGCM_RDF_FIXTURE.replace(
+                b"Istruttorie_concorrenza", b"third"
+            ),
+        }
+    )
+    for n in range(1, 4):
+        result = archive(tmp_path, sources=("agcm-opendata",), client=client, max_items=1)
+        assert not result["errors"]
+        assert result["totals"]["records"] == n
+        assert bool(result["sync_state"][0]["cursor"]) == (n < 3)
+    assert archive(tmp_path, sources=("agcm-opendata",), client=client)["acquired_this_run"] == {
+        "agcm-opendata": 3
+    }
+
+
+def test_dcat_multiple_urls_and_long_description() -> None:
+    xml = BDI_RDF_FIXTURE.replace(
+        b"</dcatapit:Distribution>",
+        b'<dcat:downloadURL rdf:resource="https://example.org/2"/><dcat:accessURL>https://example.org/3</dcat:accessURL></dcatapit:Distribution>',
+    ).replace(b"Tavola", b"x" * 10000)
+    item = parse_dcat_catalog(xml, source="bancaditalia-bds", authority="Banca")[0]
+    assert len(item["download_urls"]) == 3
+    assert item["description"].startswith("x" * 10000)
+
+
+@pytest.mark.parametrize(
+    "source,url,link,body,title,fmt",
+    [
+        (
+            "agid-linee-guida",
+            prassi.AGID_URL,
+            "/documents/1/accessibilita.pdf/uuid?version=1.0&amp;t=1",
+            "SCARICA <b>Accessibilità</b><style>.x{}</style>",
+            "Accessibilità",
+            "pdf",
+        ),
+        (
+            "docs-italia-agid",
+            prassi.DOCS_URL,
+            "/AgID/documenti-in-consultazione/spid/it/bozza/",
+            "<h5>SPID</h5>",
+            "SPID",
+            "html",
+        ),
+        (
+            "developers-italia-guide",
+            prassi.DEVELOPERS_URL,
+            "/it/guide/riuso",
+            "Riuso <span>Vai alla pagina</span>",
+            "Riuso",
+            "html",
+        ),
+    ],
+)
+def test_guidance_indexes(
+    tmp_path: Path, source: str, url: str, link: str, body: str, title: str, fmt: str
+) -> None:
+    client = _FakePrassiClient(
+        {
+            url: f'<a href="{link}">{body}</a>' * 2
+            + '<a href="https://other.invalid/documents/test.pdf">Foreign</a>'
+        }
+    )
+    result = archive(tmp_path, sources=(source,), client=client)
+    assert not result["errors"]
+    (item,) = iter_records(tmp_path)
+    assert item["title"] == title and item["format"] == fmt and not item["text_complete"]
+    assert "creativecommons.org" in item["license"]
+    if source == "docs-italia-agid":
+        assert item["metadata"]["version"] == "bozza"
+
+
+def test_technical_files_cache_and_truncation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = "italia-regole-tecniche"
+    url = prassi._START[source][0]
+    monkeypatch.setitem(prassi._START, source, [url])
+    raw = "https://raw.githubusercontent.com/italia/cad-docs/rev/_rst/art1.rst"
+    tree = {
+        "sha": "rev",
+        "truncated": False,
+        "tree": [
+            {"path": "_rst/art1.rst", "type": "blob", "sha": "first"},
+            {"path": "_rst/a.pdf", "type": "blob", "sha": "ignore"},
+        ],
+    }
+    client = _FakePrassiClient({url: json.dumps(tree), raw: "Articolo 1"})
+    assert not archive(tmp_path, sources=(source,), client=client)["errors"]
+    client.failing = {raw}
+    assert not archive(tmp_path, sources=(source,), client=client)["errors"]
+    (item,) = iter_records(tmp_path)
+    assert item["text_complete"] and item["text"] == "Articolo 1"
+    client.payloads[url] = json.dumps({**tree, "truncated": True})
+    assert archive(tmp_path, sources=(source,), client=client)["errors"]
+
+
+@pytest.mark.parametrize(
+    "title,expected",
+    [("Seduta del 27ottobre 2026", "2026-10-27"), ("Seduta del 08 /09/2022", "2022-09-08")],
+)
+def test_unificata_dates(title: str, expected: str) -> None:
+    html = f'<a href="/it/conferenza-unificata/sedute-2026/seduta-del-xyz/">{title}</a>'
+    assert parse_statoregioni_sedute_html(html)[0]["published_date"] == expected
+
+
+def test_http_policy(monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import Mock
+    from requests import Response
+
+    def response(status: int, body: bytes = b"", **headers: str) -> Response:
+        r = Response()
+        r.status_code = status
+        r._content = body
+        r._content_consumed = True
+        r.headers.update(headers)
+        return r
+
+    session = Mock()
+    session.get.side_effect = [
+        response(200, b"User-agent: *\nDisallow: /api/\nCrawl-delay: 10\n"),
+        response(200, b"index"),
+        response(302, Location="https://other.invalid/b"),
+        response(200, **{"Content-Type": "application/pdf"}),
+    ]
+    client = PrassiClient(session)
+    sleep = Mock()
+    monkeypatch.setattr(prassi.time, "sleep", sleep)
+    with pytest.raises(PermissionError):
+        client.fetch_text("https://example.org/api/data")
+    with pytest.raises(ValueError):
+        client.fetch_bytes("https://example.org/file.pdf")
+    assert client.fetch_text("https://example.org/index") == "index"
+    assert 9 < sleep.call_args.args[0] <= 10
+    for _ in range(2):
+        with pytest.raises(ValueError):
+            client.fetch_bytes("https://example.org/index")
+    assert session.get.call_count == 4
+    for call in session.get.call_args_list:
+        assert not call.kwargs["allow_redirects"] and call.kwargs["stream"]
+        assert call.kwargs.get("verify", True)
+
+
+def test_dcat_incomplete_pagination_is_an_error(tmp_path: Path) -> None:
+    client = _FakePrassiClient(
+        {
+            AGCM_CATALOG_RDF_URL: AGCM_RDF_FIXTURE.replace(
+                b"</rdf:RDF>",
+                b'<hydra:lastPage xmlns:hydra="http://www.w3.org/ns/hydra/core#">https://dati.agcm.it/catalog.rdf?page=3</hydra:lastPage></rdf:RDF>',
+            )
+        }
+    )
+    result = archive(tmp_path, sources=("agcm-opendata",), client=client)
+    assert "Missing DCAT" in result["errors"][0]["error"]
+    assert result["sync_state"][0]["status"] == "failed"

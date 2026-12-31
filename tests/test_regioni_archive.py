@@ -349,6 +349,96 @@ def test_piemonte_arianna_csv_html_and_rest_cleaner() -> None:
     assert "Art. 1. (Finalità)" in cleaned
 
 
+_VIEWSTATE = '<input type="hidden" name="__VIEWSTATE" value="view&amp;state">'
+_BASILICATA_RESULTS = _VIEWSTATE + """
+<tr><td><input onclick="__doPostBack('grid','Select$0')"></td><td>1</td><td>17/02/2025</td>
+<td>Legger</td><td>Originale</td><td>Misure regionali</td></tr>"""
+_WAVE_TWO = {
+    "umbria": [
+        """Trovate 1 leggi<tr><td>1</td><td>17/02/2025</td>
+        <td>Misure regionali<br><a href=atto.php?id=42&v=FI&m=5>Visualizza</a></td></tr>""",
+        '<div class="articolo">Art. 1<p class="comma">1. Testo <b>regionale</b>.</p></div>',
+    ],
+    "friuli-venezia-giulia": [
+        """<a href="DettLegge.aspx?Id=1">Legge regionale&nbsp;<span id="lblData_0">17 febbraio 2025</span>
+        <span id="lblNumero_0">, n. 1</span></a><span id="lblOggetto_0">Misure regionali</span>""",
+        """<a href="#art1">Art. 1</a><div class="articolo"><strong>Art. 1</strong>
+        <div class="comma">1. Testo regionale.</div></div>""",
+    ],
+    "lazio": [
+        """Legge n&deg; 1 del 17 febbraio 2025<br><a href='?vw=leggiregionalidettaglio&amp;id=5&amp;sv=vigente'
+        title="Titolo">Misure regionali</a>""",
+        """<div id='contenuto_legge'><p>SOMMARIO</p><p>Art. 1 Rubrica</p>
+        <p><strong>Art. 1</strong><br>Rubrica</p><p>1. Testo regionale.</p><p id='firma_legge'>Footer</p></div>""",
+    ],
+    "sardegna": [
+        json.dumps({"number": 0, "last": True, "content": [{
+            "id": "8ca70707-11d6-49a3-86a9-098f9b1426fd", "actType": "LEGGE_REGIONALE",
+            "fileType": "AKN", "date": [2025, 2, 17], "number": "1", "title": "Misure regionali",
+            "abrogated": False,
+        }]}),
+        """<akomaNtoso><bill><article><num>Art. 1</num><heading>Rubrica</heading>
+        <paragraph><num>1.</num><aknP>Testo regionale.</aknP></paragraph></article></bill></akomaNtoso>""",
+    ],
+    "puglia": [
+        _VIEWSTATE,
+        """<tr><th>2025</th><td>1</td><td>17/02/2025</td><td>18/02/2025</td><td>Legge</td>
+        <td><a href="LeggeNavscroll.aspx?id=1">Misure regionali</a></td><td></td></tr>""",
+        """<span id="ContentPlaceHolder1_lblTesto"><center><a class="articolo">Art. 1</a></center>
+        <p>1. Testo regionale.</p></span>""",
+    ],
+    "campania": [
+        "<html>Home</html>",
+        """<h3><a href="https://www.regione.campania.it/normativa/item.php?pgCode=G19&amp;id_doc_type=1&amp;id_tema=1">
+        Legge Regionale 17 febbraio 2025, n. 1.</a></h3><blockquote><p>Misure regionali <a href="#">[...]</a></p>""",
+        '<div id="document"><p><span>Art. 1</span></p><p>1. Testo regionale.</p></div>',
+    ],
+    "abruzzo": [
+        """<p><b><a href="insieme.asp?numero=1&anno=2025&passo=../abruzzo_lr/2025/lr25001.htm">
+        L.R. 17 febbraio 2025, n. 1</a></b><br>Misure regionali&nbsp;<a href="#Capo">^</a></p>""",
+        '<iframe name="articolo" src="lr25001/Articolato.asp"></iframe>',
+        '<body><p class="ARTICOLO">Art.&nbsp;1<br>Rubrica</p><p class="COMMA">1. Testo regionale.</p></body>',
+    ],
+    "basilicata": [
+        _VIEWSTATE, _BASILICATA_RESULTS, _VIEWSTATE, _BASILICATA_RESULTS,
+        """<span id="MainContent_LblLegge"><body><p class=Legge>Legge regionale 17 febbraio 2025, n. 1</p>
+        <p>Articolo 1</p><p>1. Testo regionale.</p></body></span>""",
+    ],
+}
+
+
+class _PortalClient(RegioniClient):
+    def __init__(self, pages: list[str]) -> None:
+        super().__init__(request_interval=0)
+        self.pages = iter(pages)
+        self.urls: list[str] = []
+
+    def get_bytes(self, url: str, **kwargs: Any) -> bytes:
+        self.urls.append(url)
+        return next(self.pages).encode()
+
+    def post_bytes(self, url: str, data: Any) -> bytes:
+        if "__VIEWSTATE" in data:
+            assert data["__VIEWSTATE"] == "view&state"
+        return self.get_bytes(url)
+
+
+@pytest.mark.parametrize("slug", _WAVE_TWO)
+def test_regional_law_catalog_and_text(slug: str) -> None:
+    config = JURISDICTIONS[slug]
+    client = _PortalClient(_WAVE_TWO[slug])
+    entry, = client.discover_catalog(config, since_year=2025, until_year=2025)
+    assert entry.title == "Misure regionali"
+    assert entry.urn == f"urn:nir:{config.nir_authority}:legge:2025-02-17;1"
+    act = client.fetch_and_parse(entry, config)
+    assert [num for num, _ in act.articles] == ["1"]
+    assert "Testo regionale." in act.articles[0][1]
+    assert b"Footer" not in act.akn_xml
+    assert b"SOMMARIO" not in act.akn_xml
+    assert ET.fromstring(act.akn_xml).tag == f"{{{AKN_NS}}}akomaNtoso"
+    assert all(".pdf" not in url for url in client.urls)
+
+
 class _FakeRegioniClient(RegioniClient):
     """Offline deterministic client for archive resume & verification tests."""
 
@@ -379,6 +469,8 @@ class _FakeRegioniClient(RegioniClient):
             items, _ = parse_demetra_search_results(DEMETRA_SEARCH_HTML, config.demetra_html.base_url, config)
         elif config.slug == "piemonte":
             items = parse_arianna_csv(PIEMONTE_CSV, config)
+        elif config.slug in _WAVE_TWO:
+            items = _PortalClient(_WAVE_TWO[config.slug]).discover_catalog(config, since_year=2025, until_year=2025)
         else:
             items = []
         return items[:max_items] if max_items is not None else items
@@ -788,3 +880,109 @@ def test_trento_mfr_retains_bur_from_original_text(monkeypatch: pytest.MonkeyPat
     monkeypatch.setattr(client, "get_bytes", lambda url: text.encode())
     parsed = client.fetch_and_parse(entry, config)
     assert (parsed.bur_date, parsed.bur_number) == ("2026-12-15", "50")
+
+
+def test_demetra_abrogated_uses_linked_original_and_preserves_status() -> None:
+    config = JURISDICTIONS["emilia-romagna"]
+    entries, _ = parse_demetra_search_results(DEMETRA_SEARCH_HTML, config.portal_url, config)
+    notice = """
+    <div id="NIR_tes_tipo" class="NIR_Abrogato">Documento abrogato</div>
+    <a class="lex_testo lex_navTab" href="articolo?urn=er:assemblealegislativa:legge:2025;12&amp;dl=LR/12.xml&amp;dl_t=text/xml">
+    Testo orig.</a><div id="doc_tes_contenuto"></div>"""
+    original = DEMETRA_ARTICLE_HTML.decode().replace("Documento vigente", "Documento storico")
+    client = _PortalClient([notice, original])
+    parsed = client.fetch_and_parse(entries[0], config)
+    assert parsed.entry.source_page_url == client.urls[0]
+    assert parsed.entry.source_text_url == client.urls[1]
+    assert client.urls[1].endswith("&dl=LR/12.xml&dl_t=text/xml")
+    assert parsed.vigenza_status == parsed.entry.vigenza_status == "abrogato"
+    assert b"regional_original" in parsed.akn_xml
+    assert parsed.raw_payload == original.encode()
+    assert len(parsed.articles) == 2
+    with pytest.raises(ValueError, match="another act"):
+        _PortalClient([notice.replace("2025;12", "2025;13")]).fetch_and_parse(entries[0], config)
+    with pytest.raises(ValueError, match="percorso originale vuoto"):
+        _PortalClient([notice.replace("LR/12.xml", "")]).fetch_and_parse(entries[0], config)
+    with pytest.raises(ValueError, match="originale non trovato"):
+        _PortalClient([notice, "<title>Documento non trovato</title>"]).fetch_and_parse(entries[0], config)
+
+
+@pytest.mark.parametrize(("urn", "page"), [
+    ("urn:nir:regione.toscana:legge:2019-07-24;45", "1 caricamento del documento fallito: verificare il percorso"),
+    ("urn:rt:regione.toscana:altrefonti:2010-09-27;66", '<div id="NIR"><a href="x.pdf">Testo Storico</a></div>'),
+])
+def test_toscana_unavailable_text_retains_retryable_metadata(tmp_path: Path, urn: str, page: str) -> None:
+    search = TOSCANA_SEARCH_HTML.replace("urn:nir:regione.toscana:legge:2026-12-21;39", urn)
+    client = _PortalClient(["Home", search, page])
+    result = archive(tmp_path, jurisdictions=["toscana"], client=client, max_items=1)
+    assert result["errors"] == []
+    assert result["sync_state"][0]["status"] == "partial"
+    assert not list(iter_records(tmp_path))
+    with sqlite3.connect(tmp_path / "archive.sqlite") as db:
+        assert db.execute("SELECT urn,status,text_complete,relative_path FROM acts").fetchall() == [
+            (urn, "metadata_only", 0, None)
+        ]
+    assert len(client.urls) == 3
+
+
+def test_lazio_pagination_and_missing_text() -> None:
+    page = _WAVE_TWO["lazio"][0]
+    client = _PortalClient([page + "Pagina avanti", page.replace(" 1 del", " 2 del").replace("id=5", "id=6"),
+                            "<p>Art. 1</p><p>Menu</p>"])
+    config = JURISDICTIONS["lazio"]
+    laws = client.discover_catalog(config, since_year=2025, until_year=2025)
+    assert [law.doc_number for law in laws] == ["1", "2"]
+    assert client.urls[1].endswith("&pg=2")
+    with pytest.raises(ValueError, match="no structured articles"):
+        client.fetch_and_parse(laws[0], config)
+
+
+def test_puglia_result_postback() -> None:
+    page = _WAVE_TWO["puglia"][1]
+    client = _PortalClient([_VIEWSTATE, _VIEWSTATE + page + '<a id="ContentPlaceHolder1_Link2">2</a>',
+                            page.replace("<td>1</td>", "<td>2</td>").replace("id=1", "id=2")])
+    laws = client.discover_catalog(JURISDICTIONS["puglia"], since_year=2025, until_year=2025)
+    assert [law.doc_number for law in laws] == ["1", "2"]
+    assert client.urls[-1].endswith("/RisultatiRicerca.aspx")
+
+
+def test_umbria_historical_print_view() -> None:
+    pages = _WAVE_TWO["umbria"]
+    client = _PortalClient([pages[0].replace("atto.php?id=42&v=FI&m=5", "mostra_atto_stampabile.php?file=lr2025-01.xml"),
+                            pages[1].replace("Art. 1", "ARTICOLO 1")])
+    config = JURISDICTIONS["umbria"]
+    law, = client.discover_catalog(config, since_year=2025, until_year=2025)
+    assert client.fetch_and_parse(law, config).articles == [("1", "1. Testo regionale.")]
+
+
+def test_basilicata_rejects_moved_row() -> None:
+    pages = _WAVE_TWO["basilicata"]
+    client = _PortalClient([*pages[:-1], pages[-1].replace("n. 1", "n. 2")])
+    config = JURISDICTIONS["basilicata"]
+    law, = client.discover_catalog(config, since_year=2025, until_year=2025)
+    with pytest.raises(ValueError, match="unexpected Basilicata selection"):
+        client.fetch_and_parse(law, config)
+
+
+def test_lexview_pagination_retains_nir_and_resets_year() -> None:
+    page = _WAVE_TWO["friuli-venezia-giulia"][0]
+    page2 = page.replace("Id=1", "Id=2").replace("n. 1", "n. 2")
+    client = _PortalClient([
+        _VIEWSTATE + page2 + """<a title="Vai a pagina 1" href="javascript:__doPostBack('first','')">1</a>""",
+        _VIEWSTATE + page + """<a title="Vai a pagina 2" href="javascript:__doPostBack('second','')">2</a>""",
+        page2,
+    ])
+    laws = client.discover_catalog(JURISDICTIONS["friuli-venezia-giulia"], since_year=2025, until_year=2025)
+    assert [law.doc_number for law in laws] == ["1", "2"]
+    assert laws[1].source_text_url and "legge=2&fx=lex&db=DBC" in laws[1].source_text_url
+
+
+def test_basilicata_word_index_without_summary_heading() -> None:
+    pages = _WAVE_TWO["basilicata"]
+    detail = pages[-1].replace("<p>Articolo 1</p>", """
+        <p>________________</p><p>Articolo 1 Rubrica</p><p>Articolo 2 Altra rubrica</p>
+        <p>________________</p><p>Articolo 1</p>""").replace("</body>", "<p>Articolo 2</p><p>Altro.</p></body>")
+    client = _PortalClient([*pages[:-1], detail])
+    config = JURISDICTIONS["basilicata"]
+    law, = client.discover_catalog(config, since_year=2025, until_year=2025)
+    assert client.fetch_and_parse(law, config).articles == [("1", "1. Testo regionale."), ("2", "Altro.")]

@@ -440,6 +440,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parlamento.add_argument("--max-items", type=int)
     parlamento.add_argument(
+        "--resume-from-id-fase",
+        help="start senato-akn acquisition from this numeric id_fase (inclusive)",
+    )
+    parlamento.add_argument(
+        "--reset-cursor",
+        action="store_true",
+        help="ignore saved senato-akn id_fase cursor and scan from the beginning",
+    )
+    parlamento.add_argument(
         "--normattiva-reference",
         type=Path,
         help="Normattiva snapshot (read-only) used to verify approved law URN coverage",
@@ -447,6 +456,7 @@ def build_parser() -> argparse.ArgumentParser:
     parlamento.add_argument(
         "--verify", action="store_true", help="verify archived AKN XML checksums and requeue damaged files"
     )
+    parlamento.add_argument("--loop", action="store_true", help="continuously update on schedule with optional HF publication")
     parlamento.set_defaults(handler=_parlamento_archive)
     giurisprudenza = sub.add_parser(
         "giurisprudenza",
@@ -468,42 +478,42 @@ def build_parser() -> argparse.ArgumentParser:
     giurisprudenza.add_argument("--hudoc-language", help="optional HUDOC language ISO code (e.g. ENG, FRE, ITA)")
     giurisprudenza.add_argument("--max-items", type=int)
     giurisprudenza.add_argument(
+        "--reset-cursor",
+        action="store_true",
+        help="reset saved HUDOC cursor and restart from offset 0",
+    )
+    giurisprudenza.add_argument(
         "--normattiva-reference",
         type=Path,
         help="Normattiva snapshot (read-only) used to cross-link impugned/unconstitutional URNs",
     )
     giurisprudenza.add_argument("--verify", action="store_true", help="run SQLite integrity check")
+    giurisprudenza.add_argument("--loop", action="store_true", help="continuously update on schedule with optional HF publication")
     giurisprudenza.set_defaults(handler=_giurisprudenza_archive)
+    from .prassi_archive import ALL_SOURCES as PRASSI_ALL_SOURCES, DEFAULT_SOURCES as PRASSI_DEFAULT_SOURCES
+
     prassi = sub.add_parser(
         "prassi",
-        help="resume administrative guidance & independent authorities archives (AGCM, Banca d'Italia, ARERA, AGCOM, Stato-Regioni)",
+        help="resume administrative guidance & independent authorities archives",
     )
     prassi.add_argument("destination", type=Path)
     prassi.add_argument(
         "--sources",
         nargs="+",
-        choices=[
-            "agcm-opendata",
-            "agcm-rss",
-            "bancaditalia-bds",
-            "bancaditalia-provvedimenti",
-            "arera-atti",
-            "agcom-provvedimenti",
-            "statoregioni-sedute",
-        ],
-        default=[
-            "agcm-opendata",
-            "agcm-rss",
-            "bancaditalia-bds",
-            "bancaditalia-provvedimenti",
-            "arera-atti",
-            "agcom-provvedimenti",
-            "statoregioni-sedute",
-        ],
+        choices=list(PRASSI_ALL_SOURCES),
+        default=list(PRASSI_DEFAULT_SOURCES),
     )
     prassi.add_argument("--max-items", type=int)
+    prassi.add_argument("--max-pages", type=int, help="maximum pages fetched per source (resumable via cursor)")
+    prassi.add_argument("--full-backfill", action="store_true", help="ignore incremental early-stop on chronological listings")
     prassi.add_argument("--verify", action="store_true", help="run SQLite integrity check")
+    prassi.add_argument("--loop", action="store_true", help="continuously update on schedule with optional HF publication")
     prassi.set_defaults(handler=_prassi_archive)
+    from .lavoro_locali_archive import (
+        DAIT_AMMINISTRATORI_CSVS,
+        DEFAULT_DAIT_DATASETS as LAVORO_DEFAULT_DAIT_DATASETS,
+    )
+
     lavoro_locali = sub.add_parser(
         "lavoro-locali",
         help="resume CNEL/ARAN collective bargaining metadata and DAIT local-government open data/statutes",
@@ -519,19 +529,23 @@ def build_parser() -> argparse.ArgumentParser:
     lavoro_locali.add_argument(
         "--dait-datasets",
         nargs="+",
-        choices=[
-            "ammreg",
-            "ammprov",
-            "ammmetropolitani",
-            "ammcom",
-            "maggiororgano",
-            "organistraordinariincarica",
-        ],
-        default=["ammreg", "ammprov", "ammmetropolitani", "ammcom"],
+        choices=list(DAIT_AMMINISTRATORI_CSVS.keys()),
+        default=list(LAVORO_DEFAULT_DAIT_DATASETS),
     )
     lavoro_locali.add_argument("--statuti-max-pages", type=int, default=5)
+    lavoro_locali.add_argument(
+        "--reset-statuti-cursor",
+        action="store_true",
+        help="reset saved dait-statuti page cursor and restart from page 0",
+    )
+    lavoro_locali.add_argument(
+        "--cnel-timeout",
+        type=float,
+        help="read timeout in seconds for CNEL Open Data bulk JSON endpoints (default: 180)",
+    )
     lavoro_locali.add_argument("--max-items", type=int)
     lavoro_locali.add_argument("--verify", action="store_true", help="run SQLite integrity check")
+    lavoro_locali.add_argument("--loop", action="store_true", help="continuously update on schedule with optional HF publication")
     lavoro_locali.set_defaults(handler=_lavoro_locali_archive)
     from .regioni_archive import ALL_JURISDICTIONS, DEFAULT_JURISDICTIONS, DEFAULT_REQUEST_INTERVAL
 
@@ -556,6 +570,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional Gazzetta archive path (read-only) for s3 URN reconciliation",
     )
     regioni.add_argument("--request-interval", type=float, default=DEFAULT_REQUEST_INTERVAL)
+    regioni.add_argument("--loop", action="store_true", help="continuously update on schedule with optional HF publication")
     regioni.set_defaults(handler=_regioni_archive)
     act = sub.add_parser("gazzetta-act", help="acquire one original act, including historical acts")
     act.add_argument("url")
@@ -766,6 +781,18 @@ def _eurlex_archive(args):
 
 
 def _parlamento_archive(args):
+    if args.loop:
+        from .runner import run_parlamento_archive_loop
+
+        run_parlamento_archive_loop(
+            args.destination,
+            legislatures=tuple(args.legislatures),
+            sources=tuple(args.sources),
+            max_items=args.max_items,
+            verify=args.verify,
+            normattiva_reference=args.normattiva_reference,
+        )
+        return 0
     from .parlamento_archive import archive
 
     result = archive(
@@ -773,6 +800,8 @@ def _parlamento_archive(args):
         legislatures=tuple(args.legislatures),
         sources=tuple(args.sources),
         max_items=args.max_items,
+        resume_from_id_fase=args.resume_from_id_fase,
+        reset_cursor=args.reset_cursor,
         verify=args.verify,
         normattiva_reference=args.normattiva_reference,
     )
@@ -781,6 +810,19 @@ def _parlamento_archive(args):
 
 
 def _giurisprudenza_archive(args):
+    if args.loop:
+        from .runner import run_giurisprudenza_archive_loop
+
+        run_giurisprudenza_archive_loop(
+            args.destination,
+            sources=tuple(args.sources),
+            corte_partitions=tuple(args.corte_partitions),
+            hudoc_language=args.hudoc_language,
+            max_items=args.max_items,
+            verify=args.verify,
+            normattiva_reference=args.normattiva_reference,
+        )
+        return 0
     from .giurisprudenza_archive import archive
 
     result = archive(
@@ -791,18 +833,33 @@ def _giurisprudenza_archive(args):
         verify=args.verify,
         normattiva_reference=args.normattiva_reference,
         hudoc_language=args.hudoc_language,
+        reset_cursor=args.reset_cursor,
     )
     _print(result, True)
     return 1 if result["errors"] else 0
 
 
 def _prassi_archive(args):
+    if args.loop:
+        from .runner import run_prassi_archive_loop
+
+        run_prassi_archive_loop(
+            args.destination,
+            sources=tuple(args.sources),
+            max_items=args.max_items,
+            max_pages=args.max_pages,
+            full_backfill=args.full_backfill,
+            verify=args.verify,
+        )
+        return 0
     from .prassi_archive import archive
 
     result = archive(
         args.destination,
         sources=tuple(args.sources),
         max_items=args.max_items,
+        max_pages=args.max_pages,
+        full_backfill=args.full_backfill,
         verify=args.verify,
     )
     _print(result, True)
@@ -810,14 +867,35 @@ def _prassi_archive(args):
 
 
 def _lavoro_locali_archive(args):
-    from .lavoro_locali_archive import archive
+    from .lavoro_locali_archive import DEFAULT_CNEL_TIMEOUT, archive
 
+    cnel_timeout: tuple[float, float] = (
+        (DEFAULT_CNEL_TIMEOUT[0], float(args.cnel_timeout))
+        if args.cnel_timeout is not None
+        else DEFAULT_CNEL_TIMEOUT
+    )
+    if args.loop:
+        from .runner import run_lavoro_locali_archive_loop
+
+        run_lavoro_locali_archive_loop(
+            args.destination,
+            sources=tuple(args.sources),
+            cnel_types=tuple(args.cnel_types) if args.cnel_types else None,
+            dait_datasets=tuple(args.dait_datasets),
+            statuti_max_pages=args.statuti_max_pages,
+            cnel_timeout=cnel_timeout,
+            max_items=args.max_items,
+            verify=args.verify,
+        )
+        return 0
     result = archive(
         args.destination,
         sources=tuple(args.sources),
         cnel_types=tuple(args.cnel_types) if args.cnel_types else None,
         dait_datasets=tuple(args.dait_datasets),
         statuti_max_pages=args.statuti_max_pages,
+        reset_statuti_cursor=args.reset_statuti_cursor,
+        cnel_timeout=cnel_timeout,
         max_items=args.max_items,
         verify=args.verify,
     )
@@ -826,6 +904,20 @@ def _lavoro_locali_archive(args):
 
 
 def _regioni_archive(args):
+    if args.loop:
+        from .runner import run_regioni_archive_loop
+
+        run_regioni_archive_loop(
+            args.destination,
+            jurisdictions=tuple(args.jurisdictions),
+            since_year=args.since_year,
+            until_year=args.until_year,
+            max_items=args.max_items,
+            verify=args.verify,
+            reconcile_s3=args.reconcile_s3,
+            request_interval=args.request_interval,
+        )
+        return 0
     from .dataset import write_json
     from .regioni_archive import archive, reconcile_with_s3
 

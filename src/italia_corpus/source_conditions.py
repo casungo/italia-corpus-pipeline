@@ -34,15 +34,30 @@ prevale in caso di discordanza. Conservare queste indicazioni nelle redistribuzi
   P.A. Trento (https://www.consiglio.provincia.tn.it/, CC BY 4.0),
   Regione Calabria (https://www.consiglioregionale.calabria.it/, CC BY 4.0),
   Regione Piemonte (https://arianna.cr.piemonte.it/, CC BY 4.0),
-  Regione Toscana (https://raccoltanormativa.consiglio.regione.toscana.it/,
-  riproduzione libera con attribuzione a uso informativo, art. 5 L. 633/1941)
+  Regione Toscana (https://raccoltanormativa.consiglio.regione.toscana.it/),
+  Regione Liguria (https://lrv.regione.liguria.it/liguriass_prod/),
+  Regione Emilia-Romagna (https://demetra.regione.emilia-romagna.it/al/),
+  Regione Umbria (https://leggi.alumbria.it/leggi_01.php),
+  Regione Friuli-Venezia Giulia (https://lexview-int.regione.fvg.it/Lexview/),
+  Regione Lazio (https://www.consiglio.regione.lazio.it/),
+  Regione Sardegna (https://leggiregionali.regione.sardegna.it/),
+  Regione Puglia (https://bussolanormativa.consiglio.puglia.it/; CSV metadati CC BY 4.0),
+  Regione Campania (https://www.regione.campania.it/normativa/),
+  Regione Abruzzo (http://www2.consiglio.regione.abruzzo.it/affassweb/),
+  Regione Basilicata (https://atticonsiglio.consiglio.basilicata.it/)
+  (riproduzione libera con attribuzione a uso informativo, art. 5 L. 633/1941, salvo diversa indicazione della fonte)
 - Prassi amministrativa e Autorità indipendenti:
   AGCM (https://dati.agcm.it/, https://www.agcm.it/rss/atom-feed, CC BY 4.0),
   Banca d'Italia Open Data BDS (https://www.bancaditalia.it/footer/open-data/Open_Data_BdI.rdf, CC BY 4.0)
   e provvedimenti sanzionatori (soli metadati e link ufficiali),
   ARERA (https://www.arera.it/atti-e-provvedimenti, soli metadati e link ufficiali),
   AGCOM (https://www.agcom.it/provvedimenti, soli metadati e link ufficiali),
-  Conferenza Stato-Regioni (https://www.statoregioni.it/it/note-legali/, CC BY 3.0 IT)
+  Conferenza Stato-Regioni e Conferenza Unificata (https://www.statoregioni.it/it/note-legali/, CC BY 3.0 IT),
+  Conferenza Stato-Città (https://www.conferenzastatocitta.gov.it/, soli metadati e link ufficiali),
+  AgID (https://www.agid.gov.it/it/linee-guida, CC BY 4.0 salvo eccezioni),
+  Docs Italia / AgID (https://docs.italia.it/AgID/documenti-in-consultazione/, CC BY 4.0 salvo eccezioni; bozze non definitive),
+  Developers Italia (https://developers.italia.it/it/guide/, CC BY-SA 4.0),
+  Italia regole tecniche (https://github.com/italia/: CAD, SPID/CIE, pagoPA, CC0 1.0)
 - Contrattazione collettiva e fonti locali:
   CNEL / ARAN-CNEL Archivio Contratti Open Data (https://www.cnel.it/Archivio-Contratti/Contratti-Open-Data,
   IODL v2.0; soli metadati e link ufficiali),

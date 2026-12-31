@@ -96,14 +96,16 @@ services:
     build: .
     profiles: ["parlamento"]
     init: true
-    restart: "no"
-    cpus: 1.0
+    restart: unless-stopped
+    cpus: 0.75
     env_file: ${ITALIA_CORPUS_ENV_FILE:-.env}
     environment:
       NORMATTIVA_REFERENCE_PATH: ${NORMATTIVA_REFERENCE_PATH:-/normattiva-data/reference}
       GITHUB_TOKEN_FILE: ""
       PUBLISH_TOKEN_FILE: ""
       HF_TOKEN_FILE: ""
+      HEARTBEAT_FILE: /data/.heartbeat
+      RUNNER_STATE_FILE: /data/.runner-state.json
     command:
       - python
       - -u
@@ -113,22 +115,31 @@ services:
       - /data/acquisition
       - --normattiva-reference
       - /normattiva-data/reference
+      - --loop
     volumes:
       - ${PARLAMENTO_ARCHIVE_DATA_DIR:-./parlamento-data}:/data
       - ${NORMATTIVA_DATA_DIR:-${ITALIA_CORPUS_DATA_DIR:-normattiva-data}}:/normattiva-data:ro
+    healthcheck:
+      test: ["CMD", "python", "-m", "italia_corpus.healthcheck"]
+      interval: 1h
+      timeout: 10s
+      start_period: 5m
+      retries: 1
 
   giurisprudenza:
     build: .
     profiles: ["giurisprudenza"]
     init: true
-    restart: "no"
-    cpus: 1.0
+    restart: unless-stopped
+    cpus: 0.75
     env_file: ${ITALIA_CORPUS_ENV_FILE:-.env}
     environment:
       NORMATTIVA_REFERENCE_PATH: ${NORMATTIVA_REFERENCE_PATH:-/normattiva-data/reference}
       GITHUB_TOKEN_FILE: ""
       PUBLISH_TOKEN_FILE: ""
       HF_TOKEN_FILE: ""
+      HEARTBEAT_FILE: /data/.heartbeat
+      RUNNER_STATE_FILE: /data/.runner-state.json
     command:
       - python
       - -u
@@ -138,21 +149,30 @@ services:
       - /data/acquisition
       - --normattiva-reference
       - /normattiva-data/reference
+      - --loop
     volumes:
       - ${GIURISPRUDENZA_ARCHIVE_DATA_DIR:-./giurisprudenza-data}:/data
       - ${NORMATTIVA_DATA_DIR:-${ITALIA_CORPUS_DATA_DIR:-normattiva-data}}:/normattiva-data:ro
+    healthcheck:
+      test: ["CMD", "python", "-m", "italia_corpus.healthcheck"]
+      interval: 1h
+      timeout: 10s
+      start_period: 5m
+      retries: 1
 
   prassi:
     build: .
     profiles: ["prassi"]
     init: true
-    restart: "no"
-    cpus: 1.0
+    restart: unless-stopped
+    cpus: 0.5
     env_file: ${ITALIA_CORPUS_ENV_FILE:-.env}
     environment:
       GITHUB_TOKEN_FILE: ""
       PUBLISH_TOKEN_FILE: ""
       HF_TOKEN_FILE: ""
+      HEARTBEAT_FILE: /data/.heartbeat
+      RUNNER_STATE_FILE: /data/.runner-state.json
     command:
       - python
       - -u
@@ -160,20 +180,29 @@ services:
       - italia_corpus
       - prassi
       - /data/acquisition
+      - --loop
     volumes:
       - ${PRASSI_ARCHIVE_DATA_DIR:-./prassi-data}:/data
+    healthcheck:
+      test: ["CMD", "python", "-m", "italia_corpus.healthcheck"]
+      interval: 1h
+      timeout: 10s
+      start_period: 5m
+      retries: 1
 
   lavoro-locali:
     build: .
     profiles: ["lavoro-locali"]
     init: true
-    restart: "no"
-    cpus: 1.0
+    restart: unless-stopped
+    cpus: 0.5
     env_file: ${ITALIA_CORPUS_ENV_FILE:-.env}
     environment:
       GITHUB_TOKEN_FILE: ""
       PUBLISH_TOKEN_FILE: ""
       HF_TOKEN_FILE: ""
+      HEARTBEAT_FILE: /data/.heartbeat
+      RUNNER_STATE_FILE: /data/.runner-state.json
     command:
       - python
       - -u
@@ -181,20 +210,30 @@ services:
       - italia_corpus
       - lavoro-locali
       - /data/acquisition
+      - --loop
     volumes:
       - ${LAVORO_LOCALI_ARCHIVE_DATA_DIR:-./lavoro-locali-data}:/data
+    healthcheck:
+      test: ["CMD", "python", "-m", "italia_corpus.healthcheck"]
+      interval: 1h
+      timeout: 10s
+      start_period: 5m
+      retries: 1
 
   regioni:
     build: .
     profiles: ["regioni"]
     init: true
-    restart: "no"
-    cpus: 1.0
+    restart: unless-stopped
+    cpus: 0.75
     env_file: ${ITALIA_CORPUS_ENV_FILE:-.env}
     environment:
       GITHUB_TOKEN_FILE: ""
       PUBLISH_TOKEN_FILE: ""
       HF_TOKEN_FILE: ""
+      HEARTBEAT_FILE: /data/.heartbeat
+      RUNNER_STATE_FILE: /data/.runner-state.json
+      REGIONI_RECONCILE_S3: ${REGIONI_RECONCILE_S3:-/gazzetta-data/acquisition}
     command:
       - python
       - -u
@@ -202,9 +241,16 @@ services:
       - italia_corpus
       - regioni
       - /data/acquisition
+      - --loop
     volumes:
       - ${REGIONI_ARCHIVE_DATA_DIR:-./regioni-data}:/data
       - ${GAZZETTA_ARCHIVE_DATA_DIR:-./gazzetta-data}:/gazzetta-data:ro
+    healthcheck:
+      test: ["CMD", "python", "-m", "italia_corpus.healthcheck"]
+      interval: 1h
+      timeout: 10s
+      start_period: 5m
+      retries: 1
 
 secrets:
   github_token:

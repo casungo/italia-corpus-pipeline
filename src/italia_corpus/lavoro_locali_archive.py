@@ -42,7 +42,7 @@ import sqlite3
 import time
 import zipfile
 import xml.etree.ElementTree as ET
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from datetime import datetime, timezone
 from html import unescape
 from html.parser import HTMLParser
@@ -69,10 +69,14 @@ CNEL_PRIVATE_TYPES: tuple[str, ...] = (
     "ACCORDI_INTERCONFEDERALI",
     "ACCORDI_GOVERNO_PARTI_SOCIALI",
     "ARCHIVIO_CORRENTE",
+    "ARCHIVIO_STORICO",
+    "CONTRATTI_SOLIDARIETA",
 )
 CNEL_ARAN_PA_TYPES: tuple[str, ...] = (
     "ARAN_DECENTRATI_PUBBLICO_NAZIONALE",
     "ARAN_DECENTRATI_PUBBLICO",
+    "PRE_ARAN_DECENTRATI_PUBBLICO_NAZIONALE",
+    "PRE_ARAN_DECENTRATI_PUBBLICO",
 )
 ALL_CNEL_TYPES: tuple[str, ...] = (
     "ARCHIVIO_CORRENTE",
@@ -97,13 +101,23 @@ DAIT_AMMINISTRATORI_CSVS: dict[str, str] = {
         "https://dait.interno.gov.it/documenti/organistraordinariincarica.csv"
     ),
 }
-DEFAULT_DAIT_DATASETS: tuple[str, ...] = ("ammreg", "ammprov", "ammmetropolitani", "ammcom")
+DEFAULT_DAIT_DATASETS: tuple[str, ...] = (
+    "ammreg",
+    "ammprov",
+    "ammmetropolitani",
+    "ammcom",
+    "maggiororgano",
+    "organistraordinariincarica",
+)
 DAIT_STATUTI_BASE_URL = "https://dait.interno.gov.it/territorio-e-autonomie-locali/statuti"
 
 ALL_SOURCES = ("cnel-ccnl", "cnel-aran-pa", "dait-amministratori", "dait-statuti")
 DEFAULT_SOURCES = ALL_SOURCES
 DEFAULT_TIMEOUT = 45.0
+DEFAULT_CNEL_TIMEOUT: tuple[float, float] = (15.0, 180.0)
+DEFAULT_CNEL_MAX_RETRIES = 2
 DEFAULT_REQUEST_INTERVAL = 0.25
+_DAIT_STATUTI_PARTITION_RANGE_RE = re.compile(r"^pages-(\d+)\.\.(\d+)$")
 
 _ISO_DATE_RE = re.compile(r"(\d{4}-\d{2}-\d{2})")
 _DD_MM_YYYY_RE = re.compile(r"(\d{2})/(\d{2})/(\d{4})")
@@ -167,6 +181,7 @@ def _build_session() -> requests.Session:
     session = requests.Session()
     retry = Retry(
         total=3,
+        read=0,
         backoff_factor=0.6,
         status_forcelist=(429, 500, 502, 503, 504),
         allowed_methods=("GET", "HEAD"),
@@ -177,6 +192,69 @@ def _build_session() -> requests.Session:
     session.mount("http://", adapter)
     session.headers.update({"User-Agent": "italia-corpus-lavoro-locali/1.0"})
     return session
+
+
+def _ensure_sync_state_cursor_column(db: sqlite3.Connection) -> None:
+    cols = {row[1] for row in db.execute("PRAGMA table_info(sync_state)")}
+    if "cursor" not in cols:
+        db.execute("ALTER TABLE sync_state ADD COLUMN cursor TEXT")
+
+
+def _upsert_sync_state(
+    db: sqlite3.Connection,
+    source: str,
+    partition: str,
+    status: str,
+    items_count: int,
+    error: str | None = None,
+    cursor: str | None = None,
+) -> None:
+    db.execute(
+        """
+        INSERT OR REPLACE INTO sync_state (
+            source, partition, status, checked_at, items_count, error, cursor
+        ) VALUES (?,?,?,?,?,?,?)
+        """,
+        (source, partition, status, _utc_now(), items_count, error, cursor),
+    )
+
+
+def _load_dait_statuti_start_page(db: sqlite3.Connection) -> int:
+    row = db.execute(
+        "SELECT status, cursor FROM sync_state WHERE source='dait-statuti' AND partition='pages'"
+    ).fetchone()
+    if row:
+        status = str(row["status"] or "")
+        raw_cursor = row["cursor"]
+        if status == "complete" and raw_cursor:
+            try:
+                parsed = json.loads(str(raw_cursor))
+                if isinstance(parsed, dict) and parsed.get("exhausted") is True:
+                    return 0
+            except (TypeError, ValueError, json.JSONDecodeError):
+                pass
+        if raw_cursor:
+            try:
+                parsed = json.loads(str(raw_cursor))
+                if isinstance(parsed, dict) and parsed.get("next_page") is not None:
+                    return max(0, int(parsed["next_page"]))
+                if isinstance(parsed, int):
+                    return max(0, parsed)
+            except (TypeError, ValueError, json.JSONDecodeError):
+                try:
+                    return max(0, int(str(raw_cursor).strip()))
+                except ValueError:
+                    pass
+    # Backward compatibility with legacy partition names like "pages-0..49".
+    best_next = 0
+    for legacy in db.execute(
+        "SELECT partition, status FROM sync_state WHERE source='dait-statuti' AND status='complete'"
+    ):
+        match = _DAIT_STATUTI_PARTITION_RANGE_RE.match(str(legacy["partition"] or ""))
+        if match:
+            end_page = int(match.group(2))
+            best_next = max(best_next, end_page + 1)
+    return best_next
 
 
 def _init_db(db_path: Path) -> sqlite3.Connection:
@@ -195,6 +273,7 @@ def _init_db(db_path: Path) -> sqlite3.Connection:
             checked_at TEXT NOT NULL,
             items_count INTEGER NOT NULL DEFAULT 0,
             error TEXT,
+            cursor TEXT,
             PRIMARY KEY (source, partition)
         );
 
@@ -257,6 +336,7 @@ def _init_db(db_path: Path) -> sqlite3.Connection:
         CREATE INDEX IF NOT EXISTS idx_statutes_entity ON statutes (entity_name, delibera_year);
         """
     )
+    _ensure_sync_state_cursor_column(db)
     db.commit()
     return db
 
@@ -269,24 +349,59 @@ class LavoroLocaliClient:
         session: requests.Session | None = None,
         *,
         timeout: float = DEFAULT_TIMEOUT,
+        cnel_timeout: float | tuple[float, float] = DEFAULT_CNEL_TIMEOUT,
+        cnel_max_retries: int = DEFAULT_CNEL_MAX_RETRIES,
         request_interval: float = DEFAULT_REQUEST_INTERVAL,
+        sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
         self.session = session or _build_session()
         self.timeout = timeout
+        self.cnel_timeout: float | tuple[float, float] = cnel_timeout
+        self.cnel_max_retries = max(0, cnel_max_retries)
         self.request_interval = request_interval
+        self._sleep = sleep_fn
         self._last_request = 0.0
 
     def _pace(self) -> None:
         elapsed = time.monotonic() - self._last_request
         if elapsed < self.request_interval:
-            time.sleep(self.request_interval - elapsed)
+            self._sleep(self.request_interval - elapsed)
         self._last_request = time.monotonic()
 
-    def fetch_bytes(self, url: str, *, params: dict[str, Any] | None = None) -> bytes:
-        self._pace()
-        resp = self.session.get(url, params=params, timeout=self.timeout)
-        resp.raise_for_status()
-        return resp.content
+    def fetch_bytes(
+        self,
+        url: str,
+        *,
+        params: dict[str, Any] | None = None,
+        timeout: float | tuple[float, float] | None = None,
+    ) -> bytes:
+        is_cnel = url == CNEL_OPENDATA_BASE_URL
+        effective_timeout: float | tuple[float, float] = (
+            timeout if timeout is not None else (self.cnel_timeout if is_cnel else self.timeout)
+        )
+        max_retries = self.cnel_max_retries if is_cnel else 0
+        for attempt in range(max_retries + 1):
+            self._pace()
+            try:
+                resp = self.session.get(url, params=params, timeout=effective_timeout)
+                resp.raise_for_status()
+                return resp.content
+            except (requests.exceptions.ReadTimeout, requests.exceptions.ConnectionError) as exc:
+                if attempt >= max_retries:
+                    raise
+                delay = min(15.0, 2.0 * (2**attempt))
+                logger.warning(
+                    "Transient error fetching %s (params=%s, attempt %d/%d): %s; retrying in %.1fs",
+                    url,
+                    params,
+                    attempt + 1,
+                    max_retries,
+                    exc,
+                    delay,
+                )
+                if delay > 0:
+                    self._sleep(delay)
+        raise RuntimeError(f"unreachable retry loop for {url}")
 
     def fetch_text(self, url: str, *, params: dict[str, Any] | None = None) -> str:
         self._pace()
@@ -437,14 +552,23 @@ def _sync_cnel(
     source: str,
     dataset_types: tuple[str, ...],
     max_items: int | None = None,
+    errors: list[dict[str, Any]] | None = None,
 ) -> int:
     total_saved = 0
     for dtype in dataset_types:
         if max_items is not None and total_saved >= max_items:
             break
         remaining = None if max_items is None else max_items - total_saved
-        raw = client.fetch_bytes(CNEL_OPENDATA_BASE_URL, params={"type": dtype})
-        records = parse_cnel_payload(raw, source=source, dataset_type=dtype)
+        try:
+            raw = client.fetch_bytes(CNEL_OPENDATA_BASE_URL, params={"type": dtype})
+            records = parse_cnel_payload(raw, source=source, dataset_type=dtype)
+        except Exception as exc:
+            logger.error("CNEL %s (%s) failed: %s", source, dtype, exc)
+            _upsert_sync_state(db, source, dtype, "failed", 0, error=str(exc))
+            db.commit()
+            if errors is not None:
+                errors.append({"source": f"{source}:{dtype}", "error": str(exc)})
+            continue
         selected = records[:remaining] if remaining is not None else records
         now = _utc_now()
         for rec in selected:
@@ -476,10 +600,7 @@ def _sync_cnel(
                     now,
                 ),
             )
-        db.execute(
-            "INSERT OR REPLACE INTO sync_state VALUES (?,?,?,?,?,NULL)",
-            (source, dtype, "complete", now, len(selected)),
-        )
+        _upsert_sync_state(db, source, dtype, "complete", len(selected))
         db.commit()
         total_saved += len(selected)
     return total_saved
@@ -627,10 +748,7 @@ def _sync_dait_amministratori(
                     now,
                 ),
             )
-        db.execute(
-            "INSERT OR REPLACE INTO sync_state VALUES (?,?,?,?,?,NULL)",
-            ("dait-amministratori", name, "complete", now, len(records)),
-        )
+        _upsert_sync_state(db, "dait-amministratori", name, "complete", len(records))
         db.commit()
         total_saved += len(records)
     return total_saved
@@ -699,20 +817,44 @@ def _sync_dait_statuti(
     client: LavoroLocaliClient,
     *,
     max_items: int | None = None,
-    max_pages: int = 5,
+    max_pages: int | None = 5,
+    reset_cursor: bool = False,
 ) -> int:
+    start_page = 0 if reset_cursor else _load_dait_statuti_start_page(db)
+    if reset_cursor:
+        _upsert_sync_state(
+            db,
+            "dait-statuti",
+            "pages",
+            "in_progress",
+            0,
+            cursor=json.dumps({"next_page": 0, "last_page": None, "exhausted": False}),
+        )
+        db.commit()
+
     saved = 0
     seen_urls: set[str] = set()
-    for page in range(max_pages):
+    exhausted = False
+    last_completed_page: int | None = start_page - 1 if start_page > 0 else None
+    next_page = start_page
+    pages_done = 0
+
+    while max_pages is None or max_pages <= 0 or pages_done < max_pages:
+        page = start_page + pages_done
+        pages_done += 1
         if max_items is not None and saved >= max_items:
             break
         html = client.fetch_text(DAIT_STATUTI_BASE_URL, params={"page": page})
         entries = parse_dait_statuti_list_html(html)
         if not entries:
+            exhausted = True
+            next_page = page
             break
         new_in_page = 0
+        stopped_mid_page = False
         for name, detail_url in entries:
             if max_items is not None and saved >= max_items:
+                stopped_mid_page = True
                 break
             if detail_url in seen_urls:
                 continue
@@ -745,13 +887,66 @@ def _sync_dait_statuti(
                 ),
             )
             saved += 1
-        db.commit()
-        if new_in_page == 0:
+
+        if stopped_mid_page:
+            next_page = page
+            total_statutes = int(db.execute("SELECT COUNT(*) FROM statutes").fetchone()[0])
+            _upsert_sync_state(
+                db,
+                "dait-statuti",
+                "pages",
+                "in_progress",
+                total_statutes,
+                cursor=json.dumps(
+                    {
+                        "next_page": next_page,
+                        "last_page": last_completed_page,
+                        "exhausted": False,
+                    }
+                ),
+            )
+            db.commit()
             break
 
-    db.execute(
-        "INSERT OR REPLACE INTO sync_state VALUES (?,?,?,?,?,NULL)",
-        ("dait-statuti", f"pages-0..{max_pages - 1}", "complete", _utc_now(), saved),
+        if new_in_page == 0:
+            exhausted = True
+            next_page = page
+            break
+
+        last_completed_page = page
+        next_page = page + 1
+        total_statutes = int(db.execute("SELECT COUNT(*) FROM statutes").fetchone()[0])
+        _upsert_sync_state(
+            db,
+            "dait-statuti",
+            "pages",
+            "in_progress",
+            total_statutes,
+            cursor=json.dumps(
+                {
+                    "next_page": next_page,
+                    "last_page": last_completed_page,
+                    "exhausted": False,
+                }
+            ),
+        )
+        db.commit()
+
+    total_statutes = int(db.execute("SELECT COUNT(*) FROM statutes").fetchone()[0])
+    final_status = "complete" if exhausted else "partial"
+    _upsert_sync_state(
+        db,
+        "dait-statuti",
+        "pages",
+        final_status,
+        total_statutes,
+        cursor=json.dumps(
+            {
+                "next_page": next_page,
+                "last_page": last_completed_page,
+                "exhausted": exhausted,
+            }
+        ),
     )
     db.commit()
     return saved
@@ -779,7 +974,9 @@ def archive(
     sources: tuple[str, ...] = DEFAULT_SOURCES,
     cnel_types: tuple[str, ...] | None = None,
     dait_datasets: tuple[str, ...] = DEFAULT_DAIT_DATASETS,
-    statuti_max_pages: int = 5,
+    statuti_max_pages: int | None = 5,
+    reset_statuti_cursor: bool = False,
+    cnel_timeout: float | tuple[float, float] = DEFAULT_CNEL_TIMEOUT,
     max_items: int | None = None,
     verify: bool = False,
     client: LavoroLocaliClient | None = None,
@@ -799,7 +996,7 @@ def archive(
         if bad_types:
             raise ValueError(f"unknown CNEL dataset types: {bad_types}")
 
-    active_client = client or LavoroLocaliClient()
+    active_client = client or LavoroLocaliClient(cnel_timeout=cnel_timeout)
     owns_client = client is None
     db = _init_db(destination / "archive.sqlite")
     acquired: dict[str, int] = {}
@@ -810,15 +1007,17 @@ def archive(
             types = cnel_types if cnel_types is not None else CNEL_PRIVATE_TYPES
             try:
                 acquired["cnel-ccnl"] = _sync_cnel(
-                    db, active_client, source="cnel-ccnl", dataset_types=types, max_items=max_items
+                    db,
+                    active_client,
+                    source="cnel-ccnl",
+                    dataset_types=types,
+                    max_items=max_items,
+                    errors=errors,
                 )
             except Exception as exc:
                 logger.error("CNEL CCNL sync failed: %s", exc)
                 errors.append({"source": "cnel-ccnl", "error": str(exc)})
-                db.execute(
-                    "INSERT OR REPLACE INTO sync_state VALUES (?,?,?,?,0,?)",
-                    ("cnel-ccnl", "all", "failed", _utc_now(), str(exc)),
-                )
+                _upsert_sync_state(db, "cnel-ccnl", "all", "failed", 0, error=str(exc))
                 db.commit()
 
         if "cnel-aran-pa" in sources:
@@ -830,14 +1029,12 @@ def archive(
                     source="cnel-aran-pa",
                     dataset_types=types,
                     max_items=max_items,
+                    errors=errors,
                 )
             except Exception as exc:
                 logger.error("CNEL/ARAN PA sync failed: %s", exc)
                 errors.append({"source": "cnel-aran-pa", "error": str(exc)})
-                db.execute(
-                    "INSERT OR REPLACE INTO sync_state VALUES (?,?,?,?,0,?)",
-                    ("cnel-aran-pa", "all", "failed", _utc_now(), str(exc)),
-                )
+                _upsert_sync_state(db, "cnel-aran-pa", "all", "failed", 0, error=str(exc))
                 db.commit()
 
         if "dait-amministratori" in sources:
@@ -848,23 +1045,32 @@ def archive(
             except Exception as exc:
                 logger.error("DAIT amministratori sync failed: %s", exc)
                 errors.append({"source": "dait-amministratori", "error": str(exc)})
-                db.execute(
-                    "INSERT OR REPLACE INTO sync_state VALUES (?,?,?,?,0,?)",
-                    ("dait-amministratori", "all", "failed", _utc_now(), str(exc)),
-                )
+                _upsert_sync_state(db, "dait-amministratori", "all", "failed", 0, error=str(exc))
                 db.commit()
 
         if "dait-statuti" in sources:
             try:
                 acquired["dait-statuti"] = _sync_dait_statuti(
-                    db, active_client, max_items=max_items, max_pages=statuti_max_pages
+                    db,
+                    active_client,
+                    max_items=max_items,
+                    max_pages=statuti_max_pages,
+                    reset_cursor=reset_statuti_cursor,
                 )
             except Exception as exc:
                 logger.error("DAIT statuti sync failed: %s", exc)
                 errors.append({"source": "dait-statuti", "error": str(exc)})
-                db.execute(
-                    "INSERT OR REPLACE INTO sync_state VALUES (?,?,?,?,0,?)",
-                    ("dait-statuti", "all", "failed", _utc_now(), str(exc)),
+                row = db.execute(
+                    "SELECT items_count, cursor FROM sync_state WHERE source='dait-statuti' AND partition='pages'"
+                ).fetchone()
+                _upsert_sync_state(
+                    db,
+                    "dait-statuti",
+                    "pages",
+                    "failed",
+                    int(row["items_count"]) if row else 0,
+                    error=str(exc),
+                    cursor=str(row["cursor"]) if row and row["cursor"] is not None else None,
                 )
                 db.commit()
 
@@ -875,6 +1081,8 @@ def archive(
                 "sources": list(sources),
                 "cnel_types": list(cnel_types) if cnel_types is not None else None,
                 "dait_datasets": list(dait_datasets),
+                "statuti_max_pages": statuti_max_pages,
+                "reset_statuti_cursor": reset_statuti_cursor,
                 "max_items": max_items,
             },
             "acquired_this_run": acquired,
@@ -883,7 +1091,7 @@ def archive(
             "sync_state": [
                 dict(row)
                 for row in db.execute(
-                    "SELECT source, partition, status, items_count, error FROM sync_state "
+                    "SELECT source, partition, status, items_count, error, cursor FROM sync_state "
                     "ORDER BY source, partition"
                 )
             ],

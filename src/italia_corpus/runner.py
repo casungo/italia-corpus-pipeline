@@ -24,7 +24,7 @@ from tempfile import TemporaryDirectory
 from .config import (
     GIT_TARGET_TOKEN, GIT_TARGET_USERNAME, PUBLISH_TARGET, logger, target_repo_full_name,
 )
-from .dataset import load_json
+from .dataset import load_json, write_json
 from .gazzetta_archive import DEFAULT_SINCE_YEAR, DEFAULT_TEXT_WORKERS, MAX_TEXT_WORKERS, MIN_YEAR
 from .git_ops import git
 from .github_client import github_client, primary_token, verify_github_session
@@ -32,7 +32,9 @@ from .healthcheck import (
     heartbeat_path, read_failures, reset_stale_failures, state_path, write_failures,
     write_runner_state,
 )
-from .hf_publish import IDENTITY_FILE, INVALID_STAGE_EXIT_CODE, hf_token, normattiva_identity_index
+from .hf_publish import (
+    EURLEX_TYPES, IDENTITY_FILE, INVALID_STAGE_EXIT_CODE, hf_token, normattiva_identity_index,
+)
 from .normattiva_pipeline import (
     SnapshotDeadlineReached, publish_normattiva_snapshot, upstream_collections_are_cached,
 )
@@ -966,16 +968,106 @@ def _archive_hf_watermark(
             # Bind the stage to the EUR-Lex metadata, chunking and publisher implementation.
             for module in ("eurlex_archive.py", "dataset.py", "hf_publish.py"):
                 digest.update(Path(__file__).with_name(module).read_bytes())
+            placeholders = ",".join("?" for _ in EURLEX_TYPES)
             rows = db.execute(
-                """
+                f"""
                 SELECT celex, target_celex, json_extract(record, '$.xml_sha256')
                 FROM acts
-                WHERE status='complete' AND doc_type IN ('R','L','D','T')
+                WHERE status='complete' AND doc_type IN ({placeholders})
                 ORDER BY celex
-                """
+                """,
+                EURLEX_TYPES,
             )
             for celex, target_celex, sha in rows:
                 digest.update(f"{celex}\0{target_celex}\0{sha}\n".encode("utf-8"))
+                count += 1
+        elif config_name == "parlamento":
+            for module in ("parlamento_archive.py", "hf_publish.py"):
+                digest.update(Path(__file__).with_name(module).read_bytes())
+            for row in db.execute(
+                """
+                SELECT bill_id, status, approved_law_number, approved_law_date,
+                       normattiva_urn, normattiva_in_corpus, title
+                FROM bills
+                ORDER BY bill_id
+                """
+            ):
+                digest.update(("\0".join("" if v is None else str(v) for v in row) + "\n").encode("utf-8"))
+                count += 1
+            for doc_id, sha in db.execute(
+                "SELECT doc_id, sha256 FROM akn_documents WHERE status='complete' ORDER BY doc_id"
+            ):
+                digest.update(f"akn\0{doc_id}\0{sha}\n".encode("utf-8"))
+                count += 1
+        elif config_name == "giurisprudenza":
+            for module in ("giurisprudenza_archive.py", "hf_publish.py"):
+                digest.update(Path(__file__).with_name(module).read_bytes())
+            for row in db.execute(
+                """
+                SELECT decision_id, text_complete, format, ecli, title,
+                       COALESCE(length(text), 0), COALESCE(length(dispositivo), 0),
+                       COALESCE(length(epigrafe), 0)
+                FROM decisions
+                ORDER BY decision_id
+                """
+            ):
+                digest.update(("\0".join("" if v is None else str(v) for v in row) + "\n").encode("utf-8"))
+                count += 1
+        elif config_name == "regioni":
+            for module in ("regioni_archive.py", "hf_publish.py"):
+                digest.update(Path(__file__).with_name(module).read_bytes())
+            for row in db.execute(
+                """
+                SELECT item_id, sha256, raw_sha256, s3_urn, vigenza_status, text_complete
+                FROM acts
+                WHERE status='complete'
+                ORDER BY item_id
+                """
+            ):
+                digest.update(("\0".join("" if v is None else str(v) for v in row) + "\n").encode("utf-8"))
+                count += 1
+        elif config_name == "prassi":
+            for module in ("prassi_archive.py", "hf_publish.py"):
+                digest.update(Path(__file__).with_name(module).read_bytes())
+            for row in db.execute(
+                """
+                SELECT record_id, title, published_date, format, text_complete, official_url,
+                       COALESCE(length(text), 0)
+                FROM records
+                ORDER BY record_id
+                """
+            ):
+                digest.update(("\0".join("" if v is None else str(v) for v in row) + "\n").encode("utf-8"))
+                count += 1
+        elif config_name == "lavoro_locali":
+            for module in ("lavoro_locali_archive.py", "hf_publish.py"):
+                digest.update(Path(__file__).with_name(module).read_bytes())
+            for row in db.execute(
+                """
+                SELECT contract_id, codice_ccnl, title, scadenza_date, official_url
+                FROM contracts
+                ORDER BY contract_id
+                """
+            ):
+                digest.update(("c\0" + "\0".join("" if v is None else str(v) for v in row) + "\n").encode("utf-8"))
+                count += 1
+            for row in db.execute(
+                """
+                SELECT entity_record_id, entity_name, role, person_name, effective_date
+                FROM local_entities
+                ORDER BY entity_record_id
+                """
+            ):
+                digest.update(("e\0" + "\0".join("" if v is None else str(v) for v in row) + "\n").encode("utf-8"))
+                count += 1
+            for row in db.execute(
+                """
+                SELECT statute_id, entity_name, delibera_year, pdf_url
+                FROM statutes
+                ORDER BY statute_id
+                """
+            ):
+                digest.update(("s\0" + "\0".join("" if v is None else str(v) for v in row) + "\n").encode("utf-8"))
                 count += 1
         else:
             raise ValueError(f"unsupported archive HF config: {config_name}")
@@ -985,6 +1077,11 @@ def _archive_hf_watermark(
 _ARCHIVE_SOURCE_LABELS = {
     "gazzetta": "Gazzetta",
     "eurlex": "EUR-Lex",
+    "parlamento": "Parlamento",
+    "giurisprudenza": "Giurisprudenza",
+    "regioni": "Regioni",
+    "prassi": "Prassi",
+    "lavoro_locali": "Lavoro e fonti locali",
 }
 
 
@@ -1551,3 +1648,420 @@ def run_eurlex_archive_loop(
         )
         logger.info("EUR-Lex archive cycle complete (%d new downloads).", downloaded)
         wait_for_next_check()
+
+
+def _sum_acquired(value: object) -> int:
+    if isinstance(value, bool):
+        return 0
+    if isinstance(value, (int, float)):
+        return int(value)
+    if isinstance(value, Mapping):
+        return sum(_sum_acquired(item) for item in value.values())
+    return 0
+
+
+def run_archive_loop(
+    destination: Path,
+    *,
+    config_name: str,
+    source_flag: str,
+    env_prefix: str,
+    run_once,
+    normattiva_reference: Path | None = None,
+    default_check_interval: int = DEFAULT_CHECK_INTERVAL_SECONDS,
+    default_retry_delay: int = DEFAULT_RETRY_DELAY_SECONDS,
+    run_immediately: bool = False,
+) -> None:
+    """Generic scheduled, heartbeat-monitored, HF-watermark loop for secondary archives."""
+    _install_sigterm_handler()
+    label = _archive_source_label(config_name)
+    hf_repo_id = _archive_hf_repo_id(env_prefix)
+    _validate_hf_environment(hf_repo_id)
+    check_interval = _seconds(
+        f"{env_prefix}_CHECK_INTERVAL_SECONDS", str(default_check_interval)
+    )
+    retry_delay = _seconds(
+        f"{env_prefix}_RETRY_DELAY_SECONDS", str(default_retry_delay)
+    )
+    run_at = os.getenv(f"{env_prefix}_RUN_AT", "").strip()
+    stop_at = os.getenv(f"{env_prefix}_STOP_AT", "").strip()
+    raw_days = os.getenv(f"{env_prefix}_RUN_DAYS", "").strip()
+    days = _run_days(raw_days) if raw_days else None
+    if days and not run_at:
+        raise SystemExit(f"{env_prefix}_RUN_DAYS requires {env_prefix}_RUN_AT")
+    if run_at:
+        _seconds_until(run_at, days=days)
+    if stop_at:
+        _parse_hhmm(f"{env_prefix}_STOP_AT", stop_at)
+
+    heartbeat = heartbeat_path()
+    state = state_path(heartbeat)
+    destination.mkdir(parents=True, exist_ok=True)
+    _clear_stale_failures(state, source=label)
+
+    def wait(seconds: int) -> None:
+        deadline = time.monotonic() + seconds
+        while True:
+            _touch_heartbeat(heartbeat)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            time.sleep(min(remaining, 3600))
+
+    def wait_for_next_check() -> None:
+        delay = _seconds_until(run_at, days=days) if run_at else check_interval
+        logger.info(
+            "Next %s archive check at %s",
+            label,
+            time.strftime("%Y-%m-%d %H:%M:%S %Z", time.localtime(time.time() + delay)),
+        )
+        wait(delay)
+
+    def record_failure() -> None:
+        try:
+            write_failures(state, read_failures(state) + 1)
+        except (OSError, ValueError) as state_error:
+            logger.warning("Cannot update %s runner state %s: %s", label, state, state_error)
+
+    def reset_failures() -> None:
+        try:
+            write_failures(state, 0)
+        except OSError as state_error:
+            logger.warning("Cannot reset %s runner state %s: %s", label, state, state_error)
+
+    if run_at and not run_immediately:
+        wait_for_next_check()
+
+    while True:
+        _touch_heartbeat(heartbeat)
+        effective_ref = normattiva_reference or _normattiva_reference_path()
+        deadline = _deadline_monotonic(stop_at, f"{env_prefix}_STOP_AT", run_at=run_at)
+        _retry_archive_hf_publication(
+            destination,
+            heartbeat,
+            repo_id=hf_repo_id,
+            config_name=config_name,
+            source_flag=source_flag,
+            normattiva_reference=None,
+            deadline_monotonic=deadline,
+        )
+        _touch_heartbeat(heartbeat)
+        try:
+            result = run_once(effective_ref, deadline)
+        except Exception as exc:
+            record_failure()
+            logger.error("%s archive run failed (%s): %s", label, type(exc).__name__, exc)
+            if deadline is not None and time.monotonic() + retry_delay >= deadline:
+                logger.info(
+                    "%s window ended (%s); sleeping until next scheduled slot.",
+                    label,
+                    stop_at,
+                )
+                wait_for_next_check()
+            else:
+                logger.warning("Retrying %s archive in %ds.", label, retry_delay)
+                wait(retry_delay)
+            continue
+
+        _touch_heartbeat(heartbeat)
+        acquired = _sum_acquired(result.get("acquired_this_run"))
+        errors = list(result.get("errors") or [])
+        paused = list(result.get("paused") or [])
+        has_partial = any(
+            isinstance(row, Mapping) and row.get("status") in {"partial", "in_progress"}
+            for row in (result.get("sync_state") or [])
+        )
+
+        if errors and acquired == 0:
+            record_failure()
+            logger.warning("%s archive cycle failed with %d error(s): %s", label, len(errors), errors[:3])
+            if deadline is not None and time.monotonic() + retry_delay >= deadline:
+                wait_for_next_check()
+            else:
+                wait(retry_delay)
+            continue
+
+        reset_failures()
+        if acquired > 0 or not errors:
+            _publish_archive_to_hf(
+                destination,
+                heartbeat,
+                repo_id=hf_repo_id,
+                config_name=config_name,
+                source_flag=source_flag,
+                normattiva_reference=None,
+                deadline_monotonic=deadline,
+            )
+
+        needs_resume = bool(paused) or bool(errors) or (has_partial and acquired > 0)
+        if needs_resume:
+            hint_delay = retry_delay
+            for item in paused:
+                if isinstance(item, Mapping) and item.get("retry_after_seconds"):
+                    hint_delay = max(retry_delay, int(float(item["retry_after_seconds"])))
+            if deadline is not None and time.monotonic() + hint_delay >= deadline:
+                logger.info(
+                    "%s archive paused (%d acquired, %d errors, %d paused); next slot.",
+                    label, acquired, len(errors), len(paused),
+                )
+                wait_for_next_check()
+            else:
+                logger.info(
+                    "%s archive incomplete (%d acquired, %d errors, %d paused); continuing in %ds.",
+                    label, acquired, len(errors), len(paused), hint_delay,
+                )
+                wait(hint_delay)
+            continue
+
+        logger.info("%s archive cycle complete (%d acquired).", label, acquired)
+        wait_for_next_check()
+
+
+def _int_tuple_env(name: str, default: tuple[int, ...]) -> tuple[int, ...]:
+    raw = _csv_env(name)
+    if not raw:
+        return default
+    return tuple(int(value) for value in raw)
+
+
+@_report_abnormal_stop("Parlamento")
+def run_parlamento_archive_loop(
+    destination: Path,
+    *,
+    legislatures: tuple[int, ...] = (19,),
+    sources: tuple[str, ...] = ("camera-elidl", "senato-sparql", "senato-akn"),
+    max_items: int | None = None,
+    verify: bool = False,
+    normattiva_reference: Path | None = None,
+) -> None:
+    from . import parlamento_archive
+
+    eff_legislatures = _int_tuple_env("PARLAMENTO_LEGISLATURES", legislatures)
+    eff_sources = _csv_env("PARLAMENTO_SOURCES") or sources
+    eff_max_items = (
+        _int_env("PARLAMENTO_MAX_ITEMS", max_items or 0, minimum=1, maximum=1_000_000)
+        if os.getenv("PARLAMENTO_MAX_ITEMS", "").strip()
+        else max_items
+    )
+
+    def run_once(effective_ref: Path | None, _deadline: float | None) -> dict:
+        return parlamento_archive.archive(
+            destination,
+            legislatures=eff_legislatures,
+            sources=eff_sources,
+            max_items=eff_max_items,
+            verify=verify,
+            normattiva_reference=effective_ref,
+        )
+
+    run_archive_loop(
+        destination,
+        config_name="parlamento",
+        source_flag="--parlamento",
+        env_prefix="PARLAMENTO",
+        run_once=run_once,
+        normattiva_reference=normattiva_reference,
+    )
+
+
+@_report_abnormal_stop("Giurisprudenza")
+def run_giurisprudenza_archive_loop(
+    destination: Path,
+    *,
+    sources: tuple[str, ...] = ("corte-costituzionale", "openga", "hudoc"),
+    corte_partitions: tuple[str, ...] = ("2001_oggi", "1981_2000", "1956_1980"),
+    hudoc_language: str | None = None,
+    max_items: int | None = None,
+    verify: bool = False,
+    normattiva_reference: Path | None = None,
+) -> None:
+    from . import giurisprudenza_archive
+
+    eff_sources = _csv_env("GIURISPRUDENZA_SOURCES") or sources
+    eff_partitions = _csv_env("GIURISPRUDENZA_CORTE_PARTITIONS") or corte_partitions
+    eff_hudoc_lang = os.getenv("GIURISPRUDENZA_HUDOC_LANGUAGE", "").strip() or hudoc_language
+    eff_max_items = (
+        _int_env("GIURISPRUDENZA_MAX_ITEMS", max_items or 0, minimum=1, maximum=1_000_000)
+        if os.getenv("GIURISPRUDENZA_MAX_ITEMS", "").strip()
+        else max_items
+    )
+
+    def run_once(effective_ref: Path | None, _deadline: float | None) -> dict:
+        return giurisprudenza_archive.archive(
+            destination,
+            sources=eff_sources,
+            corte_partitions=eff_partitions,
+            hudoc_language=eff_hudoc_lang,
+            max_items=eff_max_items,
+            verify=verify,
+            normattiva_reference=effective_ref,
+        )
+
+    run_archive_loop(
+        destination,
+        config_name="giurisprudenza",
+        source_flag="--giurisprudenza",
+        env_prefix="GIURISPRUDENZA",
+        run_once=run_once,
+        normattiva_reference=normattiva_reference,
+    )
+
+
+@_report_abnormal_stop("Prassi")
+def run_prassi_archive_loop(
+    destination: Path,
+    *,
+    sources: tuple[str, ...] | None = None,
+    max_items: int | None = None,
+    max_pages: int | None = None,
+    full_backfill: bool = False,
+    verify: bool = False,
+) -> None:
+    from . import prassi_archive
+
+    eff_sources = _csv_env("PRASSI_SOURCES") or sources or prassi_archive.DEFAULT_SOURCES
+    eff_max_items = (
+        _int_env("PRASSI_MAX_ITEMS", max_items or 0, minimum=1, maximum=1_000_000)
+        if os.getenv("PRASSI_MAX_ITEMS", "").strip()
+        else max_items
+    )
+    eff_max_pages = (
+        _int_env("PRASSI_MAX_PAGES", max_pages or 0, minimum=1, maximum=100_000)
+        if os.getenv("PRASSI_MAX_PAGES", "").strip()
+        else max_pages
+    )
+    eff_full_backfill = full_backfill or _truthy_env("PRASSI_FULL_BACKFILL")
+
+    def run_once(_effective_ref: Path | None, _deadline: float | None) -> dict:
+        return prassi_archive.archive(
+            destination,
+            sources=eff_sources,
+            max_items=eff_max_items,
+            max_pages=eff_max_pages,
+            full_backfill=eff_full_backfill,
+            verify=verify,
+        )
+
+    run_archive_loop(
+        destination,
+        config_name="prassi",
+        source_flag="--prassi",
+        env_prefix="PRASSI",
+        run_once=run_once,
+    )
+
+
+@_report_abnormal_stop("Lavoro e fonti locali")
+def run_lavoro_locali_archive_loop(
+    destination: Path,
+    *,
+    sources: tuple[str, ...] | None = None,
+    cnel_types: tuple[str, ...] | None = None,
+    dait_datasets: tuple[str, ...] | None = None,
+    statuti_max_pages: int | None = 25,
+    cnel_timeout: tuple[float, float] | None = None,
+    max_items: int | None = None,
+    verify: bool = False,
+) -> None:
+    from . import lavoro_locali_archive
+
+    eff_sources = _csv_env("LAVORO_LOCALI_SOURCES") or sources or lavoro_locali_archive.DEFAULT_SOURCES
+    eff_cnel_types = _csv_env("LAVORO_LOCALI_CNEL_TYPES") or cnel_types
+    eff_dait_datasets = (
+        _csv_env("LAVORO_LOCALI_DAIT_DATASETS")
+        or dait_datasets
+        or lavoro_locali_archive.DEFAULT_DAIT_DATASETS
+    )
+    raw_pages = os.getenv("LAVORO_LOCALI_STATUTI_MAX_PAGES", "").strip()
+    eff_statuti_pages = int(raw_pages) if raw_pages else statuti_max_pages
+    eff_cnel_timeout = cnel_timeout or lavoro_locali_archive.DEFAULT_CNEL_TIMEOUT
+    if raw_timeout := os.getenv("LAVORO_LOCALI_CNEL_TIMEOUT", "").strip():
+        eff_cnel_timeout = (eff_cnel_timeout[0], float(raw_timeout))
+    eff_max_items = (
+        _int_env("LAVORO_LOCALI_MAX_ITEMS", max_items or 0, minimum=1, maximum=1_000_000)
+        if os.getenv("LAVORO_LOCALI_MAX_ITEMS", "").strip()
+        else max_items
+    )
+
+    def run_once(_effective_ref: Path | None, _deadline: float | None) -> dict:
+        return lavoro_locali_archive.archive(
+            destination,
+            sources=eff_sources,
+            cnel_types=eff_cnel_types,
+            dait_datasets=eff_dait_datasets,
+            statuti_max_pages=eff_statuti_pages,
+            cnel_timeout=eff_cnel_timeout,
+            max_items=eff_max_items,
+            verify=verify,
+        )
+
+    run_archive_loop(
+        destination,
+        config_name="lavoro_locali",
+        source_flag="--lavoro-locali",
+        env_prefix="LAVORO_LOCALI",
+        run_once=run_once,
+        default_check_interval=7 * DEFAULT_CHECK_INTERVAL_SECONDS,
+    )
+
+
+@_report_abnormal_stop("Regioni")
+def run_regioni_archive_loop(
+    destination: Path,
+    *,
+    jurisdictions: tuple[str, ...] | None = None,
+    since_year: int | None = None,
+    until_year: int | None = None,
+    max_items: int | None = None,
+    verify: bool = False,
+    reconcile_s3: Path | None = None,
+    request_interval: float | None = None,
+) -> None:
+    from . import regioni_archive
+
+    eff_jurisdictions = (
+        _csv_env("REGIONI_JURISDICTIONS") or jurisdictions or regioni_archive.DEFAULT_JURISDICTIONS
+    )
+    eff_since_year = (
+        _year_env("REGIONI_SINCE_YEAR", since_year or 1951, minimum=1946)
+        if os.getenv("REGIONI_SINCE_YEAR", "").strip()
+        else since_year
+    )
+    raw_interval = os.getenv("REGIONI_REQUEST_INTERVAL", "").strip()
+    eff_interval = (
+        float(raw_interval)
+        if raw_interval
+        else (request_interval if request_interval is not None else regioni_archive.DEFAULT_REQUEST_INTERVAL)
+    )
+    raw_s3 = os.getenv("REGIONI_RECONCILE_S3", "").strip()
+    eff_s3 = Path(raw_s3) if raw_s3 else reconcile_s3
+    eff_max_items = (
+        _int_env("REGIONI_MAX_ITEMS", max_items or 0, minimum=1, maximum=1_000_000)
+        if os.getenv("REGIONI_MAX_ITEMS", "").strip()
+        else max_items
+    )
+
+    def run_once(_effective_ref: Path | None, _deadline: float | None) -> dict:
+        result = regioni_archive.archive(
+            destination,
+            jurisdictions=eff_jurisdictions,
+            since_year=eff_since_year,
+            until_year=until_year,
+            max_items=eff_max_items,
+            verify=verify,
+            request_interval=eff_interval,
+        )
+        if eff_s3 is not None and (eff_s3 / "archive.sqlite").is_file():
+            result["reconcile_s3"] = regioni_archive.reconcile_with_s3(
+                destination, eff_s3, apply=True
+            )
+            write_json(destination / "archive-status.json", result)
+        return result
+
+    run_archive_loop(
+        destination,
+        config_name="regioni",
+        source_flag="--regioni",
+        env_prefix="REGIONI",
+        run_once=run_once,
+    )

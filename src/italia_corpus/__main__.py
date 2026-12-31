@@ -15,8 +15,9 @@ def main(argv: list[str] | None = None) -> None:
         args_in = args_in[1:]
     elif args_in and args_in[0] in {
         "get", "search", "verify", "download", "prepare", "gazzetta", "gazzetta-sync",
-        "gazzetta-act", "embed", "retrieve", "benchmark", "benchmark-sample", "compare",
-        "eurlex", "publish-hf", "normattiva",
+        "gazzetta-act", "gazzetta-backfill-s3", "embed", "retrieve", "benchmark",
+        "benchmark-sample", "compare", "eurlex", "parlamento", "giurisprudenza",
+        "prassi", "lavoro-locali", "regioni", "publish-hf", "normattiva",
     }:
         from .cli import main as cli_main
         raise SystemExit(cli_main(args_in))

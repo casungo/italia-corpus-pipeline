@@ -159,33 +159,106 @@ def _fetch_normattiva_direct_akn(source: dict[str, str]) -> ET.Element:
     return root
 
 
-def _fetch_normattiva(source: dict[str, str]) -> ET.Element:
-    if source["code"] == "047U0001":
-        return _fetch_normattiva_direct_akn(source)
-    try:
-        return _fetch_normattiva_direct_akn(source)
-    except (requests.RequestException, ET.ParseError, ValueError) as exc:
-        logger.warning(
-            "Direct AKN unavailable for supplemental %s (%s); falling back to HTML article fetch",
-            source["code"], exc,
-        )
+_ITALIAN_MONTHS = {
+    "gennaio": "01", "febbraio": "02", "marzo": "03", "aprile": "04",
+    "maggio": "05", "giugno": "06", "luglio": "07", "agosto": "08",
+    "settembre": "09", "ottobre": "10", "novembre": "11", "dicembre": "12",
+}
+_HTML_TITLE_RE = re.compile(
+    r"<title[^>]*>\s*(.+?)\s+(\d{1,2})\s+("
+    + "|".join(_ITALIAN_MONTHS)
+    + r")\s+(\d{4})\s*,\s*n\.?\s*([^\s<]+?)\s*-\s*Normattiva\s*</title>",
+    re.IGNORECASE | re.DOTALL,
+)
+_HTML_META_DESC_RE = re.compile(
+    r'<meta[^>]+name=["\']description["\'][^>]+content=["\']([^"\']+)["\']',
+    re.IGNORECASE,
+)
+
+
+def _normattiva_type_slug(act_type: str) -> str:
+    cleaned = re.sub(r"[^a-z0-9]+", ".", act_type.lower().strip()).strip(".")
+    return cleaned or "atto"
+
+
+def _parse_normattiva_html_source(
+    html_text: str,
+    *,
+    code: str,
+    publication_date: str,
+    act_type: str,
+    url: str,
+) -> dict[str, str]:
+    title_match = _HTML_TITLE_RE.search(html_text)
+    if not title_match:
+        raise ValueError(f"cannot parse act identity from Normattiva HTML title for {code}")
+    parsed_type, day_raw, month_raw, year_raw, number = (
+        part.strip() for part in title_match.groups()
+    )
+    resolved_type = parsed_type or act_type or "ATTO"
+    iso_date = f"{year_raw}-{_ITALIAN_MONTHS[month_raw.lower()]}-{int(day_raw):02d}"
+    desc_match = _HTML_META_DESC_RE.search(html_text)
+    title = (
+        " ".join(html.unescape(desc_match.group(1)).split())
+        if desc_match
+        else f"{resolved_type} {iso_date}, n. {number}"
+    )
+    title = re.sub(rf"\s*\({re.escape(code)}\)\s*$", "", title, flags=re.IGNORECASE).strip()
+    urn = f"urn:nir:stato:{_normattiva_type_slug(resolved_type)}:{iso_date};{number}"
+    return {
+        "code": code,
+        "date": iso_date,
+        "publication_date": publication_date,
+        "number": number,
+        "type": resolved_type.upper(),
+        "title": title,
+        "urn": urn,
+        "url": url,
+        "acquired_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+def _fetch_normattiva_html(
+    source: dict[str, str] | None = None,
+    *,
+    code: str | None = None,
+    publication_date: str | None = None,
+    act_type: str = "",
+) -> ET.Element:
+    target_code = code or (source["code"] if source else "")
+    target_pub = publication_date or (source["publication_date"] if source else "")
+    if not target_code or not target_pub:
+        raise ValueError("Normattiva HTML fetch requires code and publication_date")
     with requests.Session() as session:
         detail = session.get(
             f"{NORMATTIVA}/atto/caricaDettaglioAtto",
             params={
-                "atto.dataPubblicazioneGazzetta": source["publication_date"],
-                "atto.codiceRedazionale": source["code"],
+                "atto.dataPubblicazioneGazzetta": target_pub,
+                "atto.codiceRedazionale": target_code,
             },
             timeout=(30, 120),
         )
         detail.raise_for_status()
         cookies = session.cookies.get_dict()
+        detail_text = detail.text
+        detail_url = detail.url
+    resolved = (
+        {**source, "url": detail_url, "acquired_at": datetime.now(timezone.utc).isoformat()}
+        if source is not None
+        else _parse_normattiva_html_source(
+            detail_text,
+            code=target_code,
+            publication_date=target_pub,
+            act_type=act_type,
+            url=detail_url,
+        )
+    )
     matches = re.findall(
-        r"showArticle\('([^']+)'[^>]*class=\"numero_articolo\"[^>]*>([^<]+)", detail.text
+        r"showArticle\('([^']+)'[^>]*class=\"numero_articolo\"[^>]*>([^<]+)", detail_text
     )
     unique = list(dict.fromkeys((html.unescape(path), number.strip()) for path, number in matches))
     if not unique:
-        raise RuntimeError(f"no current articles found for {source['code']}")
+        raise RuntimeError(f"no current articles found for {target_code}")
 
     worker = local()
     session_lock = Lock()
@@ -205,7 +278,7 @@ def _fetch_normattiva(source: dict[str, str]) -> ET.Element:
         parser.feed(response.text)
         text = parser.text()
         if not text:
-            raise RuntimeError(f"empty article {number} for {source['code']}")
+            raise RuntimeError(f"empty article {number} for {target_code}")
         return number, text
 
     with (
@@ -213,8 +286,20 @@ def _fetch_normattiva(source: dict[str, str]) -> ET.Element:
         ThreadPoolExecutor(max_workers=6, initializer=init_worker) as executor,
     ):
         articles = list(executor.map(fetch, unique))
-    return _akn_document({**source, "url": detail.url,
-                          "acquired_at": datetime.now(timezone.utc).isoformat()}, articles)
+    return _akn_document(resolved, articles)
+
+
+def _fetch_normattiva(source: dict[str, str]) -> ET.Element:
+    if source["code"] == "047U0001":
+        return _fetch_normattiva_direct_akn(source)
+    try:
+        return _fetch_normattiva_direct_akn(source)
+    except (requests.RequestException, ET.ParseError, ValueError) as exc:
+        logger.warning(
+            "Direct AKN unavailable for supplemental %s (%s); falling back to HTML article fetch",
+            source["code"], exc,
+        )
+    return _fetch_normattiva_html(source)
 
 
 def _fetch_ntc() -> ET.Element:
@@ -512,11 +597,34 @@ def fetch_opendata_missing(
                         return entry, "network_error", None, None, str(exc)
                     time.sleep(1.0 * attempt)
             assert raw is not None
+            text: str | None = None
+            root: ET.Element | None = None
+            akn_error: str | None = None
             try:
-                text = _source_xml_text(raw)
-                root = parse_akn_xml(text)
+                candidate_text = _source_xml_text(raw)
+                candidate_root = parse_akn_xml(candidate_text)
+                if candidate_root.tag.split("}")[-1] != "akomaNtoso":
+                    akn_error = f"unexpected root tag: {candidate_root.tag}"
+                else:
+                    text = candidate_text
+                    root = candidate_root
             except (ET.ParseError, ValueError) as exc:
-                return entry, "non_akn", None, None, str(exc)
+                akn_error = str(exc)
+            if root is None or text is None:
+                try:
+                    html_root = _fetch_normattiva_html(
+                        code=code,
+                        publication_date=pub,
+                        act_type=str(entry.get("type") or ""),
+                    )
+                    text = ET.tostring(html_root, encoding="unicode", xml_declaration=True)
+                    root = parse_akn_xml(text)
+                    logger.info(
+                        "Recovered OpenData %s/%s via HTML fallback after AKN error (%s)",
+                        pub, code, akn_error,
+                    )
+                except (requests.RequestException, ET.ParseError, RuntimeError, ValueError) as fb_exc:
+                    return entry, "non_akn", None, None, f"{akn_error}; html_fallback={fb_exc}"
             if root.tag.split("}")[-1] != "akomaNtoso":
                 return entry, "non_akn", None, None, f"unexpected root tag: {root.tag}"
             fm = extract_frontmatter(root, "V")
