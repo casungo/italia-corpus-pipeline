@@ -602,13 +602,18 @@ def _resolve_overlap(
                         break
         cached = None
         if a != b and identity[1] in DIRECT_OVERLAPS:
-            # The prior report is an untrusted cache. Rebuild the directional
-            # pin from SQLite and verify the entire act before returning a plan.
+            # The prior report is an untrusted cache of direct AKN arbitrations.
+            # Rebuild the directional pin from SQLite and verify the entire act
+            # before returning a plan. Never treat a prior eccezione_revisionata
+            # as a cached export_akn: if a reviewed exception is retired in
+            # favor of a systemic reconciliation rule or expires, the overlap
+            # must be re-evaluated normally.
             cached = next((
                 item for item in previous
-                if item.get("class") in {"export_akn", "eccezione_revisionata"}
+                if item.get("class") == "export_akn"
                 and item.get("sources") == {a: sources[x][1], b: sources[y][1]}
                 and item.get("selected") in (a, b)
+                and isinstance(item.get("evidence_sha256"), str)
             ), None)
         if (
             a != b and reason is None and not cached and left[2] == right[2]
@@ -666,7 +671,7 @@ def _resolve_overlap(
         if reason is None and a != b and identity[1] in DIRECT_OVERLAPS:
             if cached:
                 selection = x if cached["selected"] == a else y
-                evidence = cached.get("evidence_sha256", sources[selection][1])
+                evidence = cached["evidence_sha256"]
             else:
                 selection, evidence = _direct_overlap(
                     db, direct, download, identity, day, left[1], (x, y), sources,

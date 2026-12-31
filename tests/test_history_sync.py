@@ -2725,3 +2725,150 @@ def test_overlap_mv_substantive_difference_still_fails_closed(tmp_path):
 
     with pytest.raises(QualityGateError, match="Conflicting collections"):
         sync.sync_history(tmp_path, CUTOFF, archives=files)
+
+
+def test_retired_overlap_exception_in_prior_report_does_not_block_systemic_resa(
+    tmp_path, monkeypatch
+):
+    """A prior eccezione_revisionata on a DIRECT_OVERLAPS act must not hijack systemic resa."""
+    archives(tmp_path)
+    files = inputs(tmp_path)
+    attachment_truncated = (
+        '</body><attachments><attachment><doc name="Codice Civile-art. 1159 bis">'
+        "<mainBody><paragraph><content><p> Art. 1159. \n \n Usucapione speciale.</p>"
+        "</content></paragraph></mainBody></doc></attachment></attachments>"
+    ).encode()
+    attachment_restored = attachment_truncated.replace(b"Art. 1159.", b"Art. 1159-bis.")
+
+    with ZipFile(files["Codici"]["M"]) as archive:
+        m_latest_name = next(n for n in archive.namelist() if "090A0002_VIGENZA_2020-02" in n)
+        m_latest_xml = archive.read(m_latest_name).replace(b"</body>", attachment_truncated)
+    v_refreshed_xml = m_latest_xml.replace(attachment_truncated, attachment_restored)
+
+    rewrite(files["Codici"]["M"], lambda n, xml: m_latest_xml if n == m_latest_name else xml)
+    rewrite(
+        files["Codici"]["V"],
+        lambda n, xml: xml.replace(b"Ultimo testo", b"Testo precedente") if "090A0002" in n else xml,
+    )
+
+    rd_key = sync._key("Regi decreti")
+    rd_files = {}
+    for kind in "MOV":
+        dst = tmp_path / f"sources/{rd_key}-{kind}.zip"
+        dst.write_bytes(files["Codici"][kind].read_bytes())
+        rd_files[kind] = dst
+    # Diverge 2020-01-01 in Regi decreti M so 090A0002 also has a genuine DIRECT_OVERLAPS day.
+    rewrite(
+        rd_files["M"],
+        lambda n, xml: xml.replace(b"Ultimo testo", b"Testo divergente")
+        if "090A0002_VIGENZA_2020-01" in n
+        else xml,
+    )
+    rewrite(rd_files["V"], lambda n, xml: v_refreshed_xml if "090A0002" in n else xml)
+    files["Regi decreti"] = rd_files
+
+    for direct_dir in (tmp_path / "sources", tmp_path / "sources" / rd_key):
+        direct_dir.mkdir(parents=True, exist_ok=True)
+        for day in ("2020-02-01", str(CUTOFF)):
+            (direct_dir / f"090A0002-{day}.xml").write_bytes(v_refreshed_xml)
+
+    with sqlite3.connect(tmp_path / "history.sqlite") as db:
+        sync._index(db, files, {}, 1)
+        row_cod_jan = db.execute(
+            "SELECT urn,code,publication,archive,source_sha256,body_sha256,member FROM versions"
+            " WHERE archive='Codici-M' AND code='090A0002' AND day='2020-01-01'"
+        ).fetchone()
+        row_rd_jan = db.execute(
+            "SELECT urn,code,publication,archive,source_sha256,body_sha256,member FROM versions"
+            " WHERE archive=? AND code='090A0002' AND day='2020-01-01'",
+            (f"{rd_key}-M",),
+        ).fetchone()
+        row_cod_feb = db.execute(
+            "SELECT source_sha256 FROM versions"
+            " WHERE archive='Codici-M' AND code='090A0002' AND day='2020-02-01'"
+        ).fetchone()
+        row_rd_feb = db.execute(
+            "SELECT source_sha256 FROM versions"
+            " WHERE archive=? AND code='090A0002'",
+            (f"{rd_key}-V",),
+        ).fetchone()
+
+        jan_pin = overlap_digest((row_cod_jan[:3], "2020-01-01", row_cod_jan[3:6], row_rd_jan[3:6]))
+        monkeypatch.setitem(
+            sync.DIRECT_OVERLAPS,
+            "090A0002",
+            {sync._arbitration_digest([(jan_pin, row_cod_jan[4])])},
+        )
+        previous = {
+            "090A0002": {
+                "2020-01-01": [
+                    {
+                        "class": "export_akn",
+                        "collections": ["Codici", "Regi decreti"],
+                        "selected": "Codici",
+                        "sources": {"Codici": row_cod_jan[4], "Regi decreti": row_rd_jan[4]},
+                        "evidence_sha256": row_cod_jan[4],
+                    }
+                ],
+                "2020-02-01": [
+                    {
+                        "class": "eccezione_revisionata",
+                        "collections": ["Codici", "Regi decreti"],
+                        "selected": "Regi decreti",
+                        "sources": {"Codici": row_cod_feb[0], "Regi decreti": row_rd_feb[0]},
+                        "reason": "Retired one-off pin superseded by systemic resa",
+                    }
+                ],
+            }
+        }
+        _, report = sync._plan(db, files, CUTOFF, tmp_path / "sources", False, {}, {}, previous)
+        assert report["overlap_reconciliations"]["090A0002"]["2020-01-01"][0]["class"] == "export_akn"
+        assert report["overlap_reconciliations"]["090A0002"]["2020-02-01"] == [
+            {"collections": ["Codici", "Regi decreti"], "class": "resa", "selected": "Regi decreti"}
+        ]
+
+
+def test_retired_overlap_exception_without_systemic_rule_still_fails_closed(tmp_path, monkeypatch):
+    """A stale eccezione_revisionata in prior report.json must not be reused as export_akn."""
+    archives(tmp_path)
+    files = inputs(tmp_path)
+    other = tmp_path / f"{sync._key('Leggi')}-M.zip"
+    other.write_bytes(files["Codici"]["M"].read_bytes())
+    rewrite(
+        other,
+        lambda n, xml: xml.replace(b"Ultimo testo", b"Testo divergente")
+        if "090A0002" in n
+        else xml,
+    )
+    files["Leggi"] = {"M": other}
+    day = "2020-01-01"
+    with sqlite3.connect(tmp_path / "history.sqlite") as db:
+        sync._index(db, files, {}, 1)
+        a, b = [
+            db.execute(
+                "SELECT urn,code,publication,archive,source_sha256,body_sha256 FROM versions"
+                " WHERE archive=? AND code='090A0002' AND day=?",
+                (archive, day),
+            ).fetchone()
+            for archive in ("Codici-M", other.stem)
+        ]
+        pin = overlap_digest((a[:3], day, a[3:6], b[3:6]))
+        monkeypatch.setitem(
+            sync.DIRECT_OVERLAPS,
+            "090A0002",
+            {sync._arbitration_digest([(pin, a[4])])},
+        )
+        previous = {
+            "090A0002": {
+                day: [
+                    {
+                        "class": "eccezione_revisionata",
+                        "collections": ["Codici", "Leggi"],
+                        "selected": "Codici",
+                        "sources": {"Codici": a[4], "Leggi": b[4]},
+                    }
+                ]
+            }
+        }
+        with pytest.raises(QualityGateError):
+            sync._plan(db, files, CUTOFF, tmp_path / "sources", False, {}, {}, previous)
