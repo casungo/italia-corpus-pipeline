@@ -1271,6 +1271,21 @@ def test_akm_discovery_allows_duplicate_urn_on_same_page(caplog: pytest.LogCaptu
     assert "duplicate URNs: declared=2, rows=2, unique=1" in caplog.text
 
 
+def test_welex_empty_number_falls_back_to_work_uri() -> None:
+    from italia_corpus.regioni_archive import _welex_entries
+
+    uri = "/akn/it-bz/act/lp/pab/1998-01-21/nn"
+    entries = _welex_entries({"workFRBRuri": uri, "info": [{
+        "workFRBRuri": uri, "workFRBRdate": "1998-01-21", "workFRBRnumber": "",
+        "documentSubtype": "lp", "expressionFRBRuri": f"{uri}/deu@1998-02-03",
+        "expressionFRBRlanguage": "deu", "expressionFRBRdate": "1998-02-03",
+        "docType": "Landesgesetz", "docTitle": "Test", "publicationDate": "1998-02-03",
+    }]}, JURISDICTIONS["bolzano"])
+    assert len(entries) == 1
+    assert entries[0].doc_number == "nn"
+    assert entries[0].urn == "urn:nir:provincia.autonoma.bolzano:legge:1998-01-21;nn"
+
+
 def test_welex_bolzano_partitions_by_year() -> None:
     seen: list[tuple[str, str]] = []
 
@@ -1564,6 +1579,32 @@ def test_new_source_retries_transient_504_with_backoff(monkeypatch: pytest.Monke
         calls.append(current)
         response = requests.Response()
         response.status_code = next(statuses)
+        response._content = b"User-agent: *\nAllow: /\n" if url.endswith("/robots.txt") else b'{"value":[]}'
+        return response
+
+    monkeypatch.setattr(time, "monotonic", lambda: current)
+    monkeypatch.setattr(time, "sleep", sleep)
+    monkeypatch.setattr(session, "get", get)
+    assert client.get_bytes("https://welex.provinz.bz.it/dbe/core/v2/search") == b'{"value":[]}'
+    assert calls == [100.0, 101.0, 106.0]
+
+
+def test_new_source_retries_timeout_with_backoff(monkeypatch: pytest.MonkeyPatch) -> None:
+    session = requests.Session()
+    client = RegioniClient(session=session, request_interval=0)
+    calls: list[float] = []
+    current = 100.0
+
+    def sleep(seconds: float) -> None:
+        nonlocal current
+        current += seconds
+
+    def get(url: str, *, timeout: Any, verify: bool, allow_redirects: bool) -> requests.Response:
+        calls.append(current)
+        if len(calls) == 2:
+            raise requests.ReadTimeout("slow")
+        response = requests.Response()
+        response.status_code = 200
         response._content = b"User-agent: *\nAllow: /\n" if url.endswith("/robots.txt") else b'{"value":[]}'
         return response
 

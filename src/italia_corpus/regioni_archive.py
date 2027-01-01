@@ -760,7 +760,7 @@ def _welex_entries(row: Mapping[str, Any], config: JurisdictionConfig) -> list[C
         if language not in _WELEX_LANGUAGES:
             continue
         date = _normalize_iso_date(info["workFRBRdate"])
-        number = _clean_doc_number(info["workFRBRnumber"])
+        number = _clean_doc_number(info["workFRBRnumber"]) or _clean_doc_number(work.rsplit("/", 1)[-1])
         subtype = info["documentSubtype"]
         expression = info["expressionFRBRuri"]
         version = _normalize_iso_date(info["expressionFRBRdate"])
@@ -2196,7 +2196,18 @@ class RegioniClient:
         # The CKAN portal declares its crawl delay in a second wildcard group.
         interval = max(10 if host == "dati.regione.marche.it" else 1, int(robot.crawl_delay(agent) or 1))
         for attempt in range(4):
-            response = self._paced_source_get(host, url, timeout, interval)
+            try:
+                response = self._paced_source_get(host, url, timeout, interval)
+            except requests.Timeout:
+                if attempt == 3:
+                    raise
+                backoff = max(interval, 5.0 * (2 ** attempt))
+                logger.warning(
+                    "%s: timeout per %s, retry %d/3 tra %.0fs",
+                    host, urlparse(url).path, attempt + 1, backoff,
+                )
+                time.sleep(backoff)
+                continue
             if response.status_code not in {502, 503, 504} or attempt == 3:
                 break
             backoff = max(interval, 5.0 * (2 ** attempt))
